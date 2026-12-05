@@ -97,6 +97,49 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+/// `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` (0x20).
+const AUTO_EXPOSURE: u32 = 1 << 5;
+
+/// `LARP_FSR_AUTO_EXPOSURE=0`: strips `AUTO_EXPOSURE` when creating the FSR
+/// upscaler context (port of `lobomfz/VIctory-xmem` PR #442: fixes FSR 4 INT8
+/// dark/half-brightness shadows on RDNA 3/4).
+fn without_auto_exposure() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let set = std::env::var("LARP_FSR_AUTO_EXPOSURE").unwrap_or_default();
+        match set.trim() {
+            "0" => {
+                tracing::info!("FSR: upscaler auto-exposure disabled (LARP_FSR_AUTO_EXPOSURE=0)");
+                true
+            }
+            "" | "1" => false,
+            other => {
+                tracing::warn!(value = other, "LARP_FSR_AUTO_EXPOSURE ignored: only 0 turns auto-exposure off");
+                false
+            }
+        }
+    })
+}
+
+/// `LARP_FSR_PRE_EXPOSURE=<value>`: overrides `DispatchUpscale::pre_exposure`
+/// (e.g. `0.25` with `LARP_FSR_AUTO_EXPOSURE=0` for FSR 4 dark-shadow recovery;
+/// port of `lobomfz/VIctory-xmem` PR #442).
+fn pre_exposure_override() -> Option<f32> {
+    static PRE: OnceLock<Option<f32>> = OnceLock::new();
+    *PRE.get_or_init(|| {
+        let set = std::env::var("LARP_FSR_PRE_EXPOSURE").unwrap_or_default();
+        let set = set.trim();
+        if set.is_empty() {
+            return None;
+        }
+        let pre = set.parse::<f32>().ok().filter(|p| p.is_finite() && *p > 0.0);
+        match pre {
+            Some(p) => tracing::info!(pre = p, "FSR: pre-exposure override set (LARP_FSR_PRE_EXPOSURE)"),
+            None => tracing::warn!(value = set, "LARP_FSR_PRE_EXPOSURE ignored: expected finite number > 0"),
+        }
+        pre
+    })
+}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -249,17 +292,21 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
                     }
                 })
         });
+    let mut flags = title.flags;
+    if without_auto_exposure() {
+        flags &= !AUTO_EXPOSURE;
+    }
     if version.is_some() {
-        backend.header.next = &mut version_desc.header;
         if let Some(ref mut ov) = override_desc {
             version_desc.header.next = &mut ov.header;
         }
+        backend.header.next = &mut version_desc.header;
     } else if let Some(ref mut ov) = override_desc {
         backend.header.next = &mut ov.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
+        flags,
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -400,6 +447,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            if let Some(pre) = pre_exposure_override() {
+                d.pre_exposure = pre;
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
