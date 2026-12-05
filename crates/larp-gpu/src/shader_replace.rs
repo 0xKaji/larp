@@ -159,6 +159,15 @@ static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> =
 static REPLACED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
+/// Active replacements that cannot be used with the wide descriptor heap
+/// (called from `descriptor::host` when probing the view limit).
+pub(super) fn missing_wide_variants() -> usize {
+    FOLDER
+        .get()
+        .and_then(|folder| folder.as_ref().ok())
+        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+}
+
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
