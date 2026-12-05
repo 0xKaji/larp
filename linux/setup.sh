@@ -83,8 +83,10 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   else
     printf '  prefix init: no\n'
   fi
-  if larp_has_native_d3dcompiler; then
-    printf '  d3dcompiler: native Microsoft d3dcompiler_47.dll installed\n'
+  if larp_has_old_d3dcompiler; then
+    printf '  d3dcompiler: outdated 2013 version (run setup to upgrade)\n'
+  elif larp_has_native_d3dcompiler; then
+    printf '  d3dcompiler: native d3dcompiler_47.dll present (version not checked)\n'
   else
     printf '  d3dcompiler: missing or Wine builtin (host ray tracing disabled)\n'
   fi
@@ -150,6 +152,26 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
     WINEPREFIX="$WINEPREFIX/pfx" winetricks -q d3dcompiler_47
   else
     printf 'Native d3dcompiler_47.dll already present in %s/pfx.\n' "$WINEPREFIX"
+  fi
+  if larp_has_old_d3dcompiler; then
+    (
+      set -e
+      for tool in curl cabextract sha256sum; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+          printf 'error: %s is required to update the outdated d3dcompiler_47.dll.\n' "$tool" >&2
+          exit 1
+        fi
+      done
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      printf 'Updating the 2013 d3dcompiler_47.dll to the Microsoft Windows SDK version...\n'
+      curl -fsSL 'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/61d57a7a82309cd161a854a6f4619e52.cab' -o "$tmp/compiler.cab"
+      cabextract -q -L -F fil3585cb2ea5db13cc0838f8d06b5c9679 -d "$tmp" "$tmp/compiler.cab"
+      printf '%s  %s\n' '3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914' "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" | sha256sum -c -
+      dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
+      cp -n "$dll" "$dll.old-2013"
+      cp "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" "$dll"
+    )
   fi
 fi
 

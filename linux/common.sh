@@ -191,6 +191,12 @@ larp_has_native_d3dcompiler() {
   fi
   [[ "$size" -ge 1000000 ]]
 }
+larp_has_old_d3dcompiler() {
+  local dll
+  dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
+  [[ -f "$dll" ]] && [[ "$(sha256sum "$dll" | cut -d ' ' -f 1)" == "e994847e01a6f1e4cbdc5a864616ac262f67ee4f14db194984661a8d927ab7f4" ]]
+}
+
 
 larp_find_nvidia_wine_dir() {
   local dirs=(
