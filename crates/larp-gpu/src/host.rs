@@ -12330,7 +12330,9 @@ impl Host {
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height) && !crate::planes::exposure_active();
+        let whole = own == (width, height)
+            && !crate::planes::exposure_active()
+            && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -12568,42 +12570,25 @@ impl Host {
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // and optional exclusive fullscreen refresh rate (`LARP_DISPLAY_REFRESH=<Hz>`).
+            // asynchronously via PostMessageW to the window thread so we never deadlock the
+            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
             let display_mode = std::env::var("LARP_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
             match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" => {
-                    switch_borderless(hwnd);
-                    tracing::info!("display mode: borderless fullscreen applied at startup");
-                }
-                "fullscreen" | "exclusive" => {
-                    if let Some(hz) = std::env::var("LARP_DISPLAY_REFRESH")
-                        .or_else(|_| std::env::var("DARNER_DISPLAY_REFRESH"))
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u32>().ok())
-                        .filter(|&r| (24..=500).contains(&r))
-                    {
-                        let target = DXGI_MODE_DESC {
-                            Width: width,
-                            Height: height,
-                            RefreshRate: DXGI_RATIONAL {
-                                Numerator: hz,
-                                Denominator: 1,
-                            },
-                            Format: format,
-                            ..Default::default()
-                        };
-                        let _ = swap_chain.ResizeTarget(&target);
-                    }
-                    if swap_chain.SetFullscreenState(true, None).is_ok() {
-                        tracing::info!("display mode: exclusive fullscreen applied at startup");
-                    } else {
-                        switch_borderless(hwnd);
-                        tracing::info!("display mode: exclusive fullscreen refused, fell back to borderless");
-                    }
+                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(hwnd),
+                        WM_APP_BORDERLESS,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                    tracing::info!(
+                        mode = %display_mode,
+                        "display mode: borderless fullscreen queued on window thread"
+                    );
                 }
                 _ => {}
             }
@@ -12656,6 +12641,22 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
+pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    // SAFETY: plain client-rect query on the presentation window.
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return None;
+    }
+    let w = (rc.right - rc.left).max(0) as u32;
+    let h = (rc.bottom - rc.top).max(0) as u32;
+    (w > 0 && h > 0).then_some([w, h])
+}
 
 /// The DPI of the monitor the picture's window is on, and the height of the
 /// window's client area in that monitor's pixels: for the size of what the
@@ -13241,7 +13242,17 @@ extern "system" fn window_proc(
 /// buffers keep the title's size and stretch to the window, as they do to
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
+/// Private message posted from the render thread to switch `hwnd` to
+/// borderless fullscreen safely on its own Win32 message-loop thread.
+const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_BORDERLESS {
+        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            switch_borderless(HWND(hwnd));
+        }
+        return true;
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
