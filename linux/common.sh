@@ -58,8 +58,14 @@ larp_load_config() {
   done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID)
 
   if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
+    local allexport_was=0
+    [[ $- == *a* ]] && allexport_was=1
+    set -a
     # shellcheck source=/dev/null
     source "$cfg"
+    if [[ "$allexport_was" -eq 0 ]]; then
+      set +a
+    fi
   fi
 
   for var in "${saved_names[@]}"; do
