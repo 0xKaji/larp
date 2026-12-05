@@ -158,6 +158,8 @@ fi
 
 if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
   printf 'warning: Proton prefix %s is not initialized yet; run %s/setup.sh first for best results.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
+elif larp_has_old_d3dcompiler; then
+  printf 'warning: d3dcompiler_47.dll is an outdated 2013 version; run %s/setup.sh to update it for host ray tracing.\n' "$SCRIPT_DIR" >&2
 elif ! larp_has_native_d3dcompiler; then
   printf 'warning: native d3dcompiler_47.dll is not installed in %s/pfx; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 fi
