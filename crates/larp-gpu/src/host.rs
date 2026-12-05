@@ -1465,10 +1465,11 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            let override_wave = std::env::var("LARP_HOST_WAVE")
+            let override_wave = std::env::var("LARP_HOST_MAX_WAVE")
+                .or_else(|_| std::env::var("LARP_HOST_WAVE"))
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&w| w == 32 || w == 64);
+                .filter(|&w| w >= o1.WaveLaneCountMin && w <= o1.WaveLaneCountMax && w.is_power_of_two());
             let effective_wave = override_wave.unwrap_or(o1.WaveLaneCountMax);
             tracing::info!(
                 min = o1.WaveLaneCountMin,
