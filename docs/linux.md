@@ -18,15 +18,19 @@ Runtime caches, saves, logs, and the Proton prefix are always kept outside the r
 
 ## Requirements
 
-### Nix / NixOS
+### Nix / NixOS (`devenv`, `direnv`, or `nix develop`)
 
-The included [flake.nix](../flake.nix) provides every non-Rust build and runtime dependency (`cargo-xwin`, unwrapped `clang-cl`, `lld-link`, `dxc`, `umu-run`, `winetricks`, `cabextract`). You only need `rustup` with the toolchain from [rust-toolchain.toml](../rust-toolchain.toml) and `x86_64-pc-windows-msvc`:
+The included [devenv.nix](../devenv.nix), [devenv.yaml](../devenv.yaml), [.envrc](../.envrc), and [flake.nix](../flake.nix) provide every non-Rust build and runtime dependency (`cargo-xwin`, unwrapped `clang-cl`, `lld-link`, `dxc`, `umu-run`, `winetricks`, `cabextract`, `shellcheck`). You only need `rustup` with the toolchain from [rust-toolchain.toml](../rust-toolchain.toml) and `x86_64-pc-windows-msvc`:
 
 ```bash
 rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
 ```
 
-The scripts under `linux/` automatically enter `nix develop` when `nix` is installed and any tool is missing (set `LARP_NO_NIX_AUTO=1` to disable).
+Choose whichever workflow you prefer:
+
+- **`devenv`**: run `devenv shell` in the repository root, or invoke the bundled commands (`larp-build`, `larp-setup`, `larp-run`, `larp-check`).
+- **`direnv`**: run `direnv allow` once so entering the repository directory loads `devenv` automatically (falling back to `use flake` when `devenv` is not installed).
+- **`nix develop` / scripts directly**: the scripts under `linux/` automatically enter `nix develop` when `nix` is installed and any tool is missing (set `LARP_NO_NIX_AUTO=1` to disable).
 
 ### Arch / Fedora / Debian & Ubuntu
 

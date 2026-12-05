@@ -13,3 +13,9 @@
 .xwin-cache/
 linux.env
 *.local.env
+
+# Local devenv / direnv state
+.devenv*
+.direnv/
+devenv.local.nix
+devenv.local.yaml
