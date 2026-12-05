@@ -11496,7 +11496,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -12555,8 +12555,9 @@ impl Host {
                 .to_ascii_lowercase();
             match display_mode.as_str() {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" => {
-                    switch_borderless(hwnd);
-                    tracing::info!("display mode: borderless fullscreen applied at startup");
+                    // Defer borderless resize to the window-owning thread so Wine does not deadlock on cross-thread SendMessage.
+                    let _ = PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0));
+                    tracing::info!("display mode: borderless fullscreen requested at startup");
                 }
                 "fullscreen" | "exclusive" => {
                     if let Some(hz) = std::env::var("LARP_DISPLAY_REFRESH")
@@ -12580,7 +12581,7 @@ impl Host {
                     if swap_chain.SetFullscreenState(true, None).is_ok() {
                         tracing::info!("display mode: exclusive fullscreen applied at startup");
                     } else {
-                        switch_borderless(hwnd);
+                        let _ = PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0));
                         tracing::info!("display mode: exclusive fullscreen refused, fell back to borderless");
                     }
                 }
@@ -13212,15 +13213,23 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Deferred startup borderless request handled on the window-owning thread.
+const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C50;
+
 /// For the procedure of a window (the title's, through `larp-hle`, or
-/// ours), before anything else sees `message`: true if it is Alt+Enter in
-/// the window the picture is shown in, which then goes no further. The key
+/// ours), before anything else sees `message`: true if it is Alt+Enter or
+/// the deferred startup borderless message in the window the picture is
+/// shown in, which then goes no further. The key
 /// switches that window between how it was and a borderless window over
 /// its monitor ([`switch_borderless`]). The swap chain is not touched: its
 /// buffers keep the title's size and stretch to the window, as they do to
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_BORDERLESS && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        switch_borderless(HWND(hwnd));
+        return true;
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
