@@ -13859,9 +13859,6 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-/// Deferred startup borderless request handled on the window-owning thread.
-const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C50;
-
 /// For the procedure of a window (the title's, through `larp-hle`, or
 /// ours), before anything else sees `message`: true if it is Alt+Enter or
 /// the deferred startup borderless message in the window the picture is
@@ -13871,8 +13868,6 @@ const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C50;
 /// buffers keep the title's size and stretch to the window, as they do to
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
-<<<<<<< HEAD
-=======
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
@@ -13900,7 +13895,6 @@ pub fn set_borderless(on: bool) -> bool {
     }
 }
 
->>>>>>> main
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
