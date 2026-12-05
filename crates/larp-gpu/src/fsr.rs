@@ -290,7 +290,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .and_then(|want| {
-            ffx::versions(ffx::CREATE_UPSCALE)
+            ffx::versions(library, ffx::CREATE_UPSCALE)
                 .into_iter()
                 .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
                 .map(|(id, name)| {
