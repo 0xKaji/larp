@@ -29,7 +29,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -856,15 +856,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
-/// With each listed pipeline the quad mask variant ([`Pending::quad_of`])
-/// if it draws to a target set a variant was drawn with. The title sets a
-/// quad sample mask for the fading draws of its G-buffer draw lists, LOD
-/// cross-fades and entity alpha, and one title pipeline serves its masked
-/// and unmasked draws:
-/// which pipelines fade is said only at the draw, but a creation
-/// says what it draws to. In one run 382 of the 451 pipelines with a
-/// variant drew to the two six-target sets, which 6,924 of the listed
-/// creations do.
+/// Prewarm quad mask variants ([`Pending::quad_of`]) only for pipeline
+/// keys a previous draw requested. Many pipelines share render targets
+/// with fading draws but never use the mask. A first request for a new
+/// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -873,11 +868,6 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -889,12 +879,10 @@ fn listed() {
                 without_shader += 1;
                 continue;
             };
-            let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            let p = shared(Pending::new(shaders, graphics));
+            let p = shared(Pending::new(shaders, listed.graphics()));
             queue(&p);
             queued += 1;
-            if variant {
+            if p.graphics.is_some() && with_variant.contains(p.key()) {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
@@ -903,7 +891,6 @@ fn listed() {
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
-            their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -1004,7 +991,16 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
-                    tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
+                    tracing::info!(
+                        made,
+                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        "pipelines: every queued one is made, the title gets its input"
+                    );
+                    if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
+                        preload_done(made);
+                    }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1239,6 +1235,23 @@ fn worker_count() -> usize {
     workers
 }
 
+/// The pipeline workers' stack size, if not the default (2 MiB).
+///
+/// The host driver compiles on these threads: under Wine, vkd3d-proton's
+/// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
+/// the title's programs (taken from the Darner fork, `0a7cc751e`).
+/// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
+/// under Wine, the default elsewhere. Reserved, not committed: it costs
+/// address space, not memory.
+fn worker_stack() -> Option<usize> {
+    let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    match mb {
+        Some(0) => None,
+        Some(mb) => Some(mb.min(1024) << 20),
+        None => crate::host::on_wine().then_some(64 << 20),
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1246,9 +1259,11 @@ fn workers() -> bool {
         let mut running = false;
         let workers = worker_count();
         for i in 0..workers {
-            let spawned = std::thread::Builder::new()
-                .name(format!("larp-pipelines-{i}"))
-                .spawn(|| {
+            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+            if let Some(stack) = worker_stack() {
+                builder = builder.stack_size(stack);
+            }
+            let spawned = builder.spawn(|| {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
                     unsafe {
@@ -1355,6 +1370,21 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
+}
+
+/// `LARP_PRELOAD=1` (off unless set): the run only makes the pipelines the
+/// list of earlier runs names, then leaves before any input, once the
+/// list and the blobs are on disk; the next start finds them all and its
+/// hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 10): how long
+/// it waits for the blob writer before leaving.
+fn preload_done(made: u64) {
+    super::blobs::save_created();
+    // The blobs are written by their own thread: give it time to drain.
+    std::thread::sleep(Duration::from_secs(
+        std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(10),
+    ));
+    tracing::info!(made, "pipelines: preload done, leaving");
+    std::process::exit(0);
 }
 
 #[cfg(test)]
