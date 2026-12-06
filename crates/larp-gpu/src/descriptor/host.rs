@@ -2175,6 +2175,14 @@ macro_rules! once {
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
+    // Promote single cubes to 1-cube arrays so all RDNA2 `dim = 3` image ops
+    // lower uniformly as DXIL `TextureCubeArray`.
+    if words[1] == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
+        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
+        words[8] = words[6];
+        words[6] = 0;
+        words[7] = 1;
+    }
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -2972,6 +2980,13 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
             2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
             // Texture1D and Texture2D arrays.
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // TextureCubeArray: First2DArrayFace + 6 * NumCubes within depth.
+            10 => {
+                within(words[at], words[at + 1], mips)
+                    && words[at + 2] < depth
+                    && words[at + 3] > 0
+                    && u64::from(words[at + 3]) * 6 <= u64::from(depth - words[at + 2])
+            }
             _ => true,
         }
     };
@@ -4305,11 +4320,17 @@ mod tests {
         assert!(float(null_view_desc()));
         // R8G8B8A8_UNORM, R32_UINT, R16G16B16A16_SINT, R8_UINT, none, BC7.
         for format in [28, 42, 14, 62, 0, 98] {
-            // Texture1D to a cube's array.
+            // Texture1D to a cube's array (single cubes promote to 1-cube
+            // arrays to match the shader translator's `TextureCubeArray`).
             for dimension in 2..=10 {
                 let desc = null_like_desc(&[format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
                 assert!(float(desc), "format {format}, dimension {dimension}");
-                assert_eq!(desc.ViewDimension.0 as u32, dimension);
+                let expected = if dimension == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
+                    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32
+                } else {
+                    dimension
+                };
+                assert_eq!(desc.ViewDimension.0 as u32, expected);
             }
             // No dimension, a buffer, a structure: the 2D null of `null_view`.
             for dimension in [0, 1, 11] {
@@ -4378,5 +4399,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn srv_desc_promotes_texture_cube_to_single_cube_array() {
+        let cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MostDetailedMip: 2,
+                    MipLevels: 4,
+                    ResourceMinLODClamp: 1.5,
+                },
+            },
+        };
+        // SAFETY: 40-byte POD layout.
+        let words: [u32; 10] = unsafe { *std::ptr::from_ref(&cube).cast() };
+        let promoted = srv_desc(&words);
+        assert_eq!(promoted.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+        // SAFETY: `ViewDimension` was promoted to `TEXTURECUBEARRAY`.
+        let array = unsafe { promoted.Anonymous.TextureCubeArray };
+        assert_eq!(array.MostDetailedMip, 2);
+        assert_eq!(array.MipLevels, 4);
+        assert_eq!(array.First2DArrayFace, 0);
+        assert_eq!(array.NumCubes, 1);
+        assert_eq!(array.ResourceMinLODClamp, 1.5);
     }
 }
