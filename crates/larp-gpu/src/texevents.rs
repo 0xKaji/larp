@@ -370,11 +370,6 @@ fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
     made
 }
 
-/// The shape of a texture of description `key` whose view shows the levels
-/// from `first` on. A placed texture holds them where the layout puts them
-/// at the start of its memory (else all levels); a mip handle's texture
-/// (`handle`) holds them always, of every slice: its levels come from the
-/// handle's reads and card copies, not from title memory.
 /// Returns the coarsest mip level in `0..=held` whose dimensions remain
 /// multiples of `block`, falling back to `0` so block-compressed uploads
 /// without unaligned-block support still start on a valid block boundary.
@@ -392,6 +387,11 @@ fn coarsest_block_aligned_base(width: u32, height: u32, block: u32, held: u32) -
         .unwrap_or(0)
 }
 
+/// The shape of a texture of description `key` whose view shows the levels
+/// from `first` on. A placed texture holds them where the layout puts them
+/// at the start of its memory (else all levels); a mip handle's texture
+/// (`handle`) holds them always, of every slice: its levels come from the
+/// handle's reads and card copies, not from title memory.
 fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     let layout = crate::resource::placed_layout(key)?;
     let mips = layout.desc.mips;
