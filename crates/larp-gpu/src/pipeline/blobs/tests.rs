@@ -313,3 +313,34 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn queue_budget_allows_oversized_empty_blob_rejects_when_full_and_recovers() {
+    let budget = QueueBudget::new(1024);
+    assert!(budget.try_acquire(4096));
+    assert!(!budget.try_acquire(1));
+    budget.release(4096);
+    assert!(budget.try_acquire(512));
+    assert!(budget.try_acquire(512));
+    assert!(!budget.try_acquire(1));
+    budget.release(512);
+    assert!(budget.try_acquire(256));
+}
+
+#[test]
+fn blobs_skip_persistence_without_blocking_when_budget_is_saturated() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let budget = QueueBudget::new(1024);
+    assert!(budget.try_acquire(1024));
+
+    let blob: Arc<[u8]> = Arc::from(BLOB_A);
+    assert!(!keep_with_budget(&store, &budget, PSO, blob.clone(), false));
+    assert!(!entry(&store).exists());
+    assert!(store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+    // Process-only stores without a disk scope still retain blobs in memory.
+    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None));
+    assert!(keep_with_budget(&mem_only, &budget, PSO, blob, false));
+    assert!(mem_only.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(PSO));
+}
