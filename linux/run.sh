@@ -240,6 +240,13 @@ case "$GPU_VENDOR" in
     ;;
   amd)
     export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
+    # The glass prepass is left out for AMD's Windows compiler (amdxc64), which
+    # RADV is not: keep it.
+    export LARP_AMD_GLASS_PREPASS="${LARP_AMD_GLASS_PREPASS:-1}"
+    if [[ -z "${LARP_FSR_PATH:-}" && -f "$LARP_LINUX_FSR_DIR/amd_fidelityfx_loader_dx12.dll" ]]; then
+      LARP_FSR_PATH="$(larp_to_wine_path "$LARP_LINUX_FSR_DIR")"
+      export LARP_FSR_PATH
+    fi
     if [[ "${LARP_RADV_TRANSFER_QUEUE:-0}" == "1" ]]; then
       case ",${RADV_EXPERIMENTAL:-}," in
         *,transfer_queue,*) ;;

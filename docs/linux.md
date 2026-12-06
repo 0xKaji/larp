@@ -103,7 +103,9 @@ Once configured, you can start the game simply with:
 ### AMD
 
 - Defaults `AMD_VULKAN_ICD=RADV`.
-- If you supply `amd_fidelityfx_loader_dx12.dll` and point `LARP_FSR_PATH` at its folder (as a `Z:\...` Windows path), `linux/run.sh` enables FSR upscaling automatically.
+- `linux/setup.sh` fetches AMD's signed FidelityFX DLLs (SDK v2.4.0: loader, FSR 4 upscaler, frame generation; SHA-256 checked) into `~/.local/share/larp/fsr/` (`--skip-fsr` to skip). `linux/run.sh` then sets `LARP_FSR_PATH` to that folder and enables FSR upscaling (`balanced`). A `LARP_FSR_PATH` of your own (a `Z:\...` Windows path) takes precedence.
+- FSR 4's ML frame generation needs an `amdxc64.dll` that exports `UpdateFfxApiProviderEx` (GE-Proton 11, proton-cachyos); Proton Experimental's does not. Set `PROTONPATH` to such a Proton and `LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR=fsr`.
+- `LARP_AMD_GLASS_PREPASS=1` by default: the breakable-glass prepass is left out only for AMD's Windows compiler (`amdxc64`), which RADV is not.
 
 ---
 
