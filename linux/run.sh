@@ -184,7 +184,13 @@ DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
 
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
-export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
+# When LARP_PIPELINE_BLOBS=0 (#732 RADV/RDNA2 workaround), avoid forcing
+# vkd3d-proton's pipeline_library_app_cache unless the user set VKD3D_CONFIG.
+_blobs_lower="${LARP_PIPELINE_BLOBS:-1}"
+_blobs_lower="${_blobs_lower,,}"
+if [[ "$_blobs_lower" != "0" && "$_blobs_lower" != "off" ]]; then
+  export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
+fi
 
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE")}"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"
@@ -200,7 +206,8 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
 fi
 
 export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
-export LARP_PRELOAD_THREADS="${LARP_PRELOAD_THREADS:-$PRELOAD_DEFAULT}"
+# Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
+# RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
@@ -233,6 +240,13 @@ case "$GPU_VENDOR" in
     ;;
   amd)
     export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
+    if [[ "${LARP_RADV_TRANSFER_QUEUE:-0}" == "1" ]]; then
+      case ",${RADV_EXPERIMENTAL:-}," in
+        *,transfer_queue,*) ;;
+        ,,) export RADV_EXPERIMENTAL="transfer_queue" ;;
+        *) export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL},transfer_queue" ;;
+      esac
+    fi
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
       export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
       export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
