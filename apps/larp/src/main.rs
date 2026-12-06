@@ -17,6 +17,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod prewarm;
 mod run;
 mod shader;
 mod subrender;
@@ -101,6 +102,15 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+    },
+    /// Pre-compile listed D3D12 pipelines into the cache headlessly before launching the game.
+    Prewarm {
+        /// Worker threads (default: from LARP_PRELOAD_THREADS / RAM-tiered default).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Maximum seconds to wait for compilation before failing (0 disables timeout).
+        #[arg(long, default_value_t = 1800)]
+        timeout_secs: u64,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -221,6 +231,10 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        Command::Prewarm { jobs, timeout_secs } => {
+            let cfg = larp_core::Config::load()?;
+            prewarm::run(cfg, jobs, timeout_secs)
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -272,7 +286,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_budget_mb, Cli};
+    use super::{parse_budget_mb, Cli, Command};
     use clap::Parser;
 
     #[test]
@@ -302,6 +316,27 @@ mod tests {
             "1"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn cli_parses_prewarm_flags() {
+        let cli = Cli::try_parse_from(["larp", "prewarm", "--jobs", "8", "--timeout-secs", "900"]).unwrap();
+        match cli.command {
+            Command::Prewarm { jobs, timeout_secs } => {
+                assert_eq!(jobs, Some(8));
+                assert_eq!(timeout_secs, 900);
+            }
+            _ => panic!("expected Prewarm command"),
+        }
+
+        let bare = Cli::try_parse_from(["larp", "prewarm"]).unwrap();
+        match bare.command {
+            Command::Prewarm { jobs, timeout_secs } => {
+                assert_eq!(jobs, None);
+                assert_eq!(timeout_secs, 1800);
+            }
+            _ => panic!("expected Prewarm command"),
+        }
     }
 }
 

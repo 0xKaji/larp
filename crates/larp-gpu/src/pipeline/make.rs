@@ -127,6 +127,9 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+            if PREWARMING.load(Ordering::Relaxed) {
+                LISTED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -156,9 +159,10 @@ impl Pending {
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
+        let prewarming = PREWARMING.load(Ordering::Relaxed);
         let compute = self.computes();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
-        let keep_resident = compute || keep_graphics_pipelines() || keep_drawn;
+        let keep_drawn = !prewarming && !compute && keep_drawn_pipeline(&self.key);
+        let keep_resident = !prewarming && (compute || keep_graphics_pipelines() || keep_drawn);
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -169,6 +173,9 @@ impl Pending {
                 return;
             }
             made = host();
+        }
+        if prewarming && made.is_none() {
+            LISTED_SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
@@ -1065,11 +1072,15 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+fn ensure_listed() {
+    static LISTED: std::sync::Once = std::sync::Once::new();
+    LISTED.call_once(listed);
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    ensure_listed();
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     queue(&p);
@@ -1088,7 +1099,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    let prewarming = PREWARMING.load(Ordering::Relaxed);
+    if !prewarming {
+        HOLD.store(true, Ordering::Relaxed);
+    }
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let bytes = super::created::container_bytes();
@@ -1121,17 +1135,119 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_COUNT.store((queued + variants) as usize, Ordering::Relaxed);
+        LISTED_SKIPPED.fetch_add(without_shader as usize, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
-    progress();
+    if !prewarming {
+        progress();
+    }
 }
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+static PREWARMING: AtomicBool = AtomicBool::new(false);
+static LISTED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LISTED_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+static JOB_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Summary returned by [`prewarm_catalog`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrewarmReport {
+    pub listed: usize,
+    pub compiled: usize,
+    pub cached: usize,
+    pub skipped: usize,
+    pub blobs_not_written: u64,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+}
+
+fn prewarm_wait_expired(elapsed: Duration, timeout: Duration) -> bool {
+    !timeout.is_zero() && elapsed >= timeout
+}
+
+/// Headlessly compiles every pipeline listed in `created-pipelines.bin` within `timeout`
+/// and flushes cached blobs to disk without retaining live PSOs in memory.
+pub fn prewarm_catalog(jobs: Option<usize>, timeout: Duration) -> Result<PrewarmReport, String> {
+    if super::blobs::dir().is_none() {
+        return Err("pipeline cache directory is not configured".to_owned());
+    }
+    crate::host::Host::init_headless()?;
+    crate::descriptor::host::probe_view_limit();
+
+    struct PrewarmGuard;
+    impl Drop for PrewarmGuard {
+        fn drop(&mut self) {
+            PREWARMING.store(false, Ordering::Release);
+            JOB_OVERRIDE.store(0, Ordering::Relaxed);
+        }
+    }
+    PREWARMING.store(true, Ordering::Release);
+    if let Some(n) = jobs {
+        JOB_OVERRIDE.store(n.clamp(1, 64), Ordering::Relaxed);
+    }
+    let _guard = PrewarmGuard;
+
+    let began = Instant::now();
+    let finished_before = FINISHED.load(Ordering::Relaxed);
+    let made_before = super::blobs::MADE.load(Ordering::Relaxed);
+    let loaded_before = super::blobs::LOADED.load(Ordering::Relaxed);
+    let passed_before = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+    let skipped_before = LISTED_SKIPPED.load(Ordering::Relaxed);
+
+    ensure_listed();
+
+    let mut last_report = Instant::now();
+    let mut timed_out = false;
+    while !LISTED_QUEUED.load(Ordering::Acquire) || WAITING.load(Ordering::Relaxed) > 0 {
+        if prewarm_wait_expired(began.elapsed(), timeout) {
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        if last_report.elapsed() >= Duration::from_millis(500) {
+            last_report = Instant::now();
+            let done = FINISHED.load(Ordering::Relaxed).saturating_sub(finished_before);
+            let waiting = WAITING.load(Ordering::Relaxed);
+            let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(made_before);
+            let cached = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(loaded_before)
+                + super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(passed_before);
+            eprintln!(
+                "prewarm: {done}/{} pipelines ({compiled} compiled, {cached} cached, {waiting} waiting)",
+                done + waiting
+            );
+        }
+    }
+
+    super::blobs::save_created();
+    let flush_limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let flush_began = Instant::now();
+    while !flushed(super::blobs::queued_writes(), flush_began.elapsed(), flush_limit) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let blobs_not_written = super::blobs::queued_writes();
+
+    let listed = LISTED_COUNT.load(Ordering::Relaxed);
+    let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(made_before) as usize;
+    let cached = (super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(loaded_before)
+        + super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(passed_before)) as usize;
+    let skipped = LISTED_SKIPPED.load(Ordering::Relaxed).saturating_sub(skipped_before);
+
+    Ok(PrewarmReport {
+        listed,
+        compiled,
+        cached,
+        skipped,
+        blobs_not_written,
+        timed_out,
+        elapsed_ms: began.elapsed().as_millis() as u64,
+    })
+}
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -1494,6 +1610,12 @@ fn next() -> Arc<Pending> {
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
+    let override_jobs = JOB_OVERRIDE.load(Ordering::Relaxed);
+    if override_jobs > 0 {
+        let workers = override_jobs.clamp(1, 64);
+        tracing::info!(workers, while_held = workers, "host pipeline workers: started");
+        return (workers, workers);
+    }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
@@ -2004,5 +2126,14 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(budgeted_wait(false, false, true, b), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn prewarm_wait_expires_only_when_nonzero_timeout_is_reached() {
+        let s = Duration::from_secs;
+        assert!(!prewarm_wait_expired(s(10), s(0)));
+        assert!(!prewarm_wait_expired(s(1799), s(1800)));
+        assert!(prewarm_wait_expired(s(1800), s(1800)));
+        assert!(prewarm_wait_expired(s(1900), s(1800)));
     }
 }

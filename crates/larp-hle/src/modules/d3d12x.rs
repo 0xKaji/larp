@@ -43,11 +43,21 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
 }
 
 pub use larp_gpu::pipeline::{
-    configure_graphics_pipeline_residency, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
+    PrewarmReport, configure_graphics_pipeline_residency, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;
+
+/// Initializes the host D3D12 device headlessly (without a window or swap chain).
+pub fn init_headless() -> Result<(), String> {
+    larp_gpu::init_headless()
+}
+
+/// Pre-compiles pipelines listed in `created-pipelines.bin` headlessly within `timeout`.
+pub fn prewarm_catalog(jobs: Option<usize>, timeout: std::time::Duration) -> Result<PrewarmReport, String> {
+    larp_gpu::pipeline::prewarm_catalog(jobs, timeout)
+}
 
 /// Caps implicit swapchain sizing (used when no explicit resolution was requested)
 /// so a high-res UI overlay plane does not inflate a default Series S swapchain to 4K.
