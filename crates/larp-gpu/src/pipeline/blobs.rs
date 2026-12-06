@@ -486,11 +486,13 @@ struct Counts {
     absent: AtomicU64,
     damaged: AtomicU64,
     /// Entries written, and their bytes (header included); writes that
-    /// failed; `GetCachedBlob` calls that failed.
+    /// failed; `GetCachedBlob` calls that failed; entries dropped when the
+    /// writer queue byte budget was saturated.
     written: AtomicU64,
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
+    dropped: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
@@ -512,6 +514,7 @@ static COUNTS: Counts = Counts {
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
+    dropped: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
@@ -681,6 +684,10 @@ impl QueueBudget {
         *used = used.saturating_sub(bytes);
     }
 
+    fn has_room(&self) -> bool {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner()) < self.limit
+    }
+
     #[cfg(test)]
     fn used(&self) -> usize {
         *self.used.lock().unwrap_or_else(|e| e.into_inner())
@@ -733,6 +740,12 @@ impl Drop for Reservation {
 
 static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
 
+/// Whether the background writer queue byte budget is currently below the
+/// 64 MiB limit (`MAX_QUEUE_BYTES`).
+pub(super) fn budget_has_room() -> bool {
+    WRITER_BUDGET.has_room()
+}
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
@@ -778,6 +791,7 @@ fn keep_with_sender(
         return true;
     };
     let Some(reservation) = budget.reserve(blob.len()) else {
+        COUNTS.dropped.fetch_add(1, Relaxed);
         return false;
     };
     let Some(sender) = sender else {
@@ -970,6 +984,7 @@ fn say(at: &str) {
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
+        dropped = COUNTS.dropped.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
         writes = %COUNTS.write.text(),
@@ -980,8 +995,9 @@ fn say(at: &str) {
         blob_mb = %blob_mb,
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
          on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
+         thread and their MB, entries dropped due to writer byte budget saturation, its queue now and at most, \
+         and the times: writes, GetCachedBlob, reads, creation with a blob and without by kind, and the MB of \
+         the blobs created with by kind"
     );
 }
 

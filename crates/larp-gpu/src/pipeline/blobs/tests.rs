@@ -327,8 +327,14 @@ fn queue_budget_allows_oversized_empty_blob_rejects_when_full_and_recovers() {
     assert!(budget.try_acquire(256));
 }
 
+fn dropped_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn blobs_skip_persistence_without_blocking_when_budget_is_saturated() {
+    let _serial = dropped_serial();
     let scratch = Scratch::new();
     let store = disk(&scratch.0, A);
     let budget = Arc::new(QueueBudget::new(1024));
@@ -420,4 +426,121 @@ fn writer_releases_injected_budget_on_success_failure_and_shutdown() {
     assert_eq!(budget.used(), blob.len());
     drop(rx);
     assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn budget_has_room_tracks_limit_and_recovery() {
+    assert_eq!(WRITER_BUDGET.limit, 64 << 20);
+    assert!(budget_has_room());
+
+    let budget = QueueBudget::new(1024);
+    assert!(budget.has_room());
+    assert!(budget.try_acquire(512));
+    assert!(budget.has_room());
+    assert!(budget.try_acquire(512));
+    assert!(!budget.has_room());
+    budget.release(512);
+    assert!(budget.has_room());
+    budget.release(512);
+    assert!(budget.has_room());
+
+    // An oversized empty-queue write also saturates `has_room` until drained.
+    assert!(budget.try_acquire(4096));
+    assert!(!budget.has_room());
+    budget.release(4096);
+    assert!(budget.has_room());
+}
+
+#[test]
+fn dropped_counter_increments_on_saturation_and_appears_in_counts_log() {
+    let _serial = dropped_serial();
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let budget = Arc::new(QueueBudget::new(1024));
+    let blob: Arc<[u8]> = Arc::from(BLOB_A);
+    let before = COUNTS.dropped.load(Relaxed);
+
+    assert!(budget.try_acquire(1024));
+    assert!(!budget.has_room());
+    assert!(!keep_with_budget(&store, &budget, PSO, blob.clone(), false));
+    assert_eq!(COUNTS.dropped.load(Relaxed), before + 1);
+    assert!(!keep_with_budget(&store, &budget, PSO, blob.clone(), false));
+    assert_eq!(COUNTS.dropped.load(Relaxed), before + 2);
+
+    // Memory-only stores and non-budget send failures do not count as budget drops.
+    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None));
+    assert!(keep_with_budget(&mem_only, &budget, PSO, blob.clone(), false));
+    assert_eq!(COUNTS.dropped.load(Relaxed), before + 2);
+
+    budget.release(1024);
+    assert!(budget.has_room());
+    assert!(!keep_with_sender(
+        &store,
+        BudgetRef::Shared(Arc::clone(&budget)),
+        None,
+        PSO,
+        blob.clone(),
+        false,
+    ));
+    assert_eq!(COUNTS.dropped.load(Relaxed), before + 2);
+
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    drop(rx);
+    let tx = Mutex::new(tx);
+    assert!(!keep_with_sender(
+        &store,
+        BudgetRef::Shared(Arc::clone(&budget)),
+        Some(&tx),
+        PSO,
+        blob,
+        false,
+    ));
+    assert_eq!(COUNTS.dropped.load(Relaxed), before + 2);
+
+    struct DroppedField(Option<u64>);
+    impl tracing::field::Visit for DroppedField {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            if field.name() == "dropped" {
+                self.0 = Some(value);
+            }
+        }
+
+        fn record_debug(
+            &mut self,
+            _field: &tracing::field::Field,
+            _value: &dyn std::fmt::Debug,
+        ) {
+        }
+    }
+
+    struct Capture(Arc<Mutex<Option<u64>>>);
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::DEBUG
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = DroppedField(None);
+            event.record(&mut visitor);
+            if let Some(dropped) = visitor.0 {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(dropped);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let logged = Arc::new(Mutex::new(None));
+    tracing::subscriber::with_default(Capture(Arc::clone(&logged)), || say("saturation test"));
+    assert_eq!(*logged.lock().unwrap_or_else(|e| e.into_inner()), Some(before + 2));
 }
