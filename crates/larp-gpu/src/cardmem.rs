@@ -174,6 +174,28 @@ impl LocalLook {
 
 static LOOK_REVISION: AtomicU64 = AtomicU64::new(0);
 
+/// Closes a snapshot refresh's odd revision even if the refresh unwinds.
+struct RevisionWrite<'a>(&'a AtomicU64);
+
+impl<'a> RevisionWrite<'a> {
+    fn begin(revision: &'a AtomicU64) -> Self {
+        revision.fetch_add(1, AcqRel);
+        Self(revision)
+    }
+}
+
+impl Drop for RevisionWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Release);
+    }
+}
+
+/// Runs a snapshot write with an odd revision, closing it on success or unwind.
+fn write_revision<T>(revision: &AtomicU64, write: impl FnOnce() -> T) -> T {
+    let _revision_write = RevisionWrite::begin(revision);
+    write()
+}
+
 thread_local! {
     static LOCAL_LOOK: Cell<Option<LocalLook>> = const { Cell::new(None) };
 }
@@ -209,21 +231,28 @@ fn look() -> (Option<Figures>, u64) {
 
     // Odd means a refresh is in progress. Readers which observed the old
     // even revision must retry instead of accepting a mixed snapshot.
-    LOOK_REVISION.fetch_add(1, AcqRel);
-    let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    // `write_revision` restores even parity if any part of the refresh unwinds.
+    write_revision(&LOOK_REVISION, || {
+        let asked = ASKED.load(Relaxed);
+        l.figures = crate::host::host()
+            .and_then(|h| h.video_memory())
+            .map(|[system, used, ..]| Figures {
+                budget: if asked == 0 {
+                    system
+                } else {
+                    system.min(asked)
+                },
+                system,
+                used,
+            });
+        l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        PLACED_SINCE.store(0, Relaxed);
+        (l.frame, l.at) = (frame, Some(Instant::now()));
+        add(LOOKS, 1);
+        if l.figures.is_some_and(|f| f.used > f.target()) {
+            add(LOOKS_OVER, 1);
+        }
     });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
-    add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
-    }
-    LOOK_REVISION.fetch_add(1, Release);
     let snapshot = LocalLook {
         frame: l.frame,
         at: l.at.expect("just set above"),
@@ -434,5 +463,63 @@ mod tests {
         assert!(!snapshot.valid(17, 10, at));
         assert!(!snapshot.valid(17, 9, at));
         assert!(!snapshot.valid(17, 8, at + HELD));
+    }
+
+    #[test]
+    fn revision_write_restores_even_parity_after_unwind_and_allows_refresh() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let revision = AtomicU64::new(0);
+        let at = Instant::now();
+        let old = LocalLook {
+            frame: 17,
+            at,
+            revision: 0,
+            figures: None,
+            heaps: 0,
+        };
+
+        let mut values = (None, 0);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            write_revision(&revision, || {
+                values = (None, 2048);
+                panic!("injected snapshot refresh failure");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            values.1, 2048,
+            "the injected refresh reached its partial-write point"
+        );
+
+        let after_unwind = revision.load(Acquire);
+        assert_eq!(
+            after_unwind & 1,
+            0,
+            "an unwound writer must close its revision"
+        );
+        assert!(
+            !old.valid(17, after_unwind, at),
+            "the pre-panic snapshot must be invalidated"
+        );
+
+        // A subsequent refresh must publish a new, usable local snapshot.
+        let (figures, heaps) = write_revision(&revision, || {
+            values = (None, 4096);
+            values
+        });
+        assert_eq!(values.1, 4096);
+        let refreshed = LocalLook {
+            frame: 18,
+            at: Instant::now(),
+            revision: revision.load(Acquire),
+            figures,
+            heaps,
+        };
+        assert!(refreshed.valid(18, revision.load(Acquire), Instant::now()));
+        LOCAL_LOOK.with(|cache| cache.set(Some(refreshed)));
+        assert!(LOCAL_LOOK.try_with(Cell::get).unwrap().is_some_and(|look| {
+            look.valid(18, revision.load(Acquire), Instant::now()) && look.heaps == 4096
+        }));
     }
 }
