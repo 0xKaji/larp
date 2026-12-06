@@ -185,8 +185,8 @@ void splat(float2 pos, uint key, uint tie, float4 v)
     // screen is what was in front. A second atomic pass (`PASS == 8`) resolves exact `(band, inv_speed)` ties using
     // the collision-free linear source index `tie` (`uint(o.y) * rsz.x + uint(o.x) + 1u`), so at most one source
     // texel writes each destination texel in `PASS == 3`, eliminating non-atomic overwrite shimmer on outlines.
-    const uint inv_speed = 255u - uint(min(int(length(v.xy)), 255));
-    const uint band = (v.z > 0.0) ? (uint(clamp(int(floor((log2(v.z) + 40.0) * 3.8018)), 0, 159)) + 2u) : 1u;
+    const uint inv_speed = 255u - uint(clamp(length(v.xy), 0.0, 255.0));
+    const uint band = (v.z > 0.0) ? (uint(clamp(floor((log2(v.z) + 40.0) * 3.8018), 0.0, 159.0)) + 2u) : 1u;
     const uint key = (band << 8) | inv_speed;
     const uint tie = uint(o.y) * rsz.x + uint(o.x) + 1u;
     splat(float2(o) + (1.0 - t) * v.xy, key, tie, float4(v.xy, v.z, 1.0));
@@ -236,7 +236,7 @@ void splat(float2 pos, uint key, uint tie, float4 v)
         return;
     if (lvl[level][o].w > 0.5)
         return;
-    const float4 p = lvl[level + 1][min(o / 2, int2(active_parent) - 1)];
+    const float4 p = lvl[level + 1][min(int2(id.xy >> 1u), int2(active_parent) - 1)];
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
 }

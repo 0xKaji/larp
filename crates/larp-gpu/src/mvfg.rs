@@ -552,23 +552,23 @@ impl Context {
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+                dispatch(PREP, tables[0], &base, base.rsz);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
                     dispatch(CLEAR, table, &c, self.level_size[0]);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(TIE, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch(KEYS, table, &c, base.rsz);
+                    dispatch(TIE, table, &c, base.rsz);
+                    dispatch(SCATTER, table, &c, base.rsz);
                     for l in 0..LEVELS {
                         c.level = l as u32;
                         dispatch(DOWN, table, &c, self.level_size[l + 1]);
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch(UP, table, &c, active_mip_size(base.rsz, l as u32));
                     }
                     c.level = 0;
                 }
@@ -693,10 +693,10 @@ mod tests {
     /// Mirrors `mvfg.hlsl` `PASS == 2/8/3` key/tie calculation.
     fn scatter_score_and_tie(o: [u32; 2], rsz: [u32; 2], vxy: [f32; 2], vz: f32) -> (u32, u32) {
         let len = (vxy[0] * vxy[0] + vxy[1] * vxy[1]).sqrt();
-        let inv_speed = 255u32 - (len as i32).min(255).max(0) as u32;
+        let inv_speed = 255u32 - len.clamp(0.0, 255.0) as u32;
         let band = if vz > 0.0 {
-            let q = ((vz.log2() + 40.0) * 3.8018).floor() as i32;
-            (q.clamp(0, 159) as u32) + 2
+            let q = ((vz.log2() + 40.0) * 3.8018).floor().clamp(0.0, 159.0) as u32;
+            q + 2
         } else {
             1
         };
@@ -795,6 +795,11 @@ mod tests {
         assert!(far_obj > sky_slow);
         assert!(near_fast > far_obj);
         assert!(near_slow > near_fast);
+        // Extreme motion / depth values stay bounded without overflowing band or inv_speed.
+        let (huge_mv_key, _) = scatter_score_and_tie([5, 0], rsz, [1e20, 0.0], 0.5);
+        let (near_max_key, _) = scatter_score_and_tie([6, 0], rsz, [0.0, 0.0], 1e20);
+        assert!(huge_mv_key >= 256);
+        assert!(near_max_key >= near_slow);
     }
 
     #[test]
@@ -808,6 +813,14 @@ mod tests {
         });
         assert!((scaled[0] - 15.0).abs() < 1e-5);
         assert!((scaled[1] + 9.0).abs() < 1e-5);
+
+        // Shrinking from 1080p in A to 720p in B scales vectors down to 720p space.
+        let shrunk = sample_m_a([1919, 1079], rsz_a, rsz_b, |q| {
+            assert_eq!(q, [1919, 1079]);
+            [15.0, -9.0]
+        });
+        assert!((shrunk[0] - 10.0).abs() < 1e-5);
+        assert!((shrunk[1] + 6.0).abs() < 1e-5);
 
         // Out-of-bounds edge coordinates clamp cleanly to [0, rszA - 1].
         let clamped_neg = sample_m_a([-5, -3], rsz_b, rsz_a, |q| {
@@ -852,14 +865,27 @@ mod tests {
         }
         assert_eq!(cleared_level0, 2560 * 1440);
         assert_eq!(keys_written, 1919 * 1079);
+        let max_active_slot = ((active[1] - 1) * active[0] + (active[0] - 1)) * 2;
+        assert!(u64::from(max_active_slot + 1) < key_buffer_elements(alloc));
 
-        // DOWN + UP across all mip levels clamp parent reads to active_parent - 1 at edge texels.
-        for l in 0..LEVELS as u32 {
-            let fine = active_mip_size(active, l);
-            let parent = active_mip_size(active, l + 1);
-            let max_edge = [fine[0] - 1, fine[1] - 1];
-            let mapped = [(max_edge[0] / 2).min(parent[0] - 1), (max_edge[1] / 2).min(parent[1] - 1)];
-            assert!(mapped[0] < parent[0] && mapped[1] < parent[1]);
+        // DOWN + UP across all mip levels clear tails, bound child reads, and clamp parent reads down to 1x1.
+        for active_case in [active, [1, 1]] {
+            for l in 0..LEVELS as u32 {
+                let fine = active_mip_size(active_case, l);
+                let parent = active_mip_size(active_case, l + 1);
+                let alloc_dst = active_mip_size(alloc, l + 1);
+                assert!(parent[0] <= alloc_dst[0] && parent[1] <= alloc_dst[1]);
+                for j in 0..4u32 {
+                    let q = [(parent[0] - 1) * 2 + (j & 1), (parent[1] - 1) * 2 + (j >> 1)];
+                    let in_bounds = q[0] < fine[0] && q[1] < fine[1];
+                    if j == 0 {
+                        assert!(in_bounds);
+                    }
+                }
+                let max_edge = [fine[0] - 1, fine[1] - 1];
+                let mapped = [(max_edge[0] / 2).min(parent[0] - 1), (max_edge[1] / 2).min(parent[1] - 1)];
+                assert!(mapped[0] < parent[0] && mapped[1] < parent[1]);
+            }
         }
 
         // Shader uses two-slot keys and does not wrap ties at 8 bits.
