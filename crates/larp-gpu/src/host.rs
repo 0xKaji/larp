@@ -10825,6 +10825,19 @@ impl HostList {
         Some(layout)
     }
 
+    /// Current per-subresource layouts of `copy` at this point in the list's
+    /// recording: submitted layouts with this list's barrier entries applied.
+    pub(crate) fn layouts_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> crate::resource::Layouts {
+        let mut layouts = copy.snapshot_layouts();
+        let shape = copy.shape();
+        for (held, sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if std::sync::Arc::ptr_eq(held, copy) {
+                layouts.apply(shape, *sub, *stated);
+            }
+        }
+        layouts
+    }
+
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
     /// is about to be used in this list in a way that needs legacy state
     /// `wanted`: moved there from the state the list has it in, its resting
