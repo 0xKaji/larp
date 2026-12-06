@@ -40,11 +40,12 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -680,46 +681,94 @@ pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
 }
 
-/// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
-    }
-    COUNTS.queue.fetch_sub(1, Relaxed);
+static FLUSH: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Number of background blob writer threads to run concurrently.
+fn writer_count(logical: usize) -> usize {
+    (logical / 4).clamp(2, 4)
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
+fn created_dirs() -> &'static RwLock<HashSet<PathBuf>> {
+    CREATED_DIRS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// Ensures `parent` exists on disk, hitting the in-memory set after first creation.
+fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
+    let cache = created_dirs();
+    if cache.read().unwrap_or_else(|e| e.into_inner()).contains(parent) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)?;
+    cache.write().unwrap_or_else(|e| e.into_inner()).insert(parent.to_path_buf());
+    Ok(())
+}
+
+/// Removes a completed job's blob if a later job has not replaced it.
+fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+    {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+            pending.remove(name);
+        }
+    }
+    if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
+        let (lock, done) = &FLUSH;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
+
+/// Sends `job` to the writer pool, started on first use; whether it went.
 fn send(job: Job) -> bool {
+    static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
+        let jobs = Arc::new(Mutex::new(jobs));
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = writer_count(logical);
+        let mut started = 0usize;
+        for i in 0..count {
+            let jobs = Arc::clone(&jobs);
+            let spawned = std::thread::Builder::new()
+                .name(format!("larp-pipeline-blobs-{i}"))
+                .spawn(move || {
+                    // Below the title's threads and ours that it waits for.
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
+                    loop {
+                        let Ok(job) = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv() else {
+                            break;
+                        };
+                        match job {
+                            Job::Entry { dir, pending, name, blob, replace } => {
+                                write(&dir, &name, &blob, replace);
+                                forget(&pending, &name, &blob);
+                            }
+                            Job::Created => {
+                                let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                save_created();
+                                say("a save of the list");
+                            }
+                        }
                     }
-                }
+                });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, worker = i, "pipeline blobs: writer thread not started");
+            } else {
+                started += 1;
             }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
+        }
+        if started > 0 {
+            Some(Mutex::new(sender))
+        } else {
+            tracing::warn!("pipeline blobs: no thread to write them, pipelines are not kept");
+            None
         }
     });
     writer
@@ -727,7 +776,7 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
+/// Writes the entry named `name` (on a writer thread): to a unique temporary
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
@@ -736,17 +785,42 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
-            file.write_all(blob)
-        })
-        .and_then(|()| std::fs::rename(&tmp, &path));
+    let seq = TMP_SEQ.fetch_add(1, Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            ensure_parent_dir(parent)?;
+        }
+        let mut file = match std::fs::File::create(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    created_dirs().write().unwrap_or_else(|e| e.into_inner()).remove(parent);
+                    ensure_parent_dir(parent)?;
+                }
+                std::fs::File::create(&tmp)?
+            }
+            Err(e) => return Err(e),
+        };
+        use std::io::Write;
+        thread_local! {
+            static WRITE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        WRITE_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            buf.reserve(HEADER + blob.len());
+            buf.extend_from_slice(&header(blob));
+            buf.extend_from_slice(blob);
+            let res = file.write_all(&buf);
+            if buf.capacity() > (4 << 20) {
+                buf.shrink_to(1 << 20);
+            }
+            res
+        })?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
@@ -785,10 +859,17 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
-    let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(10));
+    let (lock, done) = &FLUSH;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while COUNTS.queue.load(Acquire) > 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, remaining).unwrap_or_else(|e| e.into_inner()).0;
     }
+    drop(held);
     say("the end");
 }
 
