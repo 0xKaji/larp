@@ -19,10 +19,11 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -69,10 +70,15 @@ const MANIFEST: &str = "manifest";
 const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+/// Readers share access; mutations (commit, delete, migration) are exclusive.
+static SAVES: RwLock<()> = RwLock::new(());
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+fn saves_read() -> std::sync::RwLockReadGuard<'static, ()> {
+    SAVES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn saves_write() -> std::sync::RwLockWriteGuard<'static, ()> {
+    SAVES.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -141,6 +147,8 @@ struct Version {
     display: String,
     /// Blob names; blob `i` is the file `i`.
     blobs: Vec<String>,
+    /// Byte length of each blob, captured while verifying completeness.
+    sizes: Vec<u64>,
 }
 
 impl Version {
@@ -149,9 +157,15 @@ impl Version {
     }
 
     fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
-        let blobs = self.blobs.iter().enumerate();
-        blobs.map(|(i, n)| (n.clone(), size(i))).collect()
+        self.blobs
+            .iter()
+            .zip(&self.sizes)
+            .map(|(n, &s)| (n.clone(), s))
+            .collect()
+    }
+
+    fn total_size(&self) -> u64 {
+        self.sizes.iter().sum()
     }
 }
 
@@ -188,7 +202,7 @@ fn version_number(name: &str) -> Option<u64> {
 
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
-fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+fn current_in(dir: &Path, prune: bool) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in std::fs::read_dir(dir)? {
@@ -198,7 +212,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type()?.is_dir() { committed.push(n); }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+        } else if prune && file.strip_suffix(".new").and_then(version_number).is_some() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -217,18 +231,29 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
             continue;
         }
-        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
+        let mut sizes = Vec::with_capacity(blobs.len());
+        let mut complete = true;
+        for b in 0..blobs.len() {
             match std::fs::metadata(path.join(b.to_string())) {
-                Ok(m) => Ok(ok && m.is_file()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
+                Ok(m) if m.is_file() => sizes.push(m.len()),
+                Ok(_) => {
+                    complete = false;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    complete = false;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
-        })?;
-        if !complete { continue; }
-        for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
-        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
+        if !complete { continue; }
+        if prune {
+            for old in &committed[i + 1..] {
+                let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            }
+        }
+        return Ok(Some(Version { dir: path, highest, name, display, blobs, sizes }));
     }
     if highest == 0 { Ok(None) } else {
         Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
@@ -237,8 +262,8 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
 
 /// The version of container `name` in `dir`; none for a missing container
 /// or another name that hashes alike.
-fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
-    match current(dir) {
+fn current_named_in(dir: &Path, name: &str, prune: bool) -> std::io::Result<Option<Version>> {
+    match current_in(dir, prune) {
         Ok(v) => Ok(v.filter(|v| v.name == name)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -284,29 +309,60 @@ fn commit(
     Ok(())
 }
 
-/// The containers under a provider's root, by exact name; containers in
-/// the old one-file-per-blob layout are converted first.
-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if !path.is_dir() {
-            continue;
-        }
-        if file.ends_with(".gone") {
-            let _ = std::fs::remove_dir_all(&path);
-        } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
-                out.push((v.name, path));
-            }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
+/// Converts old one-file-per-blob containers and cleans `.gone` directories
+/// under `root`, without scanning already-versioned `~` containers or taking
+/// `SAVES` unless cleanup/migration is actually needed.
+fn migrate_root(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut needs_cleanup = false;
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        if (file.ends_with(".gone") || (!file.contains('~') && decode(&file).is_some()))
+            && entry.file_type().is_ok_and(|t| t.is_dir())
         {
-            out.push((name, dir));
+            needs_cleanup = true;
+            break;
         }
     }
-    out.sort();
+    if !needs_cleanup {
+        return;
+    }
+    let _saves = saves_write();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.ends_with(".gone") {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if !file.contains('~')
+            && let Some(name) = decode(&file)
+        {
+            let _ = migrate(root, &name, &path);
+        }
+    }
+}
+
+/// The active container versions under a provider's root, sorted by name.
+fn container_versions(root: &Path) -> Vec<Version> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.contains('~')
+            && let Ok(Some(v)) = current_in(&path, false)
+        {
+            out.push(v);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -314,7 +370,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 /// a `.display` file) into a committed version, then removes it.
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
+    let done = current_named_in(&dir, name, true).ok()?.is_some(); // a crash after the commit
     if !done {
         let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
         let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
@@ -337,12 +393,35 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-fn used_bytes(root: &Path) -> u64 {
-    containers(root)
-        .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+fn used_bytes_except(root: &Path, skip_dir_name: Option<&std::ffi::OsStr>, prune: bool) -> u64 {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if skip_dir_name.is_some_and(|s| s == name.as_os_str()) {
+            continue;
+        }
+        let path = entry.path();
+        let file = name.to_string_lossy();
+        if file.ends_with(".gone") {
+            if prune {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        } else if file.contains('~') {
+            if let Ok(Some(v)) = current_in(&path, prune) {
+                total += v.total_size();
+            }
+        } else if prune
+            && let Some(decoded) = decode(&file)
+            && let Some(dir) = migrate(root, &decoded, &path)
+            && let Ok(Some(v)) = current_named_in(&dir, &decoded, true)
+        {
+            total += v.total_size();
+        }
+    }
+    total
 }
 
 struct Provider {
@@ -353,6 +432,10 @@ struct Container {
     dir: PathBuf,
 }
 struct Update {
+    inner: Arc<UpdateData>,
+}
+#[derive(Clone)]
+struct UpdateData {
     name: String,
     dir: PathBuf,
     display: Option<String>,
@@ -386,14 +469,8 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
-        let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        migrate_root(&root); // converts old containers if any exist
         Ok(Provider { root })
-    }
-
-    fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
-        remaining(&self.root)
     }
 
     fn container(&self, name: &str) -> Container {
@@ -406,8 +483,12 @@ impl Provider {
 
 /// Quota left under a provider's root, or less if the host disk is fuller.
 fn remaining(root: &Path) -> u64 {
+    let used = {
+        let _saves = saves_read();
+        used_bytes_except(root, None, false)
+    };
     QUOTA
-        .saturating_sub(used_bytes(root))
+        .saturating_sub(used)
         .min(storage::disk_free(root))
 }
 
@@ -435,11 +516,26 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
-impl Update {
+impl UpdateData {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
-        let current = match current(&self.dir) {
+        // Check `MAX_UPDATE` before acquiring `SAVES`: `Source::Kept`
+        // contributes 0 bytes, so `written` depends only on `self.changes`.
+        let written_max_check = {
+            let mut pending: Vec<(&str, usize)> = Vec::new();
+            for (name, data) in &self.changes {
+                pending.retain(|(n, _)| n != name);
+                if let Some(data) = data {
+                    pending.push((name, data.len()));
+                }
+            }
+            pending.iter().map(|(_, len)| *len).sum::<usize>()
+        };
+        if written_max_check > MAX_UPDATE {
+            return UPDATE_TOO_BIG;
+        }
+        let _saves = saves_write();
+        let current = match current_in(&self.dir, true) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return io_error(&self.dir, &e),
@@ -470,18 +566,25 @@ impl Update {
                 Source::Kept(_) => 0,
             })
             .sum();
-        if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
-        }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
-            let sizes = v.sizes();
-            let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
-            changed.map(|(_, size)| size).sum()
+            v.blobs
+                .iter()
+                .zip(&v.sizes)
+                .filter(|(n, _)| self.changes.iter().any(|(c, _)| c == *n))
+                .map(|(_, size)| *size)
+                .sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
-            return hr;
+        if (written as u64) > free {
+            return OUT_OF_LOCAL_STORAGE;
+        }
+        if (written as u64) > replaced {
+            let current_used = current.as_ref().map_or(0, Version::total_size);
+            let total_used = current_used + used_bytes_except(root, self.dir.file_name(), true);
+            if let Some(hr) = no_room(written as u64, replaced, total_used, free) {
+                return hr;
+            }
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
@@ -512,7 +615,7 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::create_dir(dir.join("v09")).unwrap();
     let c = Container { dir: dir.clone(), name: "test".into() };
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
-    let update = Update { dir: dir.clone(), name: "test".into(), display: None,
+    let update = UpdateData { dir: dir.clone(), name: "test".into(), display: None,
         changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
     assert_eq!(update.submit(), S_OK);
     assert!(dir.join("v5/manifest").is_file());
@@ -523,9 +626,9 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _saves = saves_lock();
+    let _saves = saves_write();
     let dir = container_dir(root, name);
-    match current_named(&dir, name) {
+    match current_named_in(&dir, name, true) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
@@ -541,8 +644,8 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
-    let _saves = saves_lock();
-    let version = current_named(&c.dir, &c.name)
+    let _saves = saves_read();
+    let version = current_named_in(&c.dir, &c.name, false)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
@@ -607,28 +710,21 @@ pub struct BlobInfo {
     pub size: u32,
 }
 
-/// Calls `callback` with the information of each container that passes
-/// `keep` until it returns false; never under our lock (it may call us).
-fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
-    let infos: Vec<(CString, CString, u32, u64, i64)> = {
-        let _saves = saves_lock();
-        containers(root)
-            .into_iter()
-            .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
-            .map(|v| {
-                let modified = std::fs::metadata(v.dir.join(MANIFEST))
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
-                let count = v.blobs.len() as u32;
-                (cstring(&v.name), cstring(&v.display), count, size, modified)
-            })
-            .collect()
-    };
-    for (name, display, blob_count, total_size, last_modified) in &infos {
+fn container_entry(v: &Version) -> (CString, CString, u32, u64, i64) {
+    let modified = std::fs::metadata(v.dir.join(MANIFEST))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64);
+    (cstring(&v.name), cstring(&v.display), v.blobs.len() as u32, v.total_size(), modified)
+}
+
+fn invoke_container_callbacks(
+    infos: &[(CString, CString, u32, u64, i64)],
+    context: *mut c_void,
+    callback: ContainerCallback,
+) {
+    for (name, display, blob_count, total_size, last_modified) in infos {
         let info = ContainerInfo {
             name: name.as_ptr(),
             display_name: display.as_ptr(),
@@ -643,8 +739,137 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
     }
 }
 
+/// Calls `callback` with the information of each container under `root`
+/// until it returns false; never under our lock (it may call us).
+fn report(root: &Path, context: *mut c_void, callback: ContainerCallback) {
+    let infos: Vec<(CString, CString, u32, u64, i64)> = {
+        let _saves = saves_read();
+        container_versions(root).iter().map(container_entry).collect()
+    };
+    invoke_container_callbacks(&infos, context, callback);
+}
+
 fn cstring(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_default()
+}
+
+struct SaveWorker {
+    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    ready: Condvar,
+    started: Once,
+}
+
+static WORKER: SaveWorker = SaveWorker {
+    queue: Mutex::new(VecDeque::new()),
+    ready: Condvar::new(),
+    started: Once::new(),
+};
+
+fn enqueue_work(job: impl FnOnce() + Send + 'static) {
+    WORKER.started.call_once(|| {
+        std::thread::spawn(|| {
+            larp_tracy::thread_name("xgamesave: worker");
+            super::placement::title_thread();
+            loop {
+                let job = {
+                    let mut q = WORKER.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() {
+                        q = WORKER.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    q.pop_front()
+                };
+                if let Some(job) = job {
+                    job();
+                }
+            }
+        });
+    });
+    WORKER
+        .queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(Box::new(job));
+    WORKER.ready.notify_one();
+}
+
+struct AsyncCall {
+    work: Mutex<Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>>,
+    result: Mutex<Vec<u8>>,
+}
+
+fn run_async(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+) -> HRESULT {
+    const OP_BEGIN: u32 = 0;
+    const OP_GET_RESULT: u32 = 2;
+    const OP_CLEANUP: u32 = 4;
+
+    extern "system" fn provider(op: u32, data: *const xasync::ProviderData) -> HRESULT {
+        // SAFETY: the runtime passes valid provider data; `context` is an
+        // `Arc<AsyncCall>` until `OP_CLEANUP` drops it.
+        let data = unsafe { &*data };
+        let raw = data.context.cast::<AsyncCall>();
+        match op {
+            OP_CLEANUP => {
+                // SAFETY: balances the `Arc::into_raw` passed to `XAsyncBegin`.
+                drop(unsafe { Arc::from_raw(raw) });
+            }
+            OP_BEGIN => {
+                // SAFETY: valid until `OP_CLEANUP`; take a second `Arc` for the worker.
+                let call = unsafe {
+                    Arc::increment_strong_count(raw);
+                    Arc::from_raw(raw)
+                };
+                let work = call.work.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let block = data.block as usize;
+                enqueue_work(move || {
+                    let res = work.map_or(Err(xasync::E_ABORT), |w| w());
+                    let (hr, len) = match &res {
+                        Ok(bytes) => (S_OK, bytes.len()),
+                        Err(hr) => (*hr, 0),
+                    };
+                    if let Ok(bytes) = res {
+                        *call.result.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
+                    }
+                    xasync::XAsyncComplete(block as *mut AsyncBlock, hr, len);
+                });
+            }
+            OP_GET_RESULT => {
+                // SAFETY: valid until `OP_CLEANUP`; `XAsyncGetResult` verified buffer size.
+                let call = unsafe { &*raw };
+                let bytes = call.result.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: caller checked `buffer_size >= bytes.len()`.
+                unsafe {
+                    data.buffer
+                        .cast::<u8>()
+                        .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                }
+            }
+            _ => {}
+        }
+        S_OK
+    }
+
+    let call = Arc::new(AsyncCall {
+        work: Mutex::new(Some(Box::new(work))),
+        result: Mutex::new(Vec::new()),
+    });
+    let raw = Arc::into_raw(call);
+    let hr = xasync::XAsyncBegin(
+        block,
+        raw.cast_mut().cast(),
+        identity,
+        std::ptr::null(),
+        Some(provider),
+    );
+    if hr < 0 {
+        // Refused before the call existed, so `OP_CLEANUP` will not run.
+        // SAFETY: balances `Arc::into_raw` above.
+        drop(unsafe { Arc::from_raw(raw) });
+    }
+    hr
 }
 
 static INIT: u8 = 0;
@@ -661,12 +886,13 @@ extern "system" fn initialize_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let saves = runtime::title().saves();
-    let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-        Err(NO_ACCESS)
-    } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
-    };
-    xasync::finished_with(block, (&raw const INIT).cast(), result)
+    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        return xasync::finished_with(block, (&raw const INIT).cast(), Err(NO_ACCESS));
+    }
+    let config = text(config);
+    run_async(block, (&raw const INIT).cast(), move || {
+        Provider::open(&saves, config.as_deref()).map(|p| xasync::bytes(give(p)))
+    })
 }
 extern "system" fn initialize_result(
     _: This,
@@ -684,10 +910,13 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = get(provider)
-        .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
+    let Some(p) = get(provider) else {
+        return xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), Err(E_INVALIDARG));
+    };
+    let root = p.root.clone();
+    run_async(block, (&raw const QUOTA_CALL).cast(), move || {
+        Ok(xasync::bytes(remaining(&root) as i64))
+    })
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
@@ -699,12 +928,19 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
-    };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    match (get(provider), text(name)) {
+        (Some(p), Some(name)) if valid_container(&name) => {
+            let root = p.root.clone();
+            run_async(block, (&raw const DELETE).cast(), move || {
+                let hr = delete(&root, &name);
+                if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+            })
+        }
+        (Some(_), Some(_)) => {
+            xasync::finished(block, (&raw const DELETE).cast(), INVALID_CONTAINER_NAME)
+        }
+        _ => xasync::finished(block, (&raw const DELETE).cast(), E_INVALIDARG),
+    }
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -726,7 +962,17 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
-    report(&p.root, |n| n == name, context, callback);
+    let dir = container_dir(&p.root, &name);
+    let info = {
+        let _saves = saves_read();
+        current_named_in(&dir, &name, false)
+            .ok()
+            .flatten()
+            .map(|v| container_entry(&v))
+    };
+    if let Some(entry) = info {
+        invoke_container_callbacks(&[entry], context, callback);
+    }
     S_OK
 }
 
@@ -739,7 +985,7 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
-    report(&p.root, |_| true, context, callback);
+    report(&p.root, context, callback);
     S_OK
 }
 
@@ -774,8 +1020,8 @@ extern "system" fn enumerate_blobs(
     };
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
-        let _saves = saves_lock();
-        let version = current_named(&c.dir, &c.name).ok().flatten();
+        let _saves = saves_read();
+        let version = current_named_in(&c.dir, &c.name, false).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
@@ -826,11 +1072,17 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
-        None => Err(E_INVALIDARG),
+    let Some(c) = get(container) else {
+        return xasync::finished_with(block, (&raw const READ).cast(), Err(E_INVALIDARG));
     };
-    xasync::finished_with(block, (&raw const READ).cast(), result)
+    let container = Container {
+        name: c.name.clone(),
+        dir: c.dir.clone(),
+    };
+    let wanted = names(blob_names, count);
+    run_async(block, (&raw const READ).cast(), move || {
+        read(&container, wanted).map(|blobs| layout(&blobs, 0))
+    })
 }
 extern "system" fn read_result(
     _: This,
@@ -880,10 +1132,12 @@ extern "system" fn create_update(
     put(
         out,
         give(Update {
-            name: c.name.clone(),
-            dir: c.dir.clone(),
-            display: text(display),
-            changes: Vec::new(),
+            inner: Arc::new(UpdateData {
+                name: c.name.clone(),
+                dir: c.dir.clone(),
+                display: text(display),
+                changes: Vec::new(),
+            }),
         }),
     )
 }
@@ -914,7 +1168,7 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    update.changes.push((name, Some(data)));
+    Arc::make_mut(&mut update.inner).changes.push((name, Some(data)));
     S_OK
 }
 
@@ -922,7 +1176,7 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            Arc::make_mut(&mut update.inner).changes.push((name, None));
             S_OK
         }
         _ => E_INVALIDARG,
@@ -930,8 +1184,14 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(update) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    let inner = update.inner.clone();
+    run_async(block, (&raw const SUBMIT).cast(), move || {
+        let hr = inner.submit();
+        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -970,3 +1230,176 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "larp-xgamesave-{label}-{}-{unique}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn crash_mid_commit_preserves_prior_version_and_recovers_on_next_submit() {
+        let temp = TempRoot::new("crash-mid-commit");
+        let dir = container_dir(&temp.0, "slot");
+        commit(&dir, 1, "slot", "first", &[("save", Source::Data(b"v1-good"))]).unwrap();
+
+        // Simulate a crash partway through staging v2.new (missing manifest and partial blob).
+        let staged = dir.join("v2.new");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("0"), b"partial").unwrap();
+
+        let c = Container {
+            dir: dir.clone(),
+            name: "slot".into(),
+        };
+        assert_eq!(read(&c, None).unwrap(), vec![("save".into(), b"v1-good".to_vec())]);
+        assert!(
+            staged.is_dir(),
+            "read path (prune=false) must not remove .new under shared lock"
+        );
+
+        let update = UpdateData {
+            name: "slot".into(),
+            dir: dir.clone(),
+            display: Some("second".into()),
+            changes: vec![("save".into(), Some(b"v2-good".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert!(!staged.exists(), "writer (prune=true) cleans orphaned v2.new");
+        assert!(dir.join("v2/manifest").is_file());
+        assert!(!dir.join("v1").exists());
+        assert_eq!(read(&c, None).unwrap(), vec![("save".into(), b"v2-good".to_vec())]);
+    }
+
+    #[test]
+    fn pruning_runs_only_after_finding_a_complete_version() {
+        let temp = TempRoot::new("prune-after-complete");
+        let dir = container_dir(&temp.0, "slot");
+        commit(&dir, 1, "slot", "", &[("a", Source::Data(b"one"))]).unwrap();
+        commit(&dir, 2, "slot", "", &[("a", Source::Data(b"two"))]).unwrap();
+        // Incomplete v3 (manifest references a missing blob).
+        std::fs::create_dir(dir.join("v3")).unwrap();
+        std::fs::write(dir.join("v3/manifest"), manifest("slot", "", &["missing"])).unwrap();
+
+        {
+            let _r = saves_read();
+            let v = current_in(&dir, false).unwrap().unwrap();
+            assert_eq!(v.dir, dir.join("v2"));
+            assert!(dir.join("v1").is_dir(), "read path must not prune older versions");
+            assert!(dir.join("v3").is_dir());
+        }
+        {
+            let _w = saves_write();
+            let v = current_in(&dir, true).unwrap().unwrap();
+            assert_eq!(v.dir, dir.join("v2"));
+            assert!(!dir.join("v1").exists(), "older v1 pruned once v2 is complete");
+            assert!(
+                dir.join("v3").is_dir(),
+                "incomplete newer v3 keeps its version number instead of being skipped & reused"
+            );
+        }
+
+        // If no version is complete at all, pruning does not destroy anything or invent None.
+        let orphan_temp = TempRoot::new("prune-only-broken");
+        let broken_dir = container_dir(&orphan_temp.0, "broken");
+        std::fs::create_dir_all(broken_dir.join("v1")).unwrap();
+        std::fs::write(
+            broken_dir.join("v1/manifest"),
+            manifest("broken", "", &["missing"]),
+        )
+        .unwrap();
+        let _w = saves_write();
+        assert!(current_in(&broken_dir, true).is_err());
+        assert!(broken_dir.join("v1").is_dir());
+    }
+
+    #[test]
+    fn concurrent_read_and_commit_never_expose_partial_state() {
+        let temp = TempRoot::new("concurrent-rw");
+        let dir = container_dir(&temp.0, "concurrent");
+        let make_payload = |rev: u8| vec![rev; 4096];
+        let initial = UpdateData {
+            name: "concurrent".into(),
+            dir: dir.clone(),
+            display: Some("rev0".into()),
+            changes: vec![
+                ("meta".into(), Some(vec![0])),
+                ("blob".into(), Some(make_payload(0))),
+            ],
+        };
+        assert_eq!(initial.submit(), S_OK);
+
+        let c = Container {
+            dir: dir.clone(),
+            name: "concurrent".into(),
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    let mut last_seen = 0u8;
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        let blobs = read(&c, None).expect("complete save must remain readable");
+                        let meta = &blobs.iter().find(|(n, _)| n == "meta").unwrap().1;
+                        let blob = &blobs.iter().find(|(n, _)| n == "blob").unwrap().1;
+                        assert_eq!(meta.len(), 1);
+                        let rev = meta[0];
+                        assert!(
+                            rev >= last_seen,
+                            "observed version regression {rev} < {last_seen}"
+                        );
+                        last_seen = rev;
+                        assert!(blob.iter().all(|&b| b == rev), "mixed blob from partial version");
+                        let versions = {
+                            let _r = saves_read();
+                            container_versions(&temp.0)
+                        };
+                        assert_eq!(versions.len(), 1);
+                        assert_eq!(versions[0].total_size(), 4097);
+                    }
+                });
+            }
+
+            for rev in 1u8..=16 {
+                let u = UpdateData {
+                    name: "concurrent".into(),
+                    dir: dir.clone(),
+                    display: Some(format!("rev{rev}")),
+                    changes: vec![
+                        ("meta".into(), Some(vec![rev])),
+                        ("blob".into(), Some(make_payload(rev))),
+                    ],
+                };
+                assert_eq!(u.submit(), S_OK);
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let final_blobs = read(&c, None).unwrap();
+        let final_meta = &final_blobs.iter().find(|(n, _)| n == "meta").unwrap().1;
+        assert_eq!(final_meta, &[16]);
+    }
+}
