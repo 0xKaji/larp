@@ -196,6 +196,52 @@ fn write_revision<T>(revision: &AtomicU64, write: impl FnOnce() -> T) -> T {
     write()
 }
 
+/// Invalidates the shared timestamp if a refresh unwinds before publication.
+struct LookTimestamp<'a> {
+    at: &'a mut Option<Instant>,
+    published: bool,
+}
+
+impl<'a> LookTimestamp<'a> {
+    fn new(at: &'a mut Option<Instant>) -> Self {
+        Self { at, published: false }
+    }
+
+    fn publish(mut self, at: Instant) {
+        *self.at = Some(at);
+        self.published = true;
+    }
+}
+
+impl Drop for LookTimestamp<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            *self.at = None;
+        }
+    }
+}
+
+/// Publishes both figures and heap bytes together; an unwind invalidates the old timestamp.
+fn refresh_look(
+    look: &mut Look,
+    frame: u64,
+    revision: &AtomicU64,
+    refresh: impl FnOnce() -> (Option<Figures>, u64),
+) {
+    write_revision(revision, || {
+        let timestamp = LookTimestamp::new(&mut look.at);
+        let (figures, heaps) = refresh();
+        look.figures = figures;
+        look.heaps = heaps;
+        look.frame = frame;
+        timestamp.publish(Instant::now());
+    });
+}
+
+fn look_is_held(look: &Look, frame: u64) -> bool {
+    look.at.is_some_and(|at| look.frame == frame && at.elapsed() < HELD)
+}
+
 thread_local! {
     static LOCAL_LOOK: Cell<Option<LocalLook>> = const { Cell::new(None) };
 }
@@ -217,7 +263,7 @@ fn look() -> (Option<Figures>, u64) {
     }
 
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    if look_is_held(&l, frame) {
         let snapshot = LocalLook {
             frame: l.frame,
             at: l.at.expect("checked above"),
@@ -229,30 +275,25 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
 
-    // Odd means a refresh is in progress. Readers which observed the old
-    // even revision must retry instead of accepting a mixed snapshot.
-    // `write_revision` restores even parity if any part of the refresh unwinds.
-    write_revision(&LOOK_REVISION, || {
+    // The mutex hides the old timestamp while reads run. The guard invalidates
+    // it on unwind; both values are published together after successful reads.
+    refresh_look(&mut l, frame, &LOOK_REVISION, || {
         let asked = ASKED.load(Relaxed);
-        l.figures = crate::host::host()
+        let figures = crate::host::host()
             .and_then(|h| h.video_memory())
             .map(|[system, used, ..]| Figures {
-                budget: if asked == 0 {
-                    system
-                } else {
-                    system.min(asked)
-                },
+                budget: if asked == 0 { system } else { system.min(asked) },
                 system,
                 used,
             });
-        l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
         PLACED_SINCE.store(0, Relaxed);
-        (l.frame, l.at) = (frame, Some(Instant::now()));
-        add(LOOKS, 1);
-        if l.figures.is_some_and(|f| f.used > f.target()) {
-            add(LOOKS_OVER, 1);
-        }
+        (figures, heaps)
     });
+    add(LOOKS, 1);
+    if l.figures.is_some_and(|f| f.used > f.target()) {
+        add(LOOKS_OVER, 1);
+    }
     let snapshot = LocalLook {
         frame: l.frame,
         at: l.at.expect("just set above"),
@@ -521,5 +562,74 @@ mod tests {
         assert!(LOCAL_LOOK.try_with(Cell::get).unwrap().is_some_and(|look| {
             look.valid(18, revision.load(Acquire), Instant::now()) && look.heaps == 4096
         }));
+    }
+
+    #[test]
+    fn failed_shared_refresh_invalidates_held_timestamp_and_retries_before_reuse() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let revision = AtomicU64::new(0);
+        let old_figures = Figures {
+            budget: 8192,
+            system: 8192,
+            used: 1024,
+        };
+        let mut look = Look {
+            frame: 7,
+            at: Some(Instant::now()),
+            figures: Some(old_figures),
+            heaps: 512,
+        };
+        assert!(look_is_held(&look, 7), "the old same-frame snapshot starts reusable");
+
+        let mut computed_figures = false;
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            refresh_look(&mut look, 7, &revision, || {
+                let figures = Some(Figures {
+                    budget: 4096,
+                    system: 4096,
+                    used: 2048,
+                });
+                computed_figures = figures.is_some_and(|f| f.used == 2048);
+                panic!("injected heap snapshot failure");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(computed_figures, "the first read completed before the injected panic");
+        assert_eq!(revision.load(Acquire) & 1, 0, "unwind must close the revision");
+        assert!(
+            look.at.is_none(),
+            "a failed refresh must invalidate the old held timestamp"
+        );
+        assert_eq!(
+            look.figures.unwrap().used,
+            1024,
+            "computed figures must not be partially published"
+        );
+        assert_eq!(
+            look.heaps,
+            512,
+            "the old heap count must remain until a complete refresh"
+        );
+        assert!(!look_is_held(&look, 7), "the next lookup must not reuse the old snapshot");
+
+        let mut reads = 0;
+        if !look_is_held(&look, 7) {
+            refresh_look(&mut look, 7, &revision, || {
+                reads += 1;
+                let figures = Some(Figures {
+                    budget: 4096,
+                    system: 4096,
+                    used: 2048,
+                });
+                reads += 1;
+                let heaps = 4096;
+                (figures, heaps)
+            });
+        }
+        assert_eq!(reads, 2, "the retry must repeat both fallible reads");
+        assert!(look_is_held(&look, 7));
+        assert_eq!(look.figures.unwrap().used, 2048);
+        assert_eq!(look.heaps, 4096);
     }
 }
