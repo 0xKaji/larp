@@ -127,6 +127,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - False positive: `larp.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p larp` yourself.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
   - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Larp's GPU layer.
+- **AMD RDNA 1 (RX 5500 / 5600 / 5700, 5700 XT) — not supported:**
+  - RDNA 1 has no hardware ray tracing (DXR) and no DirectX 12 mesh shaders, both of which the game's renderer needs. Expected symptoms are missing or untextured world geometry, a blank/blue-grey world, or a crash during pipeline creation ([#1030](https://github.com/gamingwithhomie/larp/issues/1030), [#769](https://github.com/gamingwithhomie/larp/issues/769), [#659](https://github.com/gamingwithhomie/larp/issues/659)). This is a hardware limit, not something a setting or driver update can fix. The minimum AMD card is RDNA 2 (RX 6000 series); use the AMD release zip.
 - **Linux / Proton (`vkd3d-proton`):**
   - Use the **Linux/Proton release zip** and the `linux/` scripts inside it (see `README-LINUX.txt` in the zip) — do not use `configure.cmd`/`series-x.cmd` on Linux (Windows PowerShell wrappers). Scripts are pure LF.
   - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: run `linux/setup.sh` (installs Microsoft's real one) or `winetricks -q d3dcompiler_47`.
