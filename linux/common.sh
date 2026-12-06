@@ -116,11 +116,14 @@ larp_proton_has_fsr4() {
     grep -aq 'UpdateFfxApiProviderEx' "$1/files/lib/wine/x86_64-windows/amdxc64.dll" 2>/dev/null
 }
 
-# The newest Proton under the given Steam roots (or system-wide) that can run
-# FSR 4; nothing when there is none.
+# The newest Proton under the given Steam roots' compatibilitytools.d, or the
+# system-wide one ($LARP_SYSTEM_COMPAT_TOOLS, /usr/share/steam/compatibilitytools.d),
+# that can run FSR 4; nothing when there is none. Newest by the folder's name
+# (GE-Proton11-16 before GE-Proton11-3), whichever root it is under.
 larp_find_fsr4_proton() {
   local root cand
-  while IFS= read -r cand; do
+  local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
+  while IFS=$'\t' read -r _ cand; do
     if larp_proton_has_fsr4 "$cand"; then
       printf '%s\n' "$cand"
       return 0
@@ -130,8 +133,10 @@ larp_find_fsr4_proton() {
       for root in "$@"; do
         [[ -d "$root/compatibilitytools.d" ]] && compgen -G "$root/compatibilitytools.d/*" 2>/dev/null
       done
-      compgen -G "/usr/share/steam/compatibilitytools.d/*" 2>/dev/null
-    } | sort -V -r -u
+      [[ -d "$system" ]] && compgen -G "$system/*" 2>/dev/null
+    } | while IFS= read -r cand; do
+      printf '%s\t%s\n' "${cand##*/}" "$cand"
+    done | sort -t$'\t' -k1,1Vr
   )
   return 1
 }
