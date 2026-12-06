@@ -313,3 +313,55 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn disk_index_scans_valid_blobs_ignores_short_and_tracks_writes() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("blobs-index-test");
+    let valid_a = "ab".to_owned() + &"0123456789abcdef0123456789abcd";
+    let valid_b = "cd".to_owned() + &"fedcba9876543210fedcba98765432";
+    let short_name = "ef".to_owned() + &"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert_eq!(valid_a.len(), 32);
+    assert_eq!(valid_b.len(), 32);
+    assert_eq!(short_name.len(), 32);
+
+    // Valid blob >= HEADER+1 on disk before scan.
+    write(&dir, &valid_a, BLOB_A, false);
+    // Truncated / short file (<= HEADER) must be ignored by the scan.
+    let short_path = path_of(&dir, &short_name);
+    fs::create_dir_all(short_path.parent().unwrap()).unwrap();
+    fs::write(&short_path, vec![0u8; HEADER]).unwrap();
+
+    let index = Arc::new(DiskIndex::scan(&dir));
+    assert!(index.contains(&parse_hex_key(&valid_a).unwrap()));
+    assert!(!index.contains(&parse_hex_key(&short_name).unwrap()));
+    assert!(!index.contains(&parse_hex_key(&valid_b).unwrap()));
+
+    // Indexed write inserts the key; removal drops it.
+    write_indexed(&dir, Some(&index), &valid_b, BLOB_B, false);
+    let key_b = parse_hex_key(&valid_b).unwrap();
+    assert!(index.contains(&key_b));
+    index.remove(&key_b);
+    assert!(!index.contains(&key_b));
+
+    // Warming check skips only when warming=true and present in store.
+    let store = Store {
+        entries: Some(dir),
+        index: Some(index),
+        pending: Arc::default(),
+    };
+    assert!(store.on_disk(&valid_a));
+    let mut called_when_not_warming = false;
+    let (_, passed_false) = unless_on_disk(false, || {
+        called_when_not_warming = !store.on_disk(&valid_a) || !WARMING.get().0;
+    });
+    assert!(!passed_false);
+    assert!(called_when_not_warming);
+
+    let (_, passed_true) = unless_on_disk(true, || {
+        if WARMING.get().0 && store.on_disk(&valid_a) {
+            WARMING.set((true, true));
+        }
+    });
+    assert!(passed_true);
+}

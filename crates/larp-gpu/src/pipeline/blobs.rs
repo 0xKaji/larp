@@ -40,11 +40,11 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -91,10 +91,130 @@ enum Scope<'a> {
     Wine { pix: bool, vkd3d: Option<&'a str> },
 }
 
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_u8(s: &str) -> Option<u8> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 2 {
+        return None;
+    }
+    Some((hex_nibble(bytes[0])? << 4) | hex_nibble(bytes[1])?)
+}
+
+fn parse_hex_key(hex: &str) -> Option<[u8; 16]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *dst = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+fn parse_bucket_entry_key(bucket: u8, rest: &str) -> Option<[u8; 16]> {
+    let bytes = rest.as_bytes();
+    if bytes.len() != 30 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    out[0] = bucket;
+    for (dst, pair) in out[1..].iter_mut().zip(bytes.chunks_exact(2)) {
+        *dst = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+/// Parallel-scanned 256-bucket index of valid on-disk pipeline blob keys.
+struct DiskIndex([RwLock<HashSet<[u8; 16]>>; 256]);
+
+impl DiskIndex {
+    fn scan(dir: &Path) -> Self {
+        let index = Self(std::array::from_fn(|_| RwLock::new(HashSet::new())));
+        let Ok(entries) = std::fs::read_dir(dir) else { return index };
+        let buckets: Vec<(u8, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                if !e.file_type().ok()?.is_dir() {
+                    return None;
+                }
+                let name = e.file_name();
+                let b = parse_hex_u8(name.to_str()?)?;
+                Some((b, e.path()))
+            })
+            .collect();
+        if buckets.is_empty() {
+            return index;
+        }
+        let next = AtomicUsize::new(0);
+        let workers = buckets.len().clamp(1, 8);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(idx) = {
+                        let i = next.fetch_add(1, Relaxed);
+                        (i < buckets.len()).then_some(i)
+                    } {
+                        let (bucket, ref subdir) = buckets[idx];
+                        let Ok(files) = std::fs::read_dir(subdir) else { continue };
+                        let mut keys = Vec::new();
+                        for entry in files.flatten() {
+                            let fname = entry.file_name();
+                            let Some(s) = fname.to_str() else { continue };
+                            if let Some(key) = parse_bucket_entry_key(bucket, s)
+                                && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+                            {
+                                keys.push(key);
+                            }
+                        }
+                        if !keys.is_empty() {
+                            index.0[usize::from(bucket)]
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(keys);
+                        }
+                    }
+                });
+            }
+        });
+        index
+    }
+
+    fn contains(&self, key: &[u8; 16]) -> bool {
+        self.0[usize::from(key[0])]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    fn insert(&self, key: [u8; 16]) {
+        self.0[usize::from(key[0])]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+    }
+
+    fn remove(&self, key: &[u8; 16]) {
+        self.0[usize::from(key[0])]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+}
+
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    index: Option<Arc<DiskIndex>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -113,12 +233,16 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default() }
+        let index = entries.as_deref().map(|dir| Arc::new(DiskIndex::scan(dir)));
+        Self { entries, index, pending: Arc::default() }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
+        }
+        if let (Some(index), Some(key)) = (&self.index, parse_hex_key(name)) {
+            return index.contains(&key);
         }
         self.entries.as_ref().is_some_and(|dir| {
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
@@ -293,22 +417,22 @@ pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
-/// pipeline, and since when (`crate::host::now_us`).
-static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
+/// blob name, the shader label, and since when (`crate::host::now_us`).
+static CALLS: Mutex<Vec<(u32, &'static str, String, Arc<str>, u64)>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
-    static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static LABEL: std::cell::RefCell<Arc<str>> = std::cell::RefCell::new(Arc::from(""));
 }
 
 /// Names the pipeline this thread makes next: its shaders.
-pub(crate) fn label(text: String) {
-    LABEL.with(|l| *l.borrow_mut() = text);
+pub(crate) fn label(text: impl Into<Arc<str>>) {
+    LABEL.with(|l| *l.borrow_mut() = text.into());
 }
 
 /// The pipeline this thread is making ([`label`]).
-fn label_now() -> String {
-    LABEL.with(|l| l.borrow().clone())
+fn label_now() -> Arc<str> {
+    LABEL.with(|l| Arc::clone(&*l.borrow()))
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.
@@ -316,7 +440,7 @@ struct Call(u32, u64, #[allow(dead_code)] larp_tracy::Zone);
 
 fn call(what: &'static str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
-    let label = LABEL.with(|l| l.borrow().clone());
+    let label = label_now();
     let zone = larp_tracy::Zone::at(match what {
         "load" => larp_tracy::location!("pipeline: load"),
         _ => larp_tracy::location!("pipeline: create"),
@@ -325,7 +449,7 @@ fn call(what: &'static str, name: &str) -> Call {
     CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((thread, what, format!("{name} {label}"), since));
+        .push((thread, what, name.to_owned(), label, since));
     Call(thread, since, zone)
 }
 
@@ -334,7 +458,7 @@ impl Drop for Call {
         CALLS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|c| (c.0, c.3) != (self.0, self.1));
+            .retain(|c| (c.0, c.4) != (self.0, self.1));
     }
 }
 
@@ -348,10 +472,10 @@ pub(crate) fn removal_note() -> String {
     if calls.is_empty() {
         text.push_str("no creation running");
     }
-    for (i, (thread, what, name, since)) in calls.iter().enumerate() {
+    for (i, (thread, what, name, label, since)) in calls.iter().enumerate() {
         let _ = write!(
             text,
-            "{}{what} of {name} running for {:.1} ms on thread {thread}",
+            "{}{what} of {name} {label} running for {:.1} ms on thread {thread}",
             if i == 0 { "" } else { ", " },
             now.saturating_sub(*since) as f64 / 1000.0
         );
@@ -407,6 +531,18 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
     (made, passed)
+}
+
+/// If the current thread is only warming blobs and `name` is already on disk or
+/// queued for the writer, records the pass-over and returns `true` so the
+/// caller can skip building PSO descriptions.
+pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+    if WARMING.get().0 && store().is_some_and(|store| store.on_disk(name)) {
+        WARMING.set((true, true));
+        PASSED_OVER.fetch_add(1, Relaxed);
+        return true;
+    }
+    false
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -575,6 +711,9 @@ fn pipeline_in<T>(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    if let (Some(index), Some(key)) = (store.and_then(|s| s.index.as_ref()), parse_hex_key(name)) {
+                        index.remove(&key);
+                    }
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -598,6 +737,9 @@ fn pipeline_in<T>(
             ("no blob".to_owned(), false)
         }
         Found::Damaged => {
+            if let (Some(index), Some(key)) = (store.and_then(|s| s.index.as_ref()), parse_hex_key(name)) {
+                index.remove(&key);
+            }
             COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
         }
@@ -652,7 +794,14 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        index: Option<Arc<DiskIndex>>,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -665,6 +814,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
+        index: store.index.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
@@ -703,8 +853,8 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
+                    Job::Entry { dir, index, pending, name, blob, replace } => {
+                        write_indexed(&dir, index.as_deref(), &name, &blob, replace);
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
@@ -730,6 +880,10 @@ fn send(job: Job) -> bool {
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+    write_indexed(dir, None, name, blob, replace);
+}
+
+fn write_indexed(dir: &Path, index: Option<&DiskIndex>, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     if !replace && path.is_file() {
@@ -750,6 +904,9 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
+            if let (Some(index), Some(key)) = (index, parse_hex_key(name)) {
+                index.insert(key);
+            }
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
         }
