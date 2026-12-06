@@ -17,9 +17,156 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 const MADE_STRIPES: usize = 64;
+const KEPT_STRIPES: usize = 64;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
+
+#[repr(align(64))]
+struct KeptStripe<T>(Mutex<crate::host::FastMap<u32, T>>);
+
+/// Sparse striped storage for host resources held by descriptor slots.
+///
+/// Dynamic slots mirror membership in `dynamic_kept` so [`release_range`] can
+/// skip unkept words, while every bitmap mutation happens strictly under the
+/// matching stripe lock to stay serialized with [`keep`] and [`keep_if_different`].
+struct KeptStore<T> {
+    stripes: Box<[KeptStripe<T>]>,
+    dynamic_kept: Box<[std::sync::atomic::AtomicU64]>,
+    dynamic_base: u32,
+    dynamic: u32,
+}
+
+impl<T> KeptStore<T> {
+    fn empty() -> Self {
+        Self {
+            stripes: Box::new([]),
+            dynamic_kept: Box::new([]),
+            dynamic_base: 0,
+            dynamic: 0,
+        }
+    }
+
+    fn new(dynamic_base: u32, dynamic: u32) -> Self {
+        Self {
+            stripes: (0..KEPT_STRIPES)
+                .map(|_| KeptStripe(Mutex::new(crate::host::FastMap::default())))
+                .collect(),
+            dynamic_kept: (0..(dynamic as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            dynamic_base,
+            dynamic,
+        }
+    }
+
+    fn stripe(&self, index: u32) -> Option<&KeptStripe<T>> {
+        (!self.stripes.is_empty()).then(|| &self.stripes[(index as usize) & (KEPT_STRIPES - 1)])
+    }
+
+    /// Updates `dynamic_kept` while holding `self.stripe(index)`'s mutex so
+    /// bitmap clearing and map removal cannot interleave with concurrent keeps.
+    fn set_dynamic_bit(&self, index: u32, present: bool) {
+        if let Some(at) = index.checked_sub(self.dynamic_base).filter(|&at| at < self.dynamic)
+            && let Some(word) = self.dynamic_kept.get((at as usize) >> 6)
+        {
+            let bit = 1u64 << (at & 63);
+            if present {
+                word.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            } else {
+                word.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    fn keep(&self, index: u32, resource: Option<T>) -> Option<T> {
+        let stripe = self.stripe(index)?;
+        let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+        match resource {
+            Some(res) => {
+                self.set_dynamic_bit(index, true);
+                map.insert(index, res)
+            }
+            None => {
+                if map.is_empty() {
+                    return None;
+                }
+                self.set_dynamic_bit(index, false);
+                map.remove(&index)
+            }
+        }
+    }
+
+    fn keep_if_different(&self, index: u32, same: impl FnOnce(&T) -> bool, make: impl FnOnce() -> T) -> Option<T> {
+        let stripe = self.stripe(index)?;
+        let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&index).is_some_and(same) {
+            return None;
+        }
+        self.set_dynamic_bit(index, true);
+        map.insert(index, make())
+    }
+
+    fn release_range(&self, at: u32, end: u32) -> Vec<T> {
+        let from = at as usize;
+        let to = (end as usize).min(self.dynamic as usize);
+        if from >= to || self.stripes.is_empty() || self.dynamic_kept.is_empty() {
+            return Vec::new();
+        }
+        let mut retired = Vec::new();
+        let first_word = from >> 6;
+        let last_word = (to - 1) >> 6;
+        for w in first_word..=last_word {
+            let lo = if w == first_word { from & 63 } else { 0 };
+            let hi = if w == last_word { ((to - 1) & 63) + 1 } else { 64 };
+            let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+            // Read-only Acquire hint; removal and bit clearing occur together under the stripe lock.
+            let mut rem = self.dynamic_kept[w].load(std::sync::atomic::Ordering::Acquire) & mask;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let idx = self.dynamic_base + ((w << 6) | bit) as u32;
+                if let Some(stripe) = self.stripe(idx) {
+                    let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(old) = map.remove(&idx) {
+                        self.set_dynamic_bit(idx, false);
+                        retired.push(old);
+                    }
+                }
+            }
+        }
+        retired
+    }
+
+    fn contains(&self, index: u32) -> bool {
+        self.stripe(index)
+            .is_some_and(|stripe| stripe.0.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&index))
+    }
+
+    fn matches(&self, index: u32, pred: impl FnOnce(&T) -> bool) -> bool {
+        self.stripe(index)
+            .is_some_and(|stripe| stripe.0.lock().unwrap_or_else(|e| e.into_inner()).get(&index).is_some_and(pred))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn get_cloned(&self, index: u32) -> Option<T>
+    where
+        T: Clone,
+    {
+        let stripe = self.stripe(index)?;
+        stripe.0.lock().unwrap_or_else(|e| e.into_inner()).get(&index).cloned()
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn for_each(&self, mut f: impl FnMut(u32, &T)) {
+        for stripe in self.stripes.iter() {
+            let map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
+            for (&index, value) in map.iter() {
+                f(index, value);
+            }
+        }
+    }
+}
 
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
@@ -90,7 +237,8 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Stored sparsely across [`KEPT_STRIPES`] stripes (empty for sampler heaps).
+    kept: KeptStore<ID3D12Resource>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -517,6 +665,7 @@ impl HostHeap {
             let end = if null == 0 { count } else { title_end(size) };
             (SINGLES, end + 1)
         };
+        #[cfg(feature = "diagnostics")]
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
@@ -537,7 +686,11 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept: if sampler {
+                KeptStore::empty()
+            } else {
+                KeptStore::new(dynamic_base, dynamic)
+            },
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1193,9 +1346,7 @@ impl HostHeap {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let shows = self.kept.get(index as usize).is_some_and(|k| {
-            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
-        });
+        let shows = self.kept.matches(index, |kept| kept.as_raw() == texture.as_raw());
         if !shows {
             return false;
         }
@@ -1215,7 +1366,7 @@ impl HostHeap {
 
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
-        self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        self.kept.contains(index)
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1401,13 +1552,8 @@ impl HostHeap {
         // A list's slots keep nothing (the list holds what they show): what
         // another user of the slots kept goes here, not when the slot is
         // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+        for old in self.kept.release_range(at, end as u32) {
+            crate::host::retire(old);
         }
     }
 
@@ -1485,13 +1631,10 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+        if let Some(old) = self.kept.keep(index, resource) {
             // A running submission may still read the old resource through
             // this slot.
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+            crate::host::retire(old);
         }
     }
 
@@ -1504,17 +1647,12 @@ impl HostHeap {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        if let Some(slot) = self.kept.get(index as usize) {
-            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
-                return;
-            }
-            let old = kept.replace(resource.clone());
-            drop(kept);
+        if let Some(old) = self
+            .kept
+            .keep_if_different(index, |k| k.as_raw() == resource.as_raw(), || resource.clone())
+        {
             // As in `keep`.
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+            crate::host::retire(old);
         }
     }
 
@@ -1752,8 +1890,7 @@ impl HostHeap {
                         None => "a view that has ended".to_string(),
                     };
                     let showed = crate::slotfree::nulled(handle, buffer, what, || {
-                        let kept =
-                            self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+                        let kept = self.keeps(index);
                         let from = match view_at(was as u32, (was >> 32) as u32) {
                             _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
                             Some(View::Placed(buffer, resource, desc)) => {
@@ -1780,25 +1917,20 @@ impl HostHeap {
                     });
                     // The texture the slot lets go of with this null
                     // (`crate::host::let_go_at_null`).
-                    let kept = self
-                        .kept
-                        .get(index as usize)
-                        .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    let kept = self.kept.get_cloned(index);
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                             use windows::core::Interface;
                             let mut first = Vec::new();
                             let mut n = 0;
-                            for (i, k) in self.kept.iter().enumerate() {
-                                if i != index as usize
-                                    && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
-                                {
+                            self.kept.for_each(|i, k| {
+                                if i != index && k.as_raw() == texture.as_raw() {
                                     n += 1;
                                     if first.len() < 8 {
-                                        first.push(i as u32);
+                                        first.push(i);
                                     }
                                 }
-                            }
+                            });
                             (n, first)
                         });
                     }
@@ -1992,9 +2124,8 @@ impl HostHeap {
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
-        let shown = kept.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        let shown = self.kept.get_cloned(index)?;
+        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -2053,9 +2184,8 @@ impl HostHeap {
         };
         let kept = self
             .kept
-            .get(index as usize)
-            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| windows::core::Interface::as_raw(r) as usize))
-            .unwrap_or(0);
+            .get_cloned(index)
+            .map_or(0, |r| windows::core::Interface::as_raw(&r) as usize);
         let title = handle.filter(|&h| h != 0).map_or(0, |h| {
             let [tag, i, generation] = super::read_record::<3>(h);
             if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
@@ -2102,7 +2232,7 @@ impl HostHeap {
                 .get(index as usize)
                 .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
         };
-        let kept = self.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let kept = self.kept.get_cloned(index);
         let mut text = String::new();
         match &kept {
             None => text.push_str("NULL (holds no resource: reads zeros)"),
@@ -4378,5 +4508,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn kept_store_tracks_title_and_dynamic_slots_and_releases_subrange() {
+        let dynamic_base = 1000;
+        let dynamic = 200;
+        let store = KeptStore::new(dynamic_base, dynamic);
+
+        // Title slot stays kept across dynamic range releases.
+        assert_eq!(store.keep(42, Some(1u64)), None);
+        assert!(store.contains(42));
+        assert!(store.matches(42, |v| *v == 1));
+        assert_eq!(store.keep_if_different(42, |v| *v == 1, || 99), None);
+        assert_eq!(store.keep_if_different(42, |v| *v == 2, || 2), Some(1));
+        assert!(store.matches(42, |v| *v == 2));
+
+        // Dynamic slots set bits spanning multiple 64-slot words cleanly.
+        assert_eq!(store.keep(dynamic_base + 5, Some(10)), None);
+        assert_eq!(store.keep(dynamic_base + 63, Some(20)), None);
+        assert_eq!(store.keep(dynamic_base + 64, Some(30)), None);
+        assert_eq!(store.keep(dynamic_base + 150, Some(40)), None);
+
+        let mut released = store.release_range(5, 65);
+        released.sort_unstable();
+        assert_eq!(released, vec![10, 20, 30]);
+        assert!(!store.contains(dynamic_base + 5));
+        assert!(!store.contains(dynamic_base + 63));
+        assert!(!store.contains(dynamic_base + 64));
+        assert!(store.contains(dynamic_base + 150));
+        assert!(store.contains(42));
+
+        // Removing missing slot returns None without corrupting neighboring bits.
+        assert_eq!(store.keep(dynamic_base + 63, None), None);
+        assert!(store.contains(dynamic_base + 150));
+        assert_eq!(store.release_range(150, 200), vec![40]);
+        assert!(store.dynamic_kept.iter().all(|w| w.load(std::sync::atomic::Ordering::Relaxed) == 0));
+
+        // Sampler-heap empty store ignores all operations.
+        let empty = KeptStore::<u64>::empty();
+        assert_eq!(empty.keep(0, Some(1)), None);
+        assert_eq!(empty.keep_if_different(0, |_| false, || 1), None);
+        assert!(!empty.contains(0));
+        assert!(empty.release_range(0, 64).is_empty());
+    }
+
+    #[test]
+    fn kept_store_concurrent_keep_and_release_stays_consistent() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Tracked(u64, Arc<AtomicUsize>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.1.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let alloc = |id: u64| {
+            live.fetch_add(1, Ordering::Relaxed);
+            Tracked(id, live.clone())
+        };
+
+        let dynamic_base = 128;
+        let dynamic = 256u32;
+        let store = Arc::new(KeptStore::<Tracked>::new(dynamic_base, dynamic));
+
+        // Mix writers (including keep, keep_if_different, and clear) with
+        // overlapping range releasers across 64-bit word boundaries.
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                let store = &store;
+                let live = &live;
+                s.spawn(move || {
+                    let mut seq = u64::from(t) << 32;
+                    for step in 0..1500u32 {
+                        let slot = dynamic_base + ((step.wrapping_mul(17) + t) % 96);
+                        seq += 1;
+                        match (step + t) % 4 {
+                            0 | 1 => {
+                                live.fetch_add(1, Ordering::Relaxed);
+                                let _ = store.keep(slot, Some(Tracked(seq, live.clone())));
+                            }
+                            2 => {
+                                let _ = store.keep_if_different(
+                                    slot,
+                                    |existing| existing.0 & 1 == 0,
+                                    || alloc(seq),
+                                );
+                            }
+                            _ => {
+                                let _ = store.keep(slot, None);
+                            }
+                        }
+                    }
+                });
+            }
+            for r in 0..2u32 {
+                let store = &store;
+                s.spawn(move || {
+                    for step in 0..1000u32 {
+                        let start = ((step * 13 + r * 31) % 88) as u32;
+                        let end = (start + 16).min(dynamic);
+                        let _ = store.release_range(start, end);
+                    }
+                });
+            }
+        });
+
+        // Every dynamic bitmap bit must match the stripe map entry after races.
+        for at in 0..dynamic {
+            let word = store.dynamic_kept[(at as usize) >> 6].load(Ordering::Acquire);
+            let bit_set = (word & (1u64 << (at & 63))) != 0;
+            assert_eq!(bit_set, store.contains(dynamic_base + at), "desync at slot {at}");
+        }
+
+        // Full release drains every remaining dynamic slot and zeroes all bits.
+        let _ = store.release_range(0, dynamic);
+        assert!(store.dynamic_kept.iter().all(|w| w.load(Ordering::Acquire) == 0));
+        for at in 0..dynamic {
+            assert!(!store.contains(dynamic_base + at));
+        }
+        drop(store);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
     }
 }
