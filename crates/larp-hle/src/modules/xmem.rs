@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Memory::{
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE,
-    UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -488,12 +488,13 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// A section, and which of its pages are committed (a bit each, in order;
-/// `commit`; all of them from the start in a section committed whole): once
-/// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
+/// A reserved section (`SEC_RESERVE`), and which of its pages are committed
+/// (a bit each, in order; `commit`): once committed through any view, a page
+/// is committed for all views.
+/// Then its byte length, which of its places hold a page or are mapped or
+/// stale ([`Places`]), and whether it is the alias pool's
+/// ([`alias_pool_pages`]): a view of such a section is not committed when it
+/// is mapped.
 struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
@@ -544,7 +545,7 @@ pub fn alias_pool_pages(count: usize) {
         // The state test also keeps a committed page, whatever protection
         // another part of the layer set on it, from being committed again
         // read-write: its fault is not this handler's.
-        use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualQuery};
+        use windows_sys::Win32::System::Memory::MEM_MAPPED;
         let page = at & !0xFFF;
         // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -581,24 +582,56 @@ pub fn alias_pool_pages(count: usize) {
 }
 
 
-/// Which places of a section (64 KiB each, in order) hold a page, a bit
-/// each, how many views map each place, and where the search for a free
-/// one starts.
+/// Which places of a section (64 KiB each, in order) hold a page, have
+/// ever been handed out, are stale after reuse and need zeroing before
+/// exposure, how many views map each place, and where the search for a
+/// free one starts.
 #[derive(Default)]
 struct Places {
     taken: Vec<u64>,
+    used: Vec<u64>,
+    stale: Vec<u64>,
     mapped: Vec<u32>,
     next: usize,
 }
 
+fn has_bit(words: &[u64], i: usize) -> bool {
+    words.get(i / 64).is_some_and(|w| (w >> (i % 64)) & 1 != 0)
+}
+
+fn set_bit(words: &mut Vec<u64>, n: usize, i: usize) -> bool {
+    if words.is_empty() {
+        *words = vec![0; n.div_ceil(64)];
+    }
+    let Some(word) = words.get_mut(i / 64) else {
+        return false;
+    };
+    let mask = 1u64 << (i % 64);
+    let prev = (*word & mask) != 0;
+    *word |= mask;
+    prev
+}
+
+fn clear_bit(words: &mut [u64], i: usize) -> bool {
+    let Some(word) = words.get_mut(i / 64) else {
+        return false;
+    };
+    let mask = 1u64 << (i % 64);
+    let prev = (*word & mask) != 0;
+    *word &= !mask;
+    prev
+}
+
 impl Places {
     fn take(&mut self, n: usize, wanted: Option<usize>) -> usize {
+        if n == 0 {
+            return 0;
+        }
         if self.taken.is_empty() {
             self.taken = vec![0; n.div_ceil(64)];
         }
         let is_free = |places: &Places, i: usize| {
-            places.taken[i / 64] >> (i % 64) & 1 == 0
-                && places.mapped.get(i).copied().unwrap_or(0) == 0
+            !has_bit(&places.taken, i) && places.mapped.get(i).copied().unwrap_or(0) == 0
         };
         let at = match wanted.filter(|&i| i < n && is_free(self, i)) {
             Some(i) => i,
@@ -606,19 +639,22 @@ impl Places {
                 while self.next < n && !is_free(self, self.next) {
                     self.next += 1;
                 }
-                self.next.min(n.saturating_sub(1))
+                self.next.min(n - 1)
             }
         };
-        self.taken[at / 64] |= 1 << (at % 64);
+        // Mark a previously handed-out slice stale only when reallocated after
+        // all prior views unmapped, so remapping a still-mapped freed slice
+        // never zeroes data still visible through its existing view.
+        let was_taken = set_bit(&mut self.taken, n, at);
+        if !was_taken && set_bit(&mut self.used, n, at) {
+            set_bit(&mut self.stale, n, at);
+        }
         at
     }
 
     fn give(&mut self, at: usize) {
-        if let Some(word) = self.taken.get_mut(at / 64) {
-            *word &= !(1 << (at % 64));
-            if self.mapped.get(at).copied().unwrap_or(0) == 0 {
-                self.next = self.next.min(at);
-            }
+        if clear_bit(&mut self.taken, at) && self.mapped.get(at).copied().unwrap_or(0) == 0 {
+            self.next = self.next.min(at);
         }
     }
 
@@ -634,12 +670,23 @@ impl Places {
     fn view_removed(&mut self, start: usize, count: usize) {
         for i in start..start.saturating_add(count).min(self.mapped.len()) {
             self.mapped[i] = self.mapped[i].saturating_sub(1);
-            if self.mapped[i] == 0
-                && self.taken.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 0)
-            {
+            if self.mapped[i] == 0 && !self.taken.is_empty() && !has_bit(&self.taken, i) {
                 self.next = self.next.min(i);
             }
         }
+    }
+
+    fn clear_stale_range(&mut self, start: usize, count: usize) -> Vec<usize> {
+        if self.stale.is_empty() {
+            return Vec::new();
+        }
+        let mut stale = Vec::new();
+        for i in start..start.saturating_add(count) {
+            if clear_bit(&mut self.stale, i) {
+                stale.push(i);
+            }
+        }
+        stale
     }
 }
 
@@ -667,6 +714,15 @@ impl Section {
     /// rewinding `next` for any already-freed slice whose last view went away.
     fn view_removed(&self, start: usize, count: usize) {
         self.3.lock().unwrap_or_else(|e| e.into_inner()).view_removed(start, count);
+    }
+
+    /// Claims and clears stale bits in `start..start + count` so the caller
+    /// zeroes reused slices before exposing them.
+    fn take_stale(&self, start: usize, count: usize) -> Vec<usize> {
+        self.3
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_stale_range(start, count)
     }
 }
 
@@ -1406,37 +1462,75 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
 
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
-/// in the section, for all).
+/// in the section, for all), and zeroes any reused stale slices before they
+/// are exposed.
 fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
-    let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 {
-        return true;
-    }
-    let committed = &slice.section.1;
-    if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
-        return true;
-    }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+    let count = len.div_ceil(PAGE);
+    let pages = slice.index..slice.index + count;
+    if !slice.section.4 {
+        let committed = &slice.section.1;
+        if !pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
+            // SAFETY: `[base, base + len)` is a view of a reserved section.
+            if unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
+                    let mut info = PERFORMANCE_INFORMATION {
+                        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+                        ..Default::default()
+                    };
+                    // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+                    let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
+                    larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
+                } else {
+                    tracing::warn!(len, %error, "physical pages: committing failed");
+                }
+                return false;
+            }
+            for i in pages {
+                committed[i / 64].fetch_or(1 << (i % 64), Release);
+            }
         }
-        return true;
     }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
-            ..Default::default()
+    for idx in slice.section.take_stale(slice.index, count) {
+        let addr = base + (idx - slice.index) * PAGE;
+        if slice.section.4 {
+            zero_committed_subpages(addr, PAGE);
+        } else {
+            // SAFETY: `[addr, addr + PAGE)` is a committed, `PAGE_READWRITE`
+            // slice inside the freshly mapped view.
+            unsafe { std::ptr::write_bytes(addr as *mut u8, 0, PAGE) };
+        }
+    }
+    true
+}
+
+/// Zeroes only already-committed subpages inside `[base, base + len)` so
+/// untouched alias-pool pages remain `MEM_RESERVE`.
+fn zero_committed_subpages(base: usize, len: usize) {
+    let end = base + len;
+    let mut at = base;
+    while at < end {
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is plain data.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries our own mapped view range.
+        let got = unsafe {
+            VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
         };
-        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
-        let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
-        larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
-    } else {
-        tracing::warn!(len, %error, "physical pages: committing failed");
+        if got == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let span = region_end.saturating_sub(at).min(end - at);
+        if span == 0 {
+            break;
+        }
+        if info.State == MEM_COMMIT {
+            // SAFETY: `[at, at + span)` is committed inside a `PAGE_READWRITE` view.
+            unsafe { std::ptr::write_bytes(at as *mut u8, 0, span) };
+        }
+        at += span;
     }
-    false
 }
 
 fn commit_limit_message(
@@ -1712,5 +1806,263 @@ mod tests {
         assert_eq!(places.take(n, None), 67);
         places.give(3);
         assert_eq!(places.take(n, Some(69)), 3);
+    }
+
+    #[test]
+    fn places_mark_reused_slices_stale_only_when_reallocated() {
+        let n = 4;
+        let mut places = Places::default();
+
+        // First allocation is never stale.
+        assert_eq!(places.take(n, Some(0)), 0);
+        assert!(places.clear_stale_range(0, 1).is_empty());
+
+        // Freeing while mapped must NOT mark the still-mapped slice stale.
+        places.view_added(n, 0, 1);
+        places.give(0);
+        assert!(places.clear_stale_range(0, 1).is_empty());
+        assert_eq!(places.take(n, Some(0)), 1);
+
+        // Once unmapped and reallocated, slice 0 becomes stale until claimed.
+        places.view_removed(0, 1);
+        assert_eq!(places.take(n, Some(0)), 0);
+        assert_eq!(places.clear_stale_range(0, 1), vec![0]);
+        assert!(places.clear_stale_range(0, 1).is_empty());
+
+        // A second reuse cycle marks it stale again.
+        places.give(0);
+        assert_eq!(places.take(n, Some(0)), 0);
+        assert_eq!(places.clear_stale_range(0, 1), vec![0]);
+    }
+
+    #[test]
+    fn reused_physical_slice_is_zeroed_before_exposure() {
+        use super::*;
+
+        struct Guard {
+            base: usize,
+            len: usize,
+            pages: Vec<usize>,
+        }
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if self.base != 0 {
+                    XMemMapPhysicalPages(
+                        self.base as *mut c_void,
+                        self.len / PAGE,
+                        std::ptr::null(),
+                    );
+                    let mut phys = physical();
+                    join(&mut phys, self.base, self.len);
+                    phys.reservations.remove(&self.base);
+                    phys.placeholders.forget(self.base, self.len);
+                    drop(phys);
+                    // SAFETY: `self.base` was coalesced back to one placeholder reservation.
+                    unsafe { VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE) };
+                }
+                if !self.pages.is_empty() {
+                    XMemFreePhysicalPages(self.pages.len(), self.pages.as_ptr());
+                }
+            }
+        }
+
+        let len = 2 * PAGE;
+        let addr = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            len,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_NOACCESS,
+        );
+        assert!(!addr.is_null(), "XMemVirtualAlloc placeholder reservation failed");
+        let base = addr as usize;
+
+        let mut count = 4usize;
+        let mut pages = [0usize; 4];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(count, 4);
+
+        let mut guard = Guard { base, len, pages: pages.to_vec() };
+
+        // 1. Write stale bytes into page 0, unmap it, and free it.
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[0]), addr);
+        // SAFETY: `[addr, addr + PAGE)` is a mapped `PAGE_READWRITE` page.
+        unsafe { std::slice::from_raw_parts_mut(addr.cast::<u8>(), PAGE).fill(0xA5) };
+        assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
+        assert_eq!(XMemFreePhysicalPages(1, &pages[0]), 1);
+        guard.pages.retain(|&p| p != pages[0]);
+
+        // 2. Sibling page 1 reuses slice 0 and must see zeroed memory, not 0xA5.
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[1]), addr);
+        // SAFETY: `[addr, addr + PAGE)` is a mapped `PAGE_READWRITE` page.
+        let slice1 = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), PAGE) };
+        assert!(slice1.iter().all(|&b| b == 0), "reused slice leaked stale bytes");
+
+        // 3. Aliasing live page 1 at slot 1 preserves its written bytes.
+        // SAFETY: `[addr, addr + PAGE)` is writable.
+        unsafe { std::slice::from_raw_parts_mut(addr.cast::<u8>(), PAGE).fill(0x5A) };
+        let slot1 = (base + PAGE) as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[1]), slot1);
+        // SAFETY: `[slot1, slot1 + PAGE)` aliases live page 1.
+        let alias1 = unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) };
+        assert!(alias1.iter().all(|&b| b == 0x5A), "aliasing live page clobbered its bytes");
+
+        // 4. Freeing page 1 while slot 0 stays mapped keeps slice 0 intact and unavailable
+        //    for reuse until slot 0 unmaps; page 2 takes slice 1 instead.
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, std::ptr::null()), slot1);
+        assert_eq!(XMemFreePhysicalPages(1, &pages[1]), 1);
+        guard.pages.retain(|&p| p != pages[1]);
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[2]), slot1);
+        // SAFETY: `[addr, addr + PAGE)` stays readable while mapped after free.
+        let still_mapped = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), PAGE) };
+        assert!(still_mapped.iter().all(|&b| b == 0x5A));
+        // SAFETY: `[slot1, slot1 + PAGE)` is a mapped `PAGE_READWRITE` page.
+        let slice2_ro = unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) };
+        assert!(slice2_ro.iter().all(|&b| b == 0));
+        // SAFETY: `[slot1, slot1 + PAGE)` is writable.
+        unsafe { std::slice::from_raw_parts_mut(slot1.cast::<u8>(), PAGE).fill(0x3C) };
+
+        // 5. Unmap slot 0 and map page 3 there: `map_joined` joins reused slice 0 with live
+        //    neighbour slice 1 (`pages[2]`). Slice 0 must be zeroed while slice 1 keeps 0x3C.
+        assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[3]), addr);
+        // SAFETY: `[addr, addr + 2 * PAGE)` is mapped as a joined `PAGE_READWRITE` view.
+        let view0 = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), PAGE) };
+        let view1 = unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) };
+        assert!(view0.iter().all(|&b| b == 0), "reused slice in joined view leaked stale bytes");
+        assert!(view1.iter().all(|&b| b == 0x3C), "live neighbour in joined view was zeroed");
+    }
+
+    #[test]
+    fn commit_alias_pool_reused_slice_zeroes_only_committed_subpages() {
+        use super::*;
+
+        // SAFETY: creates a plain reserved 64 KiB section.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null(), "CreateFileMappingW failed");
+        let section = Arc::new(Section(
+            handle,
+            vec![std::sync::atomic::AtomicU64::new(0)].into_boxed_slice(),
+            PAGE,
+            Mutex::default(),
+            true,
+        ));
+
+        // SAFETY: reserves a single 64 KiB placeholder.
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!base.is_null(), "VirtualAlloc2 placeholder failed");
+
+        struct Cleanup(*mut c_void, bool);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if self.1 {
+                    // SAFETY: unmaps our view while preserving the placeholder.
+                    unsafe {
+                        UnmapViewOfFile2(
+                            GetCurrentProcess(),
+                            MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 },
+                            MEM_PRESERVE_PLACEHOLDER,
+                        );
+                    }
+                }
+                // SAFETY: releases our placeholder reservation.
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+            }
+        }
+        let mut cleanup = Cleanup(base, false);
+
+        let idx = section.take(None);
+        assert_eq!(idx, 0);
+        // SAFETY: maps slice 0 over the placeholder.
+        let view = unsafe {
+            MapViewOfFile3(
+                section.0,
+                GetCurrentProcess(),
+                base,
+                0,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, base);
+        cleanup.1 = true;
+
+        // Commit and dirty only the second 4 KiB subpage; keep the rest uncommitted.
+        let dirty_page = (base as usize + 0x1000) as *const c_void;
+        // SAFETY: commits one 4 KiB subpage inside the mapped view.
+        assert!(!unsafe { VirtualAlloc(dirty_page, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // SAFETY: `[dirty_page, dirty_page + 0x1000)` was just committed `PAGE_READWRITE`.
+        unsafe {
+            std::slice::from_raw_parts_mut(dirty_page.cast_mut().cast::<u8>(), 0x1000).fill(0xCC);
+        }
+
+        // Unmap, free, and reallocate slice 0 so it becomes stale.
+        // SAFETY: unmaps the mapped view back to a placeholder.
+        assert_ne!(
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) },
+            0
+        );
+        cleanup.1 = false;
+        section.give(idx);
+        let reused = section.take(None);
+        assert_eq!(reused, 0);
+
+        // SAFETY: re-maps slice 0 over the placeholder.
+        let view = unsafe {
+            MapViewOfFile3(
+                section.0,
+                GetCurrentProcess(),
+                base,
+                0,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value, base);
+        cleanup.1 = true;
+
+        let slice = Slice { section, index: reused };
+        assert!(commit(base as usize, PAGE, &slice));
+
+        let query = |at: usize| {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+            };
+            assert_ne!(got, 0);
+            info.State
+        };
+        assert_eq!(query(base as usize), MEM_RESERVE);
+        assert_eq!(query(base as usize + 0x1000), MEM_COMMIT);
+        assert_eq!(query(base as usize + 0x2000), MEM_RESERVE);
+        // SAFETY: `[dirty_page, dirty_page + 0x1000)` is `MEM_COMMIT` `PAGE_READWRITE`.
+        let subpage = unsafe { std::slice::from_raw_parts(dirty_page.cast::<u8>(), 0x1000) };
+        assert!(subpage.iter().all(|&b| b == 0));
     }
 }
