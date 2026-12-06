@@ -544,3 +544,30 @@ fn dropped_counter_increments_on_saturation_and_appears_in_counts_log() {
     tracing::subscriber::with_default(Capture(Arc::clone(&logged)), || say("saturation test"));
     assert_eq!(*logged.lock().unwrap_or_else(|e| e.into_inner()), Some(before + 2));
 }
+
+/// The only user of [`in_play`] among the tests, so no other test writes
+/// these counters.
+#[test]
+fn in_play_splits_creations_from_their_blob_and_compiled() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let driver = Driver::default();
+    let (before_from_blob, before_compiled) = in_play_counts();
+
+    // No entry yet: compiled without one, its blob kept for the next.
+    in_play(|| driver.request(&store, BLOB_A, false));
+    // The kept blob: created from it.
+    in_play(|| driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
+
+    let (from_blob, compiled) = in_play_counts();
+    assert_eq!(compiled.n, before_compiled.n + 1);
+    assert_eq!(from_blob.n, before_from_blob.n + 1);
+    assert!(compiled.total_ms >= before_compiled.total_ms);
+    assert!(from_blob.total_ms >= before_from_blob.total_ms);
+
+    // Outside `in_play` a creation is not counted.
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    assert_eq!(in_play_counts(), (from_blob, compiled));
+}
