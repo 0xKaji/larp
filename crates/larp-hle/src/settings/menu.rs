@@ -144,18 +144,25 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// A value of the menu's own file set (`None`: taken out) and the file written.
-pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+/// Multiple values of the menu's own file set (`None`: taken out) and written once.
+pub(super) fn set_values(s: &mut State, updates: &[(&str, Option<&str>)]) {
     let mut v = values(s);
-    match to {
-        Some(to) => v.insert(key.to_owned(), to.to_owned()),
-        None => v.remove(key),
-    };
+    for &(key, to) in updates {
+        match to {
+            Some(to) => v.insert(key.to_owned(), to.to_owned()),
+            None => v.remove(key),
+        };
+    }
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
     }
+}
+
+/// A value of the menu's own file set (`None`: taken out) and the file written.
+pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    set_values(s, &[(key, to)]);
 }
 
 /// Whether the classic panel is shown: it is unless the menu file asks for the new look.
@@ -215,13 +222,20 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style: the way to the new look.
+    if page == TAB_UNTESTED {
+        list.sort_by_key(|&i| super::look::untested_order(s.opts[i].def.key));
+        list.insert(0, PRESET_ROW);
+    }
+    // The first page ends with the preset row and the menu's style: the way to the new look.
     if page == TAB_PICTURE {
+        list.push(PRESET_ROW);
         list.push(STYLE_ROW);
     }
     list
 }
 
+/// The graphics preset selector as a row of the classic panel (not one of `s.opts`).
+const PRESET_ROW: usize = usize::MAX - 1;
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
 
@@ -444,6 +458,20 @@ fn act_on(s: &mut State, act: u32) {
         switch_style(s);
         return;
     }
+    if let Some(e) = s.menu.edit.filter(|_| o == PRESET_ROW) {
+        let n = super::extra::graphics_preset_count();
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            super::extra::apply_graphics_preset_index(s, e);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
     if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
@@ -466,6 +494,8 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 && o == PRESET_ROW {
+        s.menu.edit = Some(super::extra::graphics_preset_current(s));
     } else if act & CONFIRM != 0 && o != STYLE_ROW {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -723,6 +753,58 @@ fn act_on_controls(s: &mut State, act: u32) {
         return;
     }
     keep_cursor_in_view(s);
+}
+
+/// Applies a batch of option changes, writes the settings file once, and
+/// forwards every live/queued update identically to [`change`]. Returns how
+/// many options changed.
+pub(super) fn change_many(s: &mut State, changes: &[(usize, Pick)]) -> usize {
+    let mut changed = 0usize;
+    let mut taa_needs_requeue = false;
+    for &(o, to) in changes {
+        let opt = &mut s.opts[o];
+        if opt.wanted == to {
+            continue;
+        }
+        changed += 1;
+        opt.wanted = to;
+        let def = opt.def;
+        let text = to.map_or("default", |i| def.choices[i].text);
+        s.file.set(def.key, text, def.page);
+        match opt.when(s.live) {
+            When::Now | When::Reset if !def.target.in_block() => {
+                opt.running = to;
+                super::ours(def.target, to.map(|i| def.choices[i].value));
+            }
+            When::Now | When::Reset => {
+                opt.queued = Some(to);
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+            }
+            When::Start(_) => {}
+        }
+        if def.target == Target::Upscaler {
+            taa_needs_requeue = true;
+        }
+    }
+    if changed == 0 {
+        return 0;
+    }
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    if taa_needs_requeue
+        && s.live
+        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
+        && taa.wanted.is_none()
+        && taa.running.is_none()
+        && taa.env.is_none()
+    {
+        taa.queued = Some(None);
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    println!("settings       menu: applied {changed} preset option changes; {saved}");
+    changed
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -1147,6 +1229,29 @@ fn show_classic(s: &State) {
             ));
             continue;
         }
+        if o == PRESET_ROW {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            let idx = s
+                .menu
+                .edit
+                .filter(|_| selected)
+                .unwrap_or_else(|| super::extra::graphics_preset_current(s));
+            let val = super::extra::graphics_preset_label(idx);
+            let shown = if selected && s.menu.edit.is_some() {
+                format!("< {val} >")
+            } else {
+                val.to_owned()
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, larp_core::i18n::text("look.start.graphics_preset.label"), tone),
+                    span(VALUE_AT, shown, Tone::Value),
+                    span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now),
+                ],
+            ));
+            continue;
+        }
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
@@ -1189,10 +1294,18 @@ fn show_classic(s: &State) {
     }
     rows.push(rule());
     let style_row = list.get(at) == Some(&STYLE_ROW);
-    let selected = list.get(at).filter(|&&o| o != STYLE_ROW).map(|&o| &s.opts[o]);
+    let preset_row = list.get(at) == Some(&PRESET_ROW);
+    let selected = list
+        .get(at)
+        .filter(|&&o| o != STYLE_ROW && o != PRESET_ROW)
+        .map(|&o| &s.opts[o]);
     let mut about = match selected {
         Some(o) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        None if preset_row => wrap(
+            larp_core::i18n::text("look.start.graphics_preset.about"),
+            (COLUMNS - 2) as usize,
+        ),
         None => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());

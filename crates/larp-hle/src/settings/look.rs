@@ -115,25 +115,226 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
 ];
 
-/// The untested options' tabs, by their keys.
-const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+/// The untested options' structured layout: tab, then its CPU/GPU sections and ordered keys.
+const UNTESTED_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+    (
+        "look.tab.quality",
+        &[
+            ("look.section.presets", &["+graphics_preset"]),
+            (
+                "look.section.cpu_world",
+                &[
+                    "lod_scale",
+                    "small_cull_threshold",
+                    "grass_lod",
+                    "vehicle_hd_count",
+                    "vehicle_lod_bias",
+                    "imposter_quality",
+                    "tree_quality",
+                    "tree_tessellation_enabled",
+                    "tessellation",
+                ],
+            ),
+            (
+                "look.section.cpu_physics",
+                &[
+                    "damage_models_enabled",
+                    "hair_simulation_quality",
+                    "hair_gpu_memory_budget",
+                    "fur_display_quality",
+                    "particle_quality",
+                    "decal_quality",
+                    "deepsurface_quality",
+                ],
+            ),
+            (
+                "look.section.gpu_lighting",
+                &[
+                    "global_illumination_quality",
+                    "lighting_quality",
+                    "reflection_quality",
+                    "mirror_quality",
+                    "ssro_sample_count",
+                    "subsurface_scatter_quality",
+                    "alpha_transmission",
+                    "pom_quality",
+                    "timecycle_quality",
+                    "lens_flares_screen_res_div_exponent",
+                ],
+            ),
+            (
+                "look.section.untested_engine",
+                &[
+                    "async_compute_enabled",
+                    "transfer_queues_enabled",
+                    "vrs_enabled",
+                    "map_msaa",
+                    "desired_fps",
+                    "graphics_quality_preset",
+                    "texture_quality",
+                    "sharpen_intensity",
+                ],
+            ),
+        ],
+    ),
+    (
+        "look.tab.shadows",
+        &[
+            (
+                "look.section.rt_bvh",
+                &[
+                    "bvh_quality",
+                    "rt_directional_shadows",
+                    "rt_local_shadows",
+                    "rt_lod_light_shadows",
+                    "rt_dynamic_shadows",
+                ],
+            ),
+            (
+                "look.section.raster_shadows",
+                &[
+                    "directional_shadow_quality",
+                    "local_shadow_quality",
+                    "shadow_soft_shadows",
+                    "shadow_grass_shadows",
+                    "shadow_alpha_shadow_quality",
+                    "shadow_alpha_tinted_shadows",
+                    "shadow_long_shadows",
+                    "shadow_particle_shadows",
+                    "directional_screen_space_shadow_quality",
+                    "world_height_shadow_quality",
+                ],
+            ),
+        ],
+    ),
+    (
+        "look.tab.textures",
+        &[
+            (
+                "look.section.tex_streaming",
+                &[
+                    "texture_streaming_quality",
+                    "max_tex_upgrades_per_frame",
+                    "manual_mip_bias",
+                    "decoration_resolution_shift",
+                    "ped_max_texture_quality",
+                    "ped_prop_max_texture_quality",
+                    "vehicle_max_texture_quality",
+                    "weapon_max_texture_quality",
+                ],
+            ),
+            (
+                "look.section.tex_lod",
+                &[
+                    "tex_lod_scale_global",
+                    "tex_lod_scale_mat_high",
+                    "tex_lod_scale_mat_med",
+                    "tex_lod_scale_mat_low",
+                    "tex_lod_scale_buildings",
+                    "tex_lod_scale_objects",
+                    "tex_lod_scale_hd",
+                    "tex_lod_scale_orphan_hd",
+                    "tex_lod_scale_lod",
+                    "tex_lod_scale_slod1",
+                    "tex_lod_scale_slod2",
+                    "tex_lod_scale_slod3",
+                    "tex_lod_scale_slod4",
+                ],
+            ),
+        ],
+    ),
+    (
+        "look.tab.water",
+        &[
+            (
+                "look.section.water",
+                &[
+                    "water_quality",
+                    "water_lighting_quality",
+                    "water_reflection_res_x",
+                    "water_reflection_res_y",
+                    "water_reflection_ssr",
+                    "water_simulation_quality",
+                    "water_surface_wave_sim_quality",
+                    "water_tessellation_quality",
+                ],
+            ),
+            (
+                "look.section.volumetrics",
+                &[
+                    "volumetrics_quality",
+                    "volumetrics_lighting_quality",
+                    "volumetrics_raymarch_resolution_unclamped",
+                ],
+            ),
+        ],
+    ),
+];
 
-fn untested_tab(key: &str) -> usize {
-    if key.contains("shadow") || key.starts_with("rt_") {
-        1
-    } else if key.starts_with("water") || key.starts_with("volumetrics") {
-        3
-    } else if key.starts_with("tex_")
-        || key.contains("lod")
-        || key.contains("texture")
-        || key.contains("mip")
-        || key.contains("cull")
-        || key.contains("decoration")
-    {
-        2
-    } else {
-        0
+/// Position of an untested setting in [`UNTESTED_LAYOUT`] for classic-menu sorting.
+pub(super) fn untested_order(key: &str) -> usize {
+    let mut idx = 0usize;
+    for (_, sections) in UNTESTED_LAYOUT {
+        for (_, keys) in *sections {
+            for &k in *keys {
+                if !k.starts_with('+') {
+                    if k == key {
+                        return idx;
+                    }
+                    idx += 1;
+                }
+            }
+        }
     }
+    usize::MAX
+}
+
+#[cfg(test)]
+fn untested_tab(key: &str) -> usize {
+    for (ti, (_, sections)) in UNTESTED_LAYOUT.iter().enumerate() {
+        for (_, keys) in *sections {
+            if keys.contains(&key) {
+                return ti;
+            }
+        }
+    }
+    0
+}
+
+fn push_layout_item(
+    k: &str,
+    page: Page,
+    s: &State,
+    find: &impl Fn(&str) -> Option<usize>,
+    placed: &mut [bool],
+) -> Option<Item> {
+    if k == "*style" {
+        return Some(Item::Style);
+    }
+    if k == "*see" {
+        return Some(Item::See);
+    }
+    if k == "*text" {
+        return Some(Item::Text);
+    }
+    if k == "*heap" {
+        return Some(Item::Heap);
+    }
+    if k == "*restart" {
+        return Some(Item::Restart);
+    }
+    if k == "*keyboard_driving" {
+        return Some(Item::KeyboardDriving);
+    }
+    if let Some(key) = k.strip_prefix('+') {
+        return super::extra::start(key).map(Item::Start);
+    }
+    if k == "*console" {
+        return Some(Item::Console);
+    }
+    let o = find(k).filter(|&o| s.opts[o].def.page == page)?;
+    placed[o] = true;
+    Some(Item::Opt(o))
 }
 
 /// The tabs with the options there are, every option in one of them.
@@ -150,35 +351,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     title,
                     items: keys
                         .iter()
-                        .filter_map(|&k| {
-                            if k == "*style" {
-                                return Some(Item::Style);
-                            }
-                            if k == "*see" {
-                                return Some(Item::See);
-                            }
-                            if k == "*text" {
-                                return Some(Item::Text);
-                            }
-                            if k == "*heap" {
-                                return Some(Item::Heap);
-                            }
-                            if k == "*restart" {
-                                return Some(Item::Restart);
-                            }
-                            if k == "*keyboard_driving" {
-                                return Some(Item::KeyboardDriving);
-                            }
-                            if let Some(key) = k.strip_prefix('+') {
-                                return super::extra::start(key).map(Item::Start);
-                            }
-                            if k == "*console" {
-                                return Some(Item::Console);
-                            }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
-                            placed[o] = true;
-                            Some(Item::Opt(o))
-                        })
+                        .filter_map(|&k| push_layout_item(k, Page::Picture, s, &find, &mut placed))
                         .collect(),
                 })
                 .collect(),
@@ -190,15 +363,37 @@ fn tabs(s: &State) -> Vec<Tab> {
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
-    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
-    for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
-            untested[untested_tab(opt.def.key)].push(Item::Opt(o));
-        }
+
+    let untested_start = tabs.len();
+    for (name, sections) in UNTESTED_LAYOUT {
+        tabs.push(Tab {
+            name,
+            sections: sections
+                .iter()
+                .map(|(title, keys)| Section {
+                    title,
+                    items: keys
+                        .iter()
+                        .filter_map(|&k| push_layout_item(k, Page::Untested, s, &find, &mut placed))
+                        .collect(),
+                })
+                .collect(),
+        });
     }
-    for (name, items) in UNTESTED_TABS.iter().zip(untested) {
-        tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
+    // Any future untested options not explicitly named in UNTESTED_LAYOUT.
+    let extra_untested: Vec<Item> = (0..s.opts.len())
+        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Untested)
+        .map(Item::Opt)
+        .collect();
+    if !extra_untested.is_empty()
+        && let Some(engine_sec) = tabs[untested_start]
+            .sections
+            .iter_mut()
+            .find(|sec| sec.title == "look.section.untested_engine")
+    {
+        engine_sec.items.extend(extra_untested);
     }
+
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -256,7 +451,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
+            if super::extra::STARTS[i].key == "graphics_preset" || super::extra::current(s, i) != to {
                 super::extra::set(s, i, to);
             }
         }
@@ -369,13 +564,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
-                if act & CONFIRM != 0 {
-                    super::extra::toggle_performance_preset(s);
-                } else if act & RIGHT != 0 {
-                    super::extra::apply_performance_preset(s);
-                } else if act & (RESET | LEFT) != 0 {
-                    super::extra::restore_performance_preset(s);
-                }
+                let n = super::extra::STARTS[i].values.len();
+                let now = super::extra::current(s, i);
+                let to = if act & RESET != 0 {
+                    0
+                } else if back {
+                    (now + n - 1) % n
+                } else {
+                    (now + 1) % n
+                };
+                super::extra::set(s, i, to);
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
@@ -776,7 +974,7 @@ fn view(s: &State) -> View {
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
-    if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
+    if UNTESTED_LAYOUT.iter().any(|(name, _)| *name == tabs[tab].name) {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
     let foot_note = match &s.menu.note {
@@ -1672,6 +1870,25 @@ mod tests {
         assert_eq!(untested_tab("water_quality"), 3);
         assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn every_untested_setting_is_explicitly_placed_once_in_untested_layout() {
+        let mut seen = Vec::new();
+        for (_, sections) in UNTESTED_LAYOUT {
+            for (_, keys) in *sections {
+                for &k in *keys {
+                    if k.starts_with('+') {
+                        continue;
+                    }
+                    assert!(!seen.contains(&k), "untested setting {k} placed twice in UNTESTED_LAYOUT");
+                    seen.push(k);
+                }
+            }
+        }
+        for s in larp_game::settings::SETTINGS.iter().filter(|s| s.page == Page::Untested) {
+            assert!(seen.contains(&s.key), "untested setting {} missing from UNTESTED_LAYOUT", s.key);
+        }
     }
 
     #[test]
