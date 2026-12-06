@@ -1143,10 +1143,24 @@ enum Reader {
 /// thread's buffer held, and nothing may look at them. Also returns, in
 /// diagnostics builds, the bytes of the runs that were not there (by
 /// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
+const MAX_RETAINED_READ: usize = 2 * 1024 * 1024;
+
+fn shrink_read_scratch(read: &mut Vec<u8>) {
+    if read.capacity() > MAX_RETAINED_READ {
+        read.clear();
+        read.shrink_to(MAX_RETAINED_READ);
+    }
+}
+
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
+            if size <= MAX_RETAINED_READ && read.capacity() < size {
+                let target = size.next_power_of_two().min(MAX_RETAINED_READ);
+                let extra = target - read.len();
+                read.reserve_exact(extra);
+            }
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
@@ -1168,7 +1182,9 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        let out = f(bytes);
+        shrink_read_scratch(&mut read);
+        (out, missing)
     })
 }
 
@@ -2652,6 +2668,9 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
+        if let Some(o) = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            o.forget_range(start, end);
+        }
         gone.len() as u64
     })
 }
@@ -2805,6 +2824,13 @@ impl Open {
 /// write whose remaining open Maps are all older is then the event
 /// although they stay open (counted).
 const KEPT_OPEN: u64 = 2;
+const MAX_VIDEO_SETS: usize = 64;
+
+struct VideoSet {
+    set: Option<u32>,
+    frame: u64,
+    addresses: Vec<u64>,
+}
 
 #[derive(Default)]
 struct Objects {
@@ -2813,11 +2839,51 @@ struct Objects {
     fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: crate::host::FastMap<usize, Open>,
-    /// Each video player's set at its last write-back.
-    last_set: crate::host::FastMap<usize, u32>,
+    /// Each video player's set and plane addresses at its last write-back.
+    last_set: crate::host::FastMap<usize, VideoSet>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: crate::host::FastMap<usize, Seen>,
+}
+
+impl Objects {
+    /// Drops cached fill tracking and video player sets overlapping `[start, end)`.
+    fn forget_range(&mut self, start: u64, end: u64) {
+        let filled_addrs: Vec<u64> = self.filled.range(start..end).map(|(&a, _)| a).collect();
+        for a in filled_addrs {
+            self.filled.remove(&a);
+        }
+        self.last_set.retain(|_, v| !v.addresses.iter().any(|a| (start..end).contains(a)));
+    }
+
+    /// Updates a video player's tracked set and addresses, capping retained
+    /// players at [`MAX_VIDEO_SETS`] by evicting the oldest frame entry.
+    fn record_video_set(
+        &mut self,
+        player: usize,
+        set: u32,
+        frame: u64,
+        addresses: impl IntoIterator<Item = u64>,
+    ) -> bool {
+        let iter = addresses.into_iter();
+        let (lower, _) = iter.size_hint();
+        let entry = self.last_set.entry(player).or_insert_with(|| VideoSet {
+            set: None,
+            frame,
+            addresses: Vec::with_capacity(lower),
+        });
+        let same = entry.set == Some(set);
+        entry.set = Some(set);
+        entry.frame = frame;
+        entry.addresses.clear();
+        entry.addresses.extend(iter);
+        if self.last_set.len() > MAX_VIDEO_SETS
+            && let Some(oldest) = self.last_set.iter().min_by_key(|(_, v)| v.frame).map(|(&k, _)| k)
+        {
+            self.last_set.remove(&oldest);
+        }
+        same
+    }
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -3418,7 +3484,10 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    let frame = crate::frame::current();
+    if with_objects(|o| {
+        o.record_video_set(player, set, frame, planes.iter().map(|&(_, at)| windows.bound(at) as u64))
+    }) {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
@@ -3466,6 +3535,43 @@ pub(crate) fn serves(resource: crate::object::This) -> bool {
         fed_check(resource);
     }
     true
+}
+
+#[cfg(test)]
+mod scratch_cache_tests {
+    use super::*;
+
+    #[test]
+    fn read_scratch_shrinks_only_above_cap() {
+        let mut small = Vec::with_capacity(64 * 1024);
+        small.resize(64 * 1024, 0);
+        shrink_read_scratch(&mut small);
+        assert_eq!(small.len(), 64 * 1024);
+
+        let mut big = Vec::with_capacity(MAX_RETAINED_READ + 4096);
+        big.resize(MAX_RETAINED_READ + 1, 0);
+        shrink_read_scratch(&mut big);
+        assert!(big.is_empty());
+        assert!(big.capacity() <= MAX_RETAINED_READ);
+    }
+
+    #[test]
+    fn objects_video_sets_are_capped_and_pruned_on_range_release() {
+        let mut objects = Objects::default();
+        for p in 0..=MAX_VIDEO_SETS {
+            assert!(!objects.record_video_set(p, 1, p as u64, [0x1000 + p as u64 * 0x100]));
+        }
+        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
+        assert!(!objects.last_set.contains_key(&0));
+        assert!(objects.record_video_set(1, 1, 100, [0x1100]));
+
+        objects.filled.insert(0x1100, Filled::default());
+        objects.filled.insert(0x9000, Filled::default());
+        objects.forget_range(0x1100, 0x1200);
+        assert!(!objects.filled.contains_key(&0x1100));
+        assert!(objects.filled.contains_key(&0x9000));
+        assert!(!objects.last_set.contains_key(&1));
+    }
 }
 
 /// Fed textures found changed after their event at a use, since the start:
