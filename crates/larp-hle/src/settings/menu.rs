@@ -1451,4 +1451,51 @@ mod release_tests {
         // Up for the whole time: over.
         assert_eq!(release_step(until, until, false), None);
     }
+
+    #[test]
+    fn classic_controls_tab_switches_input_mode_live_and_marks_tags() {
+        let _guard = mouse::lock_controls_mode_for_test();
+        if super::super::extra::start("controls").is_some_and(super::super::extra::fixed) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("larp-menu-controls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: Vec::new(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        assert_eq!(control_choice_count(ControlRow::InputMode), 3);
+        assert_eq!(control_choice_count(ControlRow::ButtonIcons), 4);
+        assert_eq!(control_row_info(&s, ControlRow::InputMode).2, "now");
+        assert_eq!(control_row_info(&s, ControlRow::ButtonIcons).2, "restart");
+
+        apply_control_edit(&mut s, ControlRow::InputMode, 2);
+        assert_eq!(mouse::controls_mode(), mouse::ControlsMode::Pad);
+        assert_eq!(control_row_info(&s, ControlRow::Enabled).2, "pad");
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.contains("live; button icons update on restart")));
+
+        let enabled_idx = control_rows()
+            .iter()
+            .position(|r| matches!(r, ControlRow::Enabled))
+            .expect("Enabled row");
+        s.menu.cursor[TAB_CONTROLS] = enabled_idx;
+        act_on_controls(&mut s, CONFIRM);
+        assert_eq!(
+            s.menu.note.as_deref(),
+            Some("Disabled while Input mode is Gamepad. Change Input mode above to Auto or Mouse & keyboard.")
+        );
+
+        apply_control_edit(&mut s, ControlRow::InputMode, 1);
+        assert_eq!(mouse::controls_mode(), mouse::ControlsMode::Mnk);
+        assert_eq!(control_row_info(&s, ControlRow::Enabled).2, "now");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
