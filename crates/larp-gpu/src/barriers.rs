@@ -732,6 +732,7 @@ impl Read {
                 self.any_access += 1;
             }
         }
+        self.dedup_kept();
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
@@ -786,7 +787,36 @@ impl Read {
 
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
-        self.kept.push(g);
+        if self.kept.first() == Some(&FULL) {
+            return;
+        }
+        if g == FULL {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        if !self.kept.contains(&g) {
+            self.kept.push(g);
+        }
+    }
+
+    fn dedup_kept(&mut self) {
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            self.orders_indirect = true;
+            return;
+        }
+        let mut unique = Vec::with_capacity(self.kept.len());
+        let mut orders_indirect = false;
+        for &g in &self.kept {
+            if !unique.contains(&g) {
+                orders_indirect |= g.orders_indirect();
+                unique.push(g);
+            }
+        }
+        self.kept = unique;
+        self.orders_indirect = orders_indirect;
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -1602,5 +1632,48 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_deduplicates_kept_and_collapses_full() {
+        let mut r = Read::default();
+        let a = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        let b = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] };
+        r.take(a);
+        r.take(a);
+        r.take(b);
+        r.take(a);
+        assert_eq!(r.kept, vec![a, b]);
+
+        // Two distinct entries that both rewrite to `[ACCESS_COMMON, ACCESS_COMMON]`
+        // in `host_access()` deduplicate afterward.
+        let mut r2 = Read::default();
+        r2.take(Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE] });
+        r2.take(Global { sync: [SYNC_ALL, SYNC_COPY], access: [0x8, ACCESS_SHADER_RESOURCE] });
+        assert_eq!(r2.kept.len(), 2);
+        r2.host_access();
+        assert_eq!(
+            r2.kept,
+            vec![Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }]
+        );
+
+        // Any FULL barrier collapses the whole kept slice to `[FULL]`.
+        r.take(FULL);
+        r.take(b);
+        assert_eq!(r.kept, vec![FULL]);
+        assert!(r.orders_indirect);
+
+        // Collapses to `[FULL]` even when FULL is produced during `host_access()`.
+        let mut r3 = Read::default();
+        r3.take(a);
+        r3.take(Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE] });
+        r3.host_access();
+        assert_eq!(r3.kept, vec![FULL]);
+        assert!(r3.orders_indirect);
     }
 }
