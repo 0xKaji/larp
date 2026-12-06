@@ -753,8 +753,16 @@ fn cstring(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_default()
 }
 
+const E_UNEXPECTED: HRESULT = 0x8000_FFFF_u32 as i32;
+const OP_BEGIN: u32 = 0;
+const OP_GET_RESULT: u32 = 2;
+const OP_CLEANUP: u32 = 4;
+
+type AsyncJob = Box<dyn FnOnce() + Send>;
+type AsyncProvider = extern "system" fn(u32, *const xasync::ProviderData) -> HRESULT;
+
 struct SaveWorker {
-    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    queue: Mutex<VecDeque<AsyncJob>>,
     ready: Condvar,
     started: Once,
 }
@@ -778,8 +786,10 @@ fn enqueue_work(job: impl FnOnce() + Send + 'static) {
                     }
                     q.pop_front()
                 };
-                if let Some(job) = job {
-                    job();
+                if let Some(job) = job
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err()
+                {
+                    tracing::error!("xgamesave: worker job panicked");
                 }
             }
         });
@@ -792,9 +802,139 @@ fn enqueue_work(job: impl FnOnce() + Send + 'static) {
     WORKER.ready.notify_one();
 }
 
+#[cfg(test)]
+trait AsyncHooks: Send + Sync + 'static {
+    fn on_call_created(&self, _call: &Arc<AsyncCall>) {}
+    fn on_call_dropped(&self) {}
+    fn on_op(&self, _op: u32) {}
+    fn enqueue(&self, job: AsyncJob) {
+        enqueue_work(job);
+    }
+    fn begin(
+        &self,
+        block: *mut AsyncBlock,
+        context: *mut c_void,
+        identity: *const c_void,
+        provider: AsyncProvider,
+    ) -> HRESULT {
+        xasync::XAsyncBegin(block, context, identity, std::ptr::null(), Some(provider))
+    }
+    fn complete(&self, block: *mut AsyncBlock, hr: HRESULT, len: usize) {
+        xasync::XAsyncComplete(block, hr, len);
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ASYNC_HOOKS: std::cell::RefCell<Option<Arc<dyn AsyncHooks>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct HooksGuard(Option<Arc<dyn AsyncHooks>>);
+
+#[cfg(test)]
+impl Drop for HooksGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        TEST_ASYNC_HOOKS.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
+fn install_async_hooks(hooks: Arc<dyn AsyncHooks>) -> HooksGuard {
+    let prev = TEST_ASYNC_HOOKS.with(|slot| slot.borrow_mut().replace(hooks));
+    HooksGuard(prev)
+}
+
+#[derive(Clone)]
+enum AsyncSeam {
+    Prod,
+    #[cfg(test)]
+    Custom(Arc<dyn AsyncHooks>),
+}
+
+impl AsyncSeam {
+    fn current() -> Self {
+        #[cfg(test)]
+        if let Some(hooks) = TEST_ASYNC_HOOKS.with(|slot| slot.borrow().clone()) {
+            return Self::Custom(hooks);
+        }
+        Self::Prod
+    }
+
+    fn on_call_created(&self, call: &Arc<AsyncCall>) {
+        match self {
+            Self::Prod => {
+                let _ = call;
+            }
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.on_call_created(call),
+        }
+    }
+
+    #[cfg(test)]
+    fn on_call_dropped(&self) {
+        match self {
+            Self::Prod => {}
+            Self::Custom(hooks) => hooks.on_call_dropped(),
+        }
+    }
+
+    fn on_op(&self, op: u32) {
+        match self {
+            Self::Prod => {
+                let _ = op;
+            }
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.on_op(op),
+        }
+    }
+
+    fn enqueue(&self, job: AsyncJob) {
+        match self {
+            Self::Prod => enqueue_work(job),
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.enqueue(job),
+        }
+    }
+
+    fn begin(
+        &self,
+        block: *mut AsyncBlock,
+        context: *mut c_void,
+        identity: *const c_void,
+        provider: AsyncProvider,
+    ) -> HRESULT {
+        match self {
+            Self::Prod => {
+                xasync::XAsyncBegin(block, context, identity, std::ptr::null(), Some(provider))
+            }
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.begin(block, context, identity, provider),
+        }
+    }
+
+    fn complete(&self, block: *mut AsyncBlock, hr: HRESULT, len: usize) {
+        match self {
+            Self::Prod => xasync::XAsyncComplete(block, hr, len),
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.complete(block, hr, len),
+        }
+    }
+}
+
 struct AsyncCall {
     work: Mutex<Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>>,
     result: Mutex<Vec<u8>>,
+    seam: AsyncSeam,
+}
+
+#[cfg(test)]
+impl Drop for AsyncCall {
+    fn drop(&mut self) {
+        self.seam.on_call_dropped();
+    }
 }
 
 fn run_async(
@@ -802,10 +942,15 @@ fn run_async(
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
 ) -> HRESULT {
-    const OP_BEGIN: u32 = 0;
-    const OP_GET_RESULT: u32 = 2;
-    const OP_CLEANUP: u32 = 4;
+    run_async_with(block, identity, work, AsyncSeam::current())
+}
 
+fn run_async_with(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+    seam: AsyncSeam,
+) -> HRESULT {
     extern "system" fn provider(op: u32, data: *const xasync::ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; `context` is an
         // `Arc<AsyncCall>` until `OP_CLEANUP` drops it.
@@ -814,7 +959,10 @@ fn run_async(
         match op {
             OP_CLEANUP => {
                 // SAFETY: balances the `Arc::into_raw` passed to `XAsyncBegin`.
-                drop(unsafe { Arc::from_raw(raw) });
+                let call = unsafe { Arc::from_raw(raw) };
+                let seam = call.seam.clone();
+                drop(call);
+                seam.on_op(OP_CLEANUP);
             }
             OP_BEGIN => {
                 // SAFETY: valid until `OP_CLEANUP`; take a second `Arc` for the worker.
@@ -822,29 +970,50 @@ fn run_async(
                     Arc::increment_strong_count(raw);
                     Arc::from_raw(raw)
                 };
+                let seam = call.seam.clone();
+                seam.on_op(OP_BEGIN);
                 let work = call.work.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let block = data.block as usize;
-                enqueue_work(move || {
-                    let res = work.map_or(Err(xasync::E_ABORT), |w| w());
-                    let (hr, len) = match &res {
-                        Ok(bytes) => (S_OK, bytes.len()),
-                        Err(hr) => (*hr, 0),
+                let complete_seam = seam.clone();
+                seam.enqueue(Box::new(move || {
+                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        work.map_or(Err(xasync::E_ABORT), |w| w())
+                    })) {
+                        Ok(res) => res,
+                        Err(_) => {
+                            tracing::error!("xgamesave: async work panicked");
+                            Err(E_UNEXPECTED)
+                        }
                     };
-                    if let Ok(bytes) = res {
-                        *call.result.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
-                    }
-                    xasync::XAsyncComplete(block as *mut AsyncBlock, hr, len);
-                });
+                    let (hr, len) = match res {
+                        Ok(bytes) => {
+                            let len = bytes.len();
+                            *call.result.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
+                            (S_OK, len)
+                        }
+                        Err(hr) => (hr, 0),
+                    };
+                    // Drop the worker's `Arc` before signaling completion so waiters
+                    // observe `OP_CLEANUP` releasing the final reference promptly.
+                    drop(call);
+                    complete_seam.complete(block as *mut AsyncBlock, hr, len);
+                }));
             }
             OP_GET_RESULT => {
                 // SAFETY: valid until `OP_CLEANUP`; `XAsyncGetResult` verified buffer size.
                 let call = unsafe { &*raw };
+                call.seam.on_op(OP_GET_RESULT);
                 let bytes = call.result.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: caller checked `buffer_size >= bytes.len()`.
-                unsafe {
-                    data.buffer
-                        .cast::<u8>()
-                        .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                if !bytes.is_empty() {
+                    if data.buffer.is_null() || data.buffer_size < bytes.len() {
+                        return xasync::E_NOT_SUFFICIENT_BUFFER;
+                    }
+                    // SAFETY: caller checked `buffer_size >= bytes.len()`.
+                    unsafe {
+                        data.buffer
+                            .cast::<u8>()
+                            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                    }
                 }
             }
             _ => {}
@@ -855,15 +1024,12 @@ fn run_async(
     let call = Arc::new(AsyncCall {
         work: Mutex::new(Some(Box::new(work))),
         result: Mutex::new(Vec::new()),
+        seam,
     });
+    let call_seam = call.seam.clone();
+    call_seam.on_call_created(&call);
     let raw = Arc::into_raw(call);
-    let hr = xasync::XAsyncBegin(
-        block,
-        raw.cast_mut().cast(),
-        identity,
-        std::ptr::null(),
-        Some(provider),
-    );
+    let hr = call_seam.begin(block, raw.cast_mut().cast(), identity, provider);
     if hr < 0 {
         // Refused before the call existed, so `OP_CLEANUP` will not run.
         // SAFETY: balances `Arc::into_raw` above.
@@ -1233,6 +1399,10 @@ static VTABLE: Methods<30> = Methods([
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
     use super::*;
 
     struct TempRoot(PathBuf);
@@ -1401,5 +1571,661 @@ mod tests {
         let final_blobs = read(&c, None).unwrap();
         let final_meta = &final_blobs.iter().find(|(n, _)| n == "meta").unwrap().1;
         assert_eq!(final_meta, &[16]);
+    }
+
+    static TEST_IDENTITY: u8 = 0;
+
+    fn test_identity() -> *const c_void {
+        (&raw const TEST_IDENTITY).cast()
+    }
+
+    fn zero_async_block(
+        queue: *const xasync::Queue,
+        callback: Option<extern "system" fn(*mut AsyncBlock)>,
+    ) -> AsyncBlock {
+        AsyncBlock {
+            queue,
+            context: std::ptr::null_mut(),
+            callback,
+            internal: [0; 4],
+        }
+    }
+
+    struct DropSentinel(Arc<AtomicUsize>);
+
+    impl Drop for DropSentinel {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum QueueMode {
+        Worker,
+        Deferred,
+    }
+
+    struct TestHooks {
+        mode: QueueMode,
+        begin_override: Option<HRESULT>,
+        weak: Mutex<Option<Weak<AsyncCall>>>,
+        events: Mutex<Vec<(&'static str, usize)>>,
+        call_drops: AtomicUsize,
+        queued: Mutex<VecDeque<AsyncJob>>,
+    }
+
+    impl TestHooks {
+        fn new(mode: QueueMode) -> Arc<Self> {
+            Arc::new(Self {
+                mode,
+                begin_override: None,
+                weak: Mutex::new(None),
+                events: Mutex::new(Vec::new()),
+                call_drops: AtomicUsize::new(0),
+                queued: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn with_begin_error(hr: HRESULT) -> Arc<Self> {
+            Arc::new(Self {
+                mode: QueueMode::Deferred,
+                begin_override: Some(hr),
+                weak: Mutex::new(None),
+                events: Mutex::new(Vec::new()),
+                call_drops: AtomicUsize::new(0),
+                queued: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn strong_count(&self) -> usize {
+            self.weak
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, Weak::strong_count)
+        }
+
+        fn record(&self, label: &'static str) {
+            let rc = self.strong_count();
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((label, rc));
+        }
+
+        fn pop_job(&self) -> Option<AsyncJob> {
+            self.queued
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+        }
+
+        fn queued_len(&self) -> usize {
+            self.queued.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+
+        fn events(&self) -> Vec<(&'static str, usize)> {
+            self.events.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        fn drops(&self) -> usize {
+            self.call_drops.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AsyncHooks for TestHooks {
+        fn on_call_created(&self, call: &Arc<AsyncCall>) {
+            *self.weak.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(call));
+            self.record("call_created");
+        }
+
+        fn on_call_dropped(&self) {
+            self.call_drops.fetch_add(1, Ordering::SeqCst);
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(("call_dropped", 0));
+        }
+
+        fn on_op(&self, op: u32) {
+            match op {
+                OP_BEGIN => self.record("OP_BEGIN"),
+                OP_GET_RESULT => self.record("OP_GET_RESULT"),
+                OP_CLEANUP => self.record("OP_CLEANUP"),
+                _ => {}
+            }
+        }
+
+        fn enqueue(&self, job: AsyncJob) {
+            self.record("enqueue");
+            match self.mode {
+                QueueMode::Worker => enqueue_work(job),
+                QueueMode::Deferred => self
+                    .queued
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(job),
+            }
+        }
+
+        fn begin(
+            &self,
+            block: *mut AsyncBlock,
+            context: *mut c_void,
+            identity: *const c_void,
+            provider: AsyncProvider,
+        ) -> HRESULT {
+            self.record("begin_enter");
+            let hr = if let Some(forced) = self.begin_override {
+                forced
+            } else {
+                xasync::XAsyncBegin(block, context, identity, std::ptr::null(), Some(provider))
+            };
+            self.record("begin_exit");
+            hr
+        }
+
+        fn complete(&self, block: *mut AsyncBlock, hr: HRESULT, len: usize) {
+            self.record("complete_enter");
+            xasync::XAsyncComplete(block, hr, len);
+            self.record("complete_exit");
+        }
+    }
+
+    #[test]
+    fn enqueue_work_and_run_async_recover_from_panic_and_keep_worker_alive() {
+        // Raw worker-queue panic must not terminate the Once-initialized worker thread.
+        enqueue_work(|| panic!("simulated raw worker job panic"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        enqueue_work(move || {
+            let _ = tx.send(42u32);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("worker thread must survive panic and execute subsequent job"),
+            42
+        );
+
+        // `run_async` must catch panics inside `work()`, complete with failure HRESULT and size 0,
+        // release all Arc references cleanly, and keep serving subsequent async calls.
+        let hooks1 = TestHooks::new(QueueMode::Worker);
+        let sentinel_drops = Arc::new(AtomicUsize::new(0));
+        let sentinel = DropSentinel(sentinel_drops.clone());
+        let mut block1 = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            run_async_with(
+                &mut block1,
+                test_identity(),
+                move || {
+                    let _guard = sentinel;
+                    panic!("simulated async work panic");
+                },
+                AsyncSeam::Custom(hooks1.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block1, true), E_UNEXPECTED);
+        let mut size1 = 999usize;
+        assert_eq!(
+            xasync::XAsyncGetResultSize(&mut block1, &mut size1),
+            E_UNEXPECTED
+        );
+        assert_eq!(size1, 999);
+        assert_eq!(block1.internal[2], 0);
+        assert_eq!(sentinel_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks1.drops(), 1);
+        assert_eq!(hooks1.strong_count(), 0);
+
+        let hooks2 = TestHooks::new(QueueMode::Worker);
+        let mut block2 = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            run_async_with(
+                &mut block2,
+                test_identity(),
+                || Ok(b"recovered".to_vec()),
+                AsyncSeam::Custom(hooks2.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block2, true), S_OK);
+        let mut size2 = 0usize;
+        assert_eq!(xasync::XAsyncGetResultSize(&mut block2, &mut size2), S_OK);
+        assert_eq!(size2, 9);
+        let mut buf = [0u8; 16];
+        let mut used = 0usize;
+        assert_eq!(
+            xasync::XAsyncGetResult(
+                &mut block2,
+                test_identity(),
+                buf.len(),
+                buf.as_mut_ptr().cast(),
+                &mut used,
+            ),
+            S_OK
+        );
+        assert_eq!(&buf[..used], b"recovered");
+        assert_eq!(hooks2.drops(), 1);
+        assert_eq!(hooks2.strong_count(), 0);
+    }
+
+    #[test]
+    fn async_lifecycle_callback_order_and_arc_balance() {
+        extern "system" fn completion_cb(block: *mut AsyncBlock) {
+            // SAFETY: `block.context` points to `hooks` for the duration of this test.
+            let hooks = unsafe { &*((*block).context.cast::<TestHooks>()) };
+            hooks.record("completion_cb");
+        }
+
+        let mut queue: *const xasync::Queue = std::ptr::null();
+        assert_eq!(xasync::XTaskQueueCreate(0, 0, &mut queue), S_OK);
+
+        let hooks = TestHooks::new(QueueMode::Deferred);
+        let mut block = zero_async_block(queue, Some(completion_cb));
+        block.context = Arc::as_ptr(&hooks).cast_mut().cast();
+
+        let work_drops = Arc::new(AtomicUsize::new(0));
+        let sentinel = DropSentinel(work_drops.clone());
+        let hooks_for_work = hooks.clone();
+        assert_eq!(
+            run_async_with(
+                &mut block,
+                test_identity(),
+                move || {
+                    let _guard = sentinel;
+                    hooks_for_work.record("work");
+                    Ok(b"payload-123".to_vec())
+                },
+                AsyncSeam::Custom(hooks.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, false), xasync::E_PENDING);
+        assert_eq!(hooks.strong_count(), 2);
+        assert_eq!(hooks.drops(), 0);
+
+        hooks.pop_job().expect("job must be queued")();
+
+        assert_eq!(work_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, false), S_OK);
+        let mut size = 0usize;
+        assert_eq!(xasync::XAsyncGetResultSize(&mut block, &mut size), S_OK);
+        assert_eq!(size, 11);
+        assert_eq!(hooks.strong_count(), 1);
+        assert_eq!(hooks.drops(), 0);
+
+        assert!(xasync::XTaskQueueDispatch(queue, 1, 0));
+        assert_eq!(hooks.strong_count(), 1);
+        assert_eq!(hooks.drops(), 0);
+
+        let mut buf = [0u8; 32];
+        let mut used = 0usize;
+        assert_eq!(
+            xasync::XAsyncGetResult(
+                &mut block,
+                test_identity(),
+                buf.len(),
+                buf.as_mut_ptr().cast(),
+                &mut used,
+            ),
+            S_OK
+        );
+        assert_eq!(used, 11);
+        assert_eq!(&buf[..used], b"payload-123");
+        assert_eq!(hooks.drops(), 1);
+        assert_eq!(hooks.strong_count(), 0);
+        assert_eq!(
+            xasync::XAsyncGetResult(
+                &mut block,
+                test_identity(),
+                buf.len(),
+                buf.as_mut_ptr().cast(),
+                &mut used,
+            ),
+            xasync::E_ILLEGAL_METHOD_CALL
+        );
+        assert_eq!(hooks.drops(), 1);
+
+        assert_eq!(
+            hooks.events(),
+            vec![
+                ("call_created", 1),
+                ("begin_enter", 1),
+                ("OP_BEGIN", 2),
+                ("enqueue", 2),
+                ("begin_exit", 2),
+                ("work", 2),
+                ("complete_enter", 1),
+                ("complete_exit", 1),
+                ("completion_cb", 1),
+                ("OP_GET_RESULT", 1),
+                ("call_dropped", 0),
+                ("OP_CLEANUP", 0),
+            ]
+        );
+        xasync::XTaskQueueCloseHandle(queue);
+    }
+
+    #[test]
+    fn async_operation_returning_error_hresult_cleans_up_without_get_result() {
+        let hooks = TestHooks::new(QueueMode::Deferred);
+        let hooks_for_work = hooks.clone();
+        let mut block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            run_async_with(
+                &mut block,
+                test_identity(),
+                move || {
+                    hooks_for_work.record("work");
+                    Err(NO_ACCESS)
+                },
+                AsyncSeam::Custom(hooks.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, false), xasync::E_PENDING);
+
+        hooks.pop_job().expect("job must be queued")();
+
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, true), NO_ACCESS);
+        let mut size = 77usize;
+        assert_eq!(
+            xasync::XAsyncGetResultSize(&mut block, &mut size),
+            NO_ACCESS
+        );
+        assert_eq!(size, 77);
+        let mut used = 77usize;
+        assert_eq!(
+            xasync::XAsyncGetResult(
+                &mut block,
+                test_identity(),
+                0,
+                std::ptr::null_mut(),
+                &mut used,
+            ),
+            NO_ACCESS
+        );
+        assert_eq!(hooks.drops(), 1);
+        assert_eq!(hooks.strong_count(), 0);
+        assert_eq!(
+            hooks.events(),
+            vec![
+                ("call_created", 1),
+                ("begin_enter", 1),
+                ("OP_BEGIN", 2),
+                ("enqueue", 2),
+                ("begin_exit", 2),
+                ("work", 2),
+                ("complete_enter", 1),
+                ("call_dropped", 0),
+                ("OP_CLEANUP", 0),
+                ("complete_exit", 0),
+            ]
+        );
+
+        // Also verify an FFI async op returning a domain error HRESULT (`BLOB_NOT_FOUND`).
+        let temp = TempRoot::new("async-err-hr");
+        let provider = give(Provider {
+            root: temp.0.clone(),
+        });
+        let mut container = std::ptr::null_mut();
+        assert_eq!(
+            create_container(std::ptr::null(), provider, c"missing".as_ptr(), &mut container),
+            S_OK
+        );
+        let hooks_ffi = TestHooks::new(QueueMode::Worker);
+        let _guard = install_async_hooks(hooks_ffi.clone());
+        let mut read_block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            read_async(
+                std::ptr::null(),
+                container,
+                std::ptr::null(),
+                0,
+                &mut read_block,
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut read_block, true), BLOB_NOT_FOUND);
+        let mut count = 0u32;
+        assert_eq!(
+            read_result(
+                std::ptr::null(),
+                &mut read_block,
+                0,
+                std::ptr::null_mut(),
+                &mut count,
+            ),
+            BLOB_NOT_FOUND
+        );
+        assert_eq!(hooks_ffi.drops(), 1);
+        assert_eq!(hooks_ffi.strong_count(), 0);
+        close_container(std::ptr::null(), container);
+        close_provider(std::ptr::null(), provider);
+    }
+
+    #[test]
+    fn async_begin_failure_does_not_leak_arc_or_enqueue_work() {
+        // Injected begin hook failing immediately before OP_BEGIN.
+        let hooks = TestHooks::with_begin_error(E_INVALIDARG);
+        let ran = Arc::new(AtomicBool::new(false));
+        let work_drops = Arc::new(AtomicUsize::new(0));
+        let mut block = zero_async_block(std::ptr::null(), None);
+        let ran_flag = ran.clone();
+        let sentinel = DropSentinel(work_drops.clone());
+        assert_eq!(
+            run_async_with(
+                &mut block,
+                test_identity(),
+                move || {
+                    let _guard = sentinel;
+                    ran_flag.store(true, Ordering::SeqCst);
+                    Ok(vec![1])
+                },
+                AsyncSeam::Custom(hooks.clone()),
+            ),
+            E_INVALIDARG
+        );
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(hooks.queued_len(), 0);
+        assert_eq!(work_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks.drops(), 1);
+        assert_eq!(hooks.strong_count(), 0);
+        assert_eq!(
+            hooks.events(),
+            vec![
+                ("call_created", 1),
+                ("begin_enter", 1),
+                ("begin_exit", 1),
+                ("call_dropped", 0),
+            ]
+        );
+
+        // Real XAsyncBegin rejecting a null AsyncBlock.
+        let hooks_null = TestHooks::new(QueueMode::Deferred);
+        let ran_null = Arc::new(AtomicBool::new(false));
+        let drops_null = Arc::new(AtomicUsize::new(0));
+        let ran_null_flag = ran_null.clone();
+        let sentinel_null = DropSentinel(drops_null.clone());
+        assert_eq!(
+            run_async_with(
+                std::ptr::null_mut(),
+                test_identity(),
+                move || {
+                    let _guard = sentinel_null;
+                    ran_null_flag.store(true, Ordering::SeqCst);
+                    Ok(vec![2])
+                },
+                AsyncSeam::Custom(hooks_null.clone()),
+            ),
+            E_INVALIDARG
+        );
+        assert!(!ran_null.load(Ordering::SeqCst));
+        assert_eq!(hooks_null.queued_len(), 0);
+        assert_eq!(drops_null.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks_null.drops(), 1);
+        assert_eq!(hooks_null.strong_count(), 0);
+
+        // Real XAsyncBegin rejecting a duplicate in-flight AsyncBlock.
+        let hooks_first = TestHooks::new(QueueMode::Deferred);
+        let mut busy_block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            run_async_with(
+                &mut busy_block,
+                test_identity(),
+                || Ok(Vec::new()),
+                AsyncSeam::Custom(hooks_first.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(hooks_first.queued_len(), 1);
+
+        let hooks_dup = TestHooks::new(QueueMode::Deferred);
+        let ran_dup = Arc::new(AtomicBool::new(false));
+        let drops_dup = Arc::new(AtomicUsize::new(0));
+        let ran_dup_flag = ran_dup.clone();
+        let sentinel_dup = DropSentinel(drops_dup.clone());
+        assert_eq!(
+            run_async_with(
+                &mut busy_block,
+                test_identity(),
+                move || {
+                    let _guard = sentinel_dup;
+                    ran_dup_flag.store(true, Ordering::SeqCst);
+                    Ok(vec![3])
+                },
+                AsyncSeam::Custom(hooks_dup.clone()),
+            ),
+            E_INVALIDARG
+        );
+        assert!(!ran_dup.load(Ordering::SeqCst));
+        assert_eq!(hooks_dup.queued_len(), 0);
+        assert_eq!(drops_dup.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks_dup.drops(), 1);
+        assert_eq!(hooks_dup.strong_count(), 0);
+
+        hooks_first.pop_job().expect("first job must remain queued")();
+        assert_eq!(xasync::XAsyncGetStatus(&mut busy_block, true), S_OK);
+        assert_eq!(hooks_first.drops(), 1);
+        assert_eq!(hooks_first.strong_count(), 0);
+    }
+
+    #[test]
+    fn releasing_update_and_container_before_worker_execution_keeps_async_ops_valid() {
+        let temp = TempRoot::new("release-before-exec");
+        let provider = give(Provider {
+            root: temp.0.clone(),
+        });
+        let mut container = std::ptr::null_mut();
+        assert_eq!(
+            create_container(std::ptr::null(), provider, c"slot".as_ptr(), &mut container),
+            S_OK
+        );
+        let mut update = std::ptr::null_mut();
+        assert_eq!(
+            create_update(
+                std::ptr::null(),
+                container,
+                c"display".as_ptr(),
+                &mut update,
+            ),
+            S_OK
+        );
+        let payload = b"deferred-save-data";
+        assert_eq!(
+            write_blob(
+                std::ptr::null(),
+                update,
+                c"blob0".as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+            ),
+            S_OK
+        );
+        // SAFETY: `update` is a live handle allocated above.
+        let update_weak = unsafe { Arc::downgrade(&(*update).inner) };
+        assert_eq!(update_weak.strong_count(), 1);
+
+        let hooks_submit = TestHooks::new(QueueMode::Deferred);
+        let guard_submit = install_async_hooks(hooks_submit.clone());
+        let mut submit_block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            submit_async(std::ptr::null(), update, &mut submit_block),
+            S_OK
+        );
+        drop(guard_submit);
+        assert_eq!(hooks_submit.queued_len(), 1);
+        assert_eq!(update_weak.strong_count(), 2);
+
+        // Caller closes Update before the worker picks up the job.
+        close_update(std::ptr::null(), update);
+        assert_eq!(update_weak.strong_count(), 1);
+        assert!(update_weak.upgrade().is_some());
+
+        enqueue_work(hooks_submit.pop_job().expect("submit job must be queued"));
+        assert_eq!(xasync::XAsyncGetStatus(&mut submit_block, true), S_OK);
+        assert_eq!(submit_result(std::ptr::null(), &mut submit_block), S_OK);
+        assert_eq!(update_weak.strong_count(), 0);
+        assert_eq!(hooks_submit.drops(), 1);
+        assert_eq!(hooks_submit.strong_count(), 0);
+
+        let hooks_read = TestHooks::new(QueueMode::Deferred);
+        let guard_read = install_async_hooks(hooks_read.clone());
+        let mut read_block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            read_async(
+                std::ptr::null(),
+                container,
+                std::ptr::null(),
+                0,
+                &mut read_block,
+            ),
+            S_OK
+        );
+        drop(guard_read);
+        assert_eq!(hooks_read.queued_len(), 1);
+
+        // Caller closes Container and Provider before the worker picks up the read job.
+        close_container(std::ptr::null(), container);
+        close_provider(std::ptr::null(), provider);
+
+        enqueue_work(hooks_read.pop_job().expect("read job must be queued"));
+        assert_eq!(xasync::XAsyncGetStatus(&mut read_block, true), S_OK);
+        let mut needed = 0usize;
+        assert_eq!(
+            xasync::XAsyncGetResultSize(&mut read_block, &mut needed),
+            S_OK
+        );
+        assert!(needed > BLOB);
+        let mut buf = vec![0u8; needed];
+        let mut blob_count = 0u32;
+        assert_eq!(
+            read_result(
+                std::ptr::null(),
+                &mut read_block,
+                buf.len(),
+                buf.as_mut_ptr(),
+                &mut blob_count,
+            ),
+            S_OK
+        );
+        assert_eq!(blob_count, 1);
+        // SAFETY: `read_result` wrote 1 blob entry followed by NUL-terminated name and bytes.
+        let (blob_name, blob_bytes) = unsafe {
+            let base = buf.as_ptr();
+            let name_ptr = base.cast::<*const c_char>().read_unaligned();
+            let size = base.add(8).cast::<u32>().read_unaligned() as usize;
+            let data_ptr = base.add(16).cast::<*const u8>().read_unaligned();
+            (
+                std::ffi::CStr::from_ptr(name_ptr)
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                std::slice::from_raw_parts(data_ptr, size),
+            )
+        };
+        assert_eq!(blob_name, "blob0");
+        assert_eq!(blob_bytes, payload);
+        assert_eq!(hooks_read.drops(), 1);
+        assert_eq!(hooks_read.strong_count(), 0);
     }
 }
