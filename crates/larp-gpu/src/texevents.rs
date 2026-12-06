@@ -1120,6 +1120,11 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
 static EVENT: Mutex<()> = Mutex::new(());
 
 thread_local! {
+    /// Per-thread scratch buffer used by [`with_runs`] to assemble title texture
+    /// bytes before detiling or hashing. Capped at [`MAX_RETAINED_READ`] (2 MiB)
+    /// per thread after each call, so aggregate retained scratch across worker
+    /// threads that call [`with_runs`] (`larp-textures` plus drain/command
+    /// recording threads) is bounded by `2 MiB * worker_count`.
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1137,12 +1142,9 @@ enum Reader {
     Check,
 }
 
-/// `f` with `size` bytes from `address` of which only the pieces `runs`
-/// (offset, length) are read from title memory (pages not there read as
-/// zeros; counted by `reader`); the bytes between them are whatever this
-/// thread's buffer held, and nothing may look at them. Also returns, in
-/// diagnostics builds, the bytes of the runs that were not there (by
-/// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
+/// Per-thread retained capacity cap for [`READ`] (2 MiB; aggregate retained
+/// TLS scratch across worker threads calling [`with_runs`] is
+/// `MAX_RETAINED_READ * worker_count`).
 const MAX_RETAINED_READ: usize = 2 * 1024 * 1024;
 
 fn shrink_read_scratch(read: &mut Vec<u8>) {
@@ -1152,6 +1154,12 @@ fn shrink_read_scratch(read: &mut Vec<u8>) {
     }
 }
 
+/// `f` with `size` bytes from `address` of which only the pieces `runs`
+/// (offset, length) are read from title memory (pages not there read as
+/// zeros; counted by `reader`); the bytes between them are whatever this
+/// thread's buffer held, and nothing may look at them. Also returns, in
+/// diagnostics builds, the bytes of the runs that were not there (by
+/// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
@@ -3553,6 +3561,68 @@ mod scratch_cache_tests {
         shrink_read_scratch(&mut big);
         assert!(big.is_empty());
         assert!(big.capacity() <= MAX_RETAINED_READ);
+    }
+
+    #[test]
+    fn read_scratch_reuses_within_cap_and_shrinks_after_spike() {
+        READ.with(|r| *r.borrow_mut() = Vec::new());
+
+        let (ptr_512k, _) = with_runs(0, 512 * 1024, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), 512 * 1024);
+            bytes.as_ptr()
+        });
+        let cap_512k = READ.with(|r| r.borrow().capacity());
+        assert!(cap_512k >= 512 * 1024 && cap_512k <= MAX_RETAINED_READ);
+
+        for size in [64 * 1024, 256 * 1024, 512 * 1024] {
+            let (ptr, _) = with_runs(0, size, &[], Reader::Thread, |bytes| {
+                assert_eq!(bytes.len(), size);
+                bytes.as_ptr()
+            });
+            assert_eq!(ptr, ptr_512k);
+            assert_eq!(READ.with(|r| r.borrow().capacity()), cap_512k);
+        }
+
+        let (ptr_at_cap, _) = with_runs(0, MAX_RETAINED_READ, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), MAX_RETAINED_READ);
+            bytes.as_ptr()
+        });
+        let cap_at_cap = READ.with(|r| r.borrow().capacity());
+        assert_eq!(cap_at_cap, MAX_RETAINED_READ);
+
+        for size in [64 * 1024, 1024 * 1024, MAX_RETAINED_READ] {
+            let (ptr, _) = with_runs(0, size, &[], Reader::Thread, |bytes| {
+                assert_eq!(bytes.len(), size);
+                bytes.as_ptr()
+            });
+            assert_eq!(ptr, ptr_at_cap);
+            assert_eq!(READ.with(|r| r.borrow().capacity()), MAX_RETAINED_READ);
+        }
+
+        let spike = MAX_RETAINED_READ + 512 * 1024;
+        with_runs(0, spike, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), spike);
+        });
+        READ.with(|r| {
+            let r = r.borrow();
+            assert!(r.is_empty());
+            assert!(r.capacity() <= MAX_RETAINED_READ);
+        });
+
+        let (ptr_after_spike, _) = with_runs(0, 512 * 1024, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), 512 * 1024);
+            bytes.as_ptr()
+        });
+        let cap_after_spike = READ.with(|r| r.borrow().capacity());
+        assert!(cap_after_spike <= MAX_RETAINED_READ);
+        let (ptr_reused, _) = with_runs(0, 256 * 1024, &[], Reader::Thread, |bytes| {
+            assert_eq!(bytes.len(), 256 * 1024);
+            bytes.as_ptr()
+        });
+        assert_eq!(ptr_reused, ptr_after_spike);
+        assert_eq!(READ.with(|r| r.borrow().capacity()), cap_after_spike);
+
+        READ.with(|r| *r.borrow_mut() = Vec::new());
     }
 
     #[test]
