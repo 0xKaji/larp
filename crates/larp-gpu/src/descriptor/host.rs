@@ -3926,6 +3926,20 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+fn remove_gpu_range(gpu: u64) {
+    GPU_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(entry_gpu, _, _, _)| entry_gpu != gpu);
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        crate::memory::heap_dropped(self);
+        remove_gpu_range(self.gpu);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4378,5 +4392,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn remove_gpu_range_prunes_only_matching_heap() {
+        const A: u64 = u64::MAX - 0x1001;
+        const B: u64 = u64::MAX - 0x1002;
+        {
+            let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            ranges.push((A, A + 0x100, 0x20, false));
+            ranges.push((B, B + 0x200, 0x20, true));
+        }
+        remove_gpu_range(A);
+        let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!ranges.iter().any(|&(g, _, _, _)| g == A));
+        assert!(ranges.iter().any(|&(g, _, _, _)| g == B));
+        drop(ranges);
+        remove_gpu_range(B);
     }
 }

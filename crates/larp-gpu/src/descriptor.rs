@@ -97,12 +97,18 @@ impl Heap {
         // initialized. Publish only after replaying the queued writes.
         self.host
             .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
+                let made = increment(self.desc.kind).and_then(|step| {
+                    let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                    for i in pending.drain(..) {
+                        h.mirror(i, self.start + u64::from(i) * u64::from(step), false);
+                    }
+                    Some(h)
+                });
+                if made.is_none() {
+                    pending.clear();
                 }
-                Some(h)
+                pending.shrink_to_fit();
+                made
             })
             .as_ref()
     }
