@@ -144,18 +144,25 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// A value of the menu's own file set (`None`: taken out) and the file written.
-pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+/// Multiple values of the menu's own file set (`None`: taken out) and written once.
+pub(super) fn set_values(s: &mut State, updates: &[(&str, Option<&str>)]) {
     let mut v = values(s);
-    match to {
-        Some(to) => v.insert(key.to_owned(), to.to_owned()),
-        None => v.remove(key),
-    };
+    for &(key, to) in updates {
+        match to {
+            Some(to) => v.insert(key.to_owned(), to.to_owned()),
+            None => v.remove(key),
+        };
+    }
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
     }
+}
+
+/// A value of the menu's own file set (`None`: taken out) and the file written.
+pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    set_values(s, &[(key, to)]);
 }
 
 /// Whether the classic panel is shown: it is unless the menu file asks for the new look.
@@ -215,6 +222,9 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
+    if page == TAB_UNTESTED {
+        list.sort_by_key(|&i| super::look::untested_order(s.opts[i].def.key));
+    }
     // The first page ends with the menu's style: the way to the new look.
     if page == TAB_PICTURE {
         list.push(STYLE_ROW);
@@ -725,23 +735,12 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-/// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.wanted == to {
-        return;
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+fn stage_opt_change(opt: &mut super::Opt, file: &mut file::File, live: bool, to: Pick) -> String {
+    let def = opt.def;
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    file.set(def.key, text, def.page);
+    match opt.when(live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -763,15 +762,11 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
-    };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
-    if def.target == Target::Upscaler
-        && s.live
+    }
+}
+
+fn requeue_default_taa_if_needed(s: &mut State) {
+    if s.live
         && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
         && taa.wanted.is_none()
         && taa.running.is_none()
@@ -779,6 +774,61 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     {
         taa.queued = Some(None);
         QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Applies a batch of option changes, writes the settings file once, and
+/// forwards every live/queued update identically to [`change`]. Returns how
+/// many options changed.
+pub(super) fn change_many(s: &mut State, changes: &[(usize, Pick)]) -> usize {
+    let mut changed = 0usize;
+    let mut taa_needs_requeue = false;
+    for &(o, to) in changes {
+        let opt = &mut s.opts[o];
+        if opt.wanted == to {
+            continue;
+        }
+        changed += 1;
+        let _ = stage_opt_change(opt, &mut s.file, s.live, to);
+        if opt.def.target == Target::Upscaler {
+            taa_needs_requeue = true;
+        }
+    }
+    if changed == 0 {
+        return 0;
+    }
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    if taa_needs_requeue {
+        requeue_default_taa_if_needed(s);
+    }
+    println!("settings       menu: applied {changed} batched option changes; {saved}");
+    changed
+}
+
+/// The file's value of option `o` becomes `to`: written to the file at
+/// once, and given to the title at once or at the next start.
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let opt = &mut s.opts[o];
+    if opt.wanted == to {
+        return;
+    }
+    let (was, def) = (opt.text(opt.wanted), opt.def);
+    let when = stage_opt_change(opt, &mut s.file, s.live, to);
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    println!(
+        "settings       menu: {} {} -> {}, {when}; {saved}",
+        def.key,
+        was,
+        s.opts[o].text(to)
+    );
+    if def.target == Target::Upscaler {
+        requeue_default_taa_if_needed(s);
     }
 }
 
@@ -1252,4 +1302,104 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(dir: &std::path::Path) -> State {
+        std::fs::create_dir_all(dir).unwrap();
+        let settings_path = dir.join("settings.ini");
+        let default_ini = file::default_text();
+        std::fs::write(&settings_path, &default_ini).unwrap();
+        let file = file::File::parse(&default_ini);
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        State {
+            path: settings_path,
+            file,
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn set_values_updates_and_removes_multiple_keys_in_one_write() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-set-values-{}-{stamp}", std::process::id()));
+        let mut s = test_state(&dir);
+
+        set_values(&mut s, &[("a", Some("1")), ("b", Some("2")), ("c", Some("3"))]);
+        assert_eq!(value(&s, "a").as_deref(), Some("1"));
+        assert_eq!(value(&s, "b").as_deref(), Some("2"));
+        assert_eq!(value(&s, "c").as_deref(), Some("3"));
+
+        set_values(&mut s, &[("a", Some("10")), ("b", None), ("d", Some("4"))]);
+        assert_eq!(value(&s, "a").as_deref(), Some("10"));
+        assert_eq!(value(&s, "b"), None);
+        assert_eq!(value(&s, "c").as_deref(), Some("3"));
+        assert_eq!(value(&s, "d").as_deref(), Some("4"));
+
+        let disk = std::fs::read_to_string(super::super::menu_path(&s.path)).unwrap();
+        assert_eq!(disk, "a = 10\nc = 3\nd = 4\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn change_many_batches_file_writes_and_skips_unchanged_options() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-change-many-{}-{stamp}", std::process::id()));
+        let mut s = test_state(&dir);
+
+        let lod_idx = s.opts.iter().position(|o| o.def.key == "lod_scale").unwrap();
+        let water_idx = s.opts.iter().position(|o| o.def.key == "water_quality").unwrap();
+        let lod_half = super::super::parse(s.opts[lod_idx].def, "0.5").unwrap();
+        let water_low = super::super::parse(s.opts[water_idx].def, "low").unwrap();
+
+        assert_eq!(change_many(&mut s, &[(lod_idx, None), (water_idx, None)]), 0);
+        assert_eq!(change_many(&mut s, &[(lod_idx, lod_half), (water_idx, water_low)]), 2);
+        assert_eq!(change_many(&mut s, &[(lod_idx, lod_half), (water_idx, None)]), 1);
+
+        let disk = std::fs::read_to_string(&s.path).unwrap();
+        assert!(disk.contains("lod_scale = 0.5"));
+        assert!(disk.contains("water_quality = default"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn classic_untested_page_follows_untested_order() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-untested-order-{}-{stamp}", std::process::id()));
+        let s = test_state(&dir);
+
+        let list = on_page(&s, TAB_UNTESTED);
+        let orders: Vec<usize> = list
+            .iter()
+            .map(|&i| super::super::look::untested_order(s.opts[i].def.key))
+            .collect();
+        assert!(orders.windows(2).all(|w| w[0] < w[1]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
