@@ -14,8 +14,17 @@ try {
     }
 
     Write-Host 'Collecting Larp logs and settings...'
-    $zipOutput = @(& $exe zip-logs 2>&1)
-    $zipExitCode = $LASTEXITCODE
+    # The collector writes UTF-8 paths. Windows PowerShell 5.1 otherwise
+    # decodes native stdout with the active OEM code page (mangling Unicode).
+    $previousOutputEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $zipOutput = @(& $exe zip-logs 2>&1)
+        $zipExitCode = $LASTEXITCODE
+    }
+    finally {
+        [Console]::OutputEncoding = $previousOutputEncoding
+    }
     foreach ($line in $zipOutput) {
         Write-Host $line
     }
