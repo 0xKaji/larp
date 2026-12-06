@@ -947,10 +947,10 @@ pub(crate) fn after_present() {
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
 pub(crate) fn resizing() {
-    crate::dlssfg::clear_streamline_history();
     if !live() {
         return;
     }
+    crate::dlssfg::clear_streamline_history();
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
@@ -1034,5 +1034,14 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn resizing_preserves_native_inputs_when_streamline_is_not_live() {
+        let _guard = crate::dlssfg::seed_inputs_for_test();
+        assert!(!live());
+        assert_eq!(crate::dlssfg::input_counts_for_test(), (1, true, true, true, true));
+        resizing();
+        assert_eq!(crate::dlssfg::input_counts_for_test(), (1, true, true, true, true));
     }
 }

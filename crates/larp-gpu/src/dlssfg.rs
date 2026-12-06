@@ -1629,15 +1629,23 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
-/// Whether NGX/Streamline frame generation passes the title's camera clip-to-clip
-/// matrices instead of identity (`LARP_FG_CLIP_MATRICES=1`, off by default so
-/// `CameraMotionIncluded=1` leaves camera motion to the motion vectors).
-fn use_clip_matrices() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_FG_CLIP_MATRICES")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    })
+/// Writes native NGX DLSS frame generation's camera projection and
+/// clip-to-clip matrix pointers, keeping the title's `clip_to_earlier` and
+/// `earlier_to_clip` unconditionally (unlike Streamline's opt-in
+/// `LARP_SLFG_CLIP_MATRICES`).
+fn set_ngx_clip_matrices<'a>(
+    to_clip: &'a [[f32; 4]; 4],
+    from_clip: &'a [[f32; 4]; 4],
+    identity: &'a [[f32; 4]; 4],
+    clip_to_earlier: &'a [[f32; 4]; 4],
+    earlier_to_clip: &'a [[f32; 4]; 4],
+    mut set_pointer: impl FnMut(&'static std::ffi::CStr, &'a [[f32; 4]; 4]),
+) {
+    set_pointer(c"DLSSG.CameraViewToClip", to_clip);
+    set_pointer(c"DLSSG.ClipToCameraView", from_clip);
+    set_pointer(c"DLSSG.ClipToLensClip", identity);
+    set_pointer(c"DLSSG.ClipToPrevClip", clip_to_earlier);
+    set_pointer(c"DLSSG.PrevClipToClip", earlier_to_clip);
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -1668,16 +1676,14 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_resource(c"DLSSG.OutputDisableInterpolation", std::ptr::null_mut());
     map.set_u32(c"DLSSG.MultiFrameCount", e.count);
     map.set_u32(c"DLSSG.MultiFrameIndex", index);
-    let (clip_to_prev, prev_to_clip) = if use_clip_matrices() {
-        (&e.clip_to_earlier, &e.earlier_to_clip)
-    } else {
-        (&identity, &identity)
-    };
-    map.set_pointer(c"DLSSG.CameraViewToClip", to_clip.as_ptr().cast());
-    map.set_pointer(c"DLSSG.ClipToCameraView", from_clip.as_ptr().cast());
-    map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
-    map.set_pointer(c"DLSSG.ClipToPrevClip", clip_to_prev.as_ptr().cast());
-    map.set_pointer(c"DLSSG.PrevClipToClip", prev_to_clip.as_ptr().cast());
+    set_ngx_clip_matrices(
+        &to_clip,
+        &from_clip,
+        &identity,
+        &e.clip_to_earlier,
+        &e.earlier_to_clip,
+        |name, matrix| map.set_pointer(name, matrix.as_ptr().cast()),
+    );
     // The upscaler's jitter is in render pixels; in clip space as the title
     // gives it to its shaders: twice it, with y down, over the size.
     map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
@@ -2515,6 +2521,123 @@ pub(crate) fn clear_streamline_history() {
     forget_inputs();
 }
 
+#[cfg(test)]
+pub(crate) struct TestInputsGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestInputsGuard {
+    fn drop(&mut self) {
+        clear_streamline_history();
+    }
+}
+
+#[cfg(test)]
+fn test_dummy_resource() -> ID3D12Resource {
+    #[repr(C)]
+    struct TestCom {
+        methods: &'static TestComVtbl,
+    }
+    #[repr(C)]
+    struct TestComVtbl {
+        query: unsafe extern "system" fn(
+            *mut c_void,
+            *const windows::core::GUID,
+            *mut *mut c_void,
+        ) -> windows::core::HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+    unsafe extern "system" fn query(
+        _this: *mut c_void,
+        _iid: *const windows::core::GUID,
+        out: *mut *mut c_void,
+    ) -> windows::core::HRESULT {
+        if !out.is_null() {
+            // SAFETY: caller's out pointer.
+            unsafe { *out = std::ptr::null_mut() };
+        }
+        windows::Win32::Foundation::E_NOINTERFACE
+    }
+    unsafe extern "system" fn add_ref(_this: *mut c_void) -> u32 {
+        2
+    }
+    unsafe extern "system" fn release(_this: *mut c_void) -> u32 {
+        1
+    }
+    static VTBL: TestComVtbl = TestComVtbl { query, add_ref, release };
+    static OBJECT: TestCom = TestCom { methods: &VTBL };
+    // SAFETY: `OBJECT` has the `IUnknown` vtable layout for `'static`;
+    // test code only triggers `AddRef`/`Release` via clone/drop.
+    unsafe { ID3D12Resource::from_raw((&raw const OBJECT).cast_mut().cast()) }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_inputs_for_test() -> TestInputsGuard {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let lock = held(&TEST_LOCK);
+    let dummy = test_dummy_resource();
+    let copies = Arc::new(InputCopies {
+        depth: dummy.clone(),
+        vectors: dummy,
+        made_for: [(1920, 1080, 28); 2],
+    });
+    let inputs = || Inputs {
+        copies: copies.clone(),
+        render: [1920, 1080],
+        vectors_size: [1920, 1080],
+        vectors_scale: [1.0, 1.0],
+        jitter: [0.0, 0.0],
+        reset: false,
+        planes: [0.1, 1000.0],
+        fov: 1.0,
+        depth_inverted: true,
+        vectors_jittered: false,
+        vectors_at_output: false,
+        camera: None,
+    };
+    *held(&COPIES) = Some(copies);
+    {
+        let mut pending = held(&PENDING);
+        pending.clear();
+        pending.push((0x1234, inputs()));
+        PENDING_ANY.store(true, Relaxed);
+    }
+    *held(&SUBMITTED) = Some(inputs());
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    *held(&SL_EARLIER) = Some((
+        View {
+            to_world: identity,
+            from_world: identity,
+            to_clip: identity,
+            from_clip: identity,
+            near: 0.1,
+            far: 1000.0,
+            fov: 1.0,
+            aspect: 16.0 / 9.0,
+        },
+        false,
+    ));
+    TestInputsGuard { _lock: lock }
+}
+
+#[cfg(test)]
+pub(crate) fn input_counts_for_test() -> (usize, bool, bool, bool, bool) {
+    (
+        held(&PENDING).len(),
+        PENDING_ANY.load(Relaxed),
+        held(&SUBMITTED).is_some(),
+        held(&COPIES).is_some(),
+        held(&SL_EARLIER).is_some(),
+    )
+}
+
 impl View {
     /// No camera record: the camera at the origin looking down its negative
     /// third axis, with the dispatch's planes, field of view and the render
@@ -2596,6 +2719,22 @@ struct StreamlineFrameMeta<'a> {
     reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
+}
+
+fn use_clip_matrices_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+/// Whether Streamline frame generation (`LARP_FG_BACKEND=streamline`) passes
+/// the title's camera clip-to-clip matrices and world axes instead of
+/// vector-driven defaults (`LARP_SLFG_CLIP_MATRICES=1`, off by default so
+/// Streamline leaves camera motion to the motion vectors). Native NGX DLSS
+/// frame generation always uses the title's clip matrices.
+fn use_clip_matrices() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        use_clip_matrices_from(std::env::var("LARP_SLFG_CLIP_MATRICES").ok().as_deref())
+    })
 }
 
 fn streamline_constants(meta: &StreamlineFrameMeta<'_>, clip_matrices: bool) -> crate::slfg::abi::Constants {
@@ -2716,7 +2855,11 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod streamline_handoff_tests {
-    use super::{Generator, StreamlineFrameMeta, View, asks_dlss_for, streamline_constants, wanted_for};
+    use super::{
+        Generator, StreamlineFrameMeta, View, asks_dlss_for, clear_streamline_history,
+        input_counts_for_test, seed_inputs_for_test, set_ngx_clip_matrices, single,
+        streamline_constants, use_clip_matrices_from, wanted_for,
+    };
 
     #[test]
     fn asks_dlss_respects_explicit_generator_and_auto_upscaler_gate() {
@@ -2798,6 +2941,118 @@ mod streamline_handoff_tests {
             assert!((clip_driven.camera_aspect_ratio - (4.0 / 3.0)).abs() < 1e-6);
             assert!((clip_driven.mvec_scale[0] - (1.0 / 1280.0)).abs() < 1e-7);
         }
+    }
+
+    #[test]
+    fn native_ngx_keeps_title_clip_matrices_while_streamline_defaults_to_identity() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false")] {
+            assert!(!use_clip_matrices_from(off), "expected false for {off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("on"), Some("TRUE")] {
+            assert!(use_clip_matrices_from(on), "expected true for {on:?}");
+        }
+
+        let identity_f64 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let moved = [
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 20.0, 30.0, 1.0],
+        ];
+        let moved_inv = [
+            [0.0, -1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [-20.0, 10.0, -30.0, 1.0],
+        ];
+        let to_clip_f64 = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, -1.0],
+            [0.0, 0.0, 0.1, 0.0],
+        ];
+        let from_clip_f64 = [
+            [0.5, 0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 10.0],
+            [0.0, 0.0, -1.0, 0.0],
+        ];
+        let view = View {
+            to_world: moved,
+            from_world: moved_inv,
+            to_clip: to_clip_f64,
+            from_clip: from_clip_f64,
+            near: 0.1,
+            far: 1000.0,
+            fov: 1.0,
+            aspect: 4.0 / 3.0,
+        };
+        let earlier = View {
+            to_world: identity_f64,
+            from_world: identity_f64,
+            ..view
+        };
+        let identity_f32 = single(&identity_f64);
+        let to_clip = single(&view.to_clip);
+        let from_clip = single(&view.from_clip);
+        let clip_to_earlier = single(&view.clip_to_clip_of(&earlier));
+        let earlier_to_clip = single(&earlier.clip_to_clip_of(&view));
+        assert_ne!(clip_to_earlier, identity_f32);
+        assert_ne!(earlier_to_clip, identity_f32);
+
+        // Native NGX keeps title clip matrices even when LARP_SLFG_CLIP_MATRICES is unset.
+        let mut ngx_matrices = Vec::new();
+        set_ngx_clip_matrices(
+            &to_clip,
+            &from_clip,
+            &identity_f32,
+            &clip_to_earlier,
+            &earlier_to_clip,
+            |name, matrix| ngx_matrices.push((name.to_str().unwrap(), *matrix)),
+        );
+        assert_eq!(
+            ngx_matrices,
+            vec![
+                ("DLSSG.CameraViewToClip", to_clip),
+                ("DLSSG.ClipToCameraView", from_clip),
+                ("DLSSG.ClipToLensClip", identity_f32),
+                ("DLSSG.ClipToPrevClip", clip_to_earlier),
+                ("DLSSG.PrevClipToClip", earlier_to_clip),
+            ]
+        );
+
+        // Streamline defaults to identity unless LARP_SLFG_CLIP_MATRICES=1.
+        let meta = StreamlineFrameMeta {
+            view: &view,
+            earlier: &earlier,
+            render: [1920, 1080],
+            vectors_size: [1920, 1080],
+            jitter: [0.0, 0.0],
+            vectors_scale: [1.0, 1.0],
+            reset: false,
+            depth_inverted: true,
+            vectors_jittered: false,
+        };
+        let sl_default = streamline_constants(&meta, use_clip_matrices_from(None));
+        assert_eq!(sl_default.clip_to_prev_clip, identity_f32);
+        assert_eq!(sl_default.prev_clip_to_clip, identity_f32);
+
+        let sl_opt_in = streamline_constants(&meta, use_clip_matrices_from(Some("1")));
+        assert_eq!(sl_opt_in.clip_to_prev_clip, clip_to_earlier);
+        assert_eq!(sl_opt_in.prev_clip_to_clip, earlier_to_clip);
+    }
+
+    #[test]
+    fn clear_streamline_history_clears_sl_earlier_and_inputs() {
+        let _guard = seed_inputs_for_test();
+        assert_eq!(input_counts_for_test(), (1, true, true, true, true));
+        clear_streamline_history();
+        assert_eq!(input_counts_for_test(), (0, false, false, false, false));
     }
 }
 
