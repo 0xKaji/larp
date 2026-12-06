@@ -1453,6 +1453,143 @@ mod tests {
     }
 
     #[test]
+    fn change_many_live_state_matches_change_semantics_and_requeues_default_taa() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_batch = std::env::temp_dir().join(format!(
+            "larp-menu-change-many-live-batch-{}-{stamp}",
+            std::process::id()
+        ));
+        let dir_single = std::env::temp_dir().join(format!(
+            "larp-menu-change-many-live-single-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut s_batch = test_state(&dir_batch);
+        let mut s_single = test_state(&dir_single);
+        s_batch.live = true;
+        s_single.live = true;
+
+        let opt_idx = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).unwrap();
+        let parse_pick = |s: &State, idx: usize, raw: &str| {
+            super::super::parse(s.opts[idx].def, raw).unwrap()
+        };
+
+        let sharpen_idx = opt_idx(&s_batch, "upscaler_sharpening");
+        let lod_idx = opt_idx(&s_batch, "lod_scale");
+        let shadow_idx = opt_idx(&s_batch, "shadow_soft_shadows");
+        let res_idx = opt_idx(&s_batch, "resolution");
+        let upscaler_idx = opt_idx(&s_batch, "upscaler");
+        let taa_idx = opt_idx(&s_batch, "taa");
+
+        let sharpen_half = parse_pick(&s_batch, sharpen_idx, "0.5");
+        let lod_half = parse_pick(&s_batch, lod_idx, "0.5");
+        let shadow_high = parse_pick(&s_batch, shadow_idx, "high");
+        let res_1080p = parse_pick(&s_batch, res_idx, "1920x1080");
+        let upscaler_fsr = parse_pick(&s_batch, upscaler_idx, "fsr");
+        let upscaler_dlss = parse_pick(&s_batch, upscaler_idx, "dlss");
+        let taa_on = parse_pick(&s_batch, taa_idx, "1");
+
+        // Batch When::Now (both layer-owned and block-backed), When::Reset, When::Start,
+        // and an upscaler change alongside default TAA (None).
+        let batch = [
+            (sharpen_idx, sharpen_half),
+            (lod_idx, lod_half),
+            (shadow_idx, shadow_high),
+            (res_idx, res_1080p),
+            (upscaler_idx, upscaler_fsr),
+            (taa_idx, None),
+        ];
+
+        QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        super::super::reset_save_count();
+        let changed = change_many(&mut s_batch, &batch);
+        assert_eq!(changed, 5);
+        assert_eq!(super::super::save_count(), 1);
+        assert!(QUEUED.load(std::sync::atomic::Ordering::Acquire));
+
+        assert_eq!(s_batch.opts[sharpen_idx].wanted, sharpen_half);
+        assert_eq!(s_batch.opts[sharpen_idx].running, sharpen_half);
+        assert_eq!(s_batch.opts[sharpen_idx].queued, None);
+        assert!((larp_gpu::sharpen::strength() - 0.5).abs() < 1e-6);
+
+        assert_eq!(s_batch.opts[lod_idx].wanted, lod_half);
+        assert_eq!(s_batch.opts[lod_idx].running, None);
+        assert_eq!(s_batch.opts[lod_idx].queued, Some(lod_half));
+
+        assert_eq!(s_batch.opts[shadow_idx].wanted, shadow_high);
+        assert_eq!(s_batch.opts[shadow_idx].running, None);
+        assert_eq!(s_batch.opts[shadow_idx].queued, Some(shadow_high));
+
+        assert_eq!(s_batch.opts[res_idx].wanted, res_1080p);
+        assert_eq!(s_batch.opts[res_idx].running, None);
+        assert_eq!(s_batch.opts[res_idx].queued, None);
+
+        assert_eq!(s_batch.opts[upscaler_idx].wanted, upscaler_fsr);
+        assert_eq!(s_batch.opts[taa_idx].wanted, None);
+        assert_eq!(s_batch.opts[taa_idx].running, None);
+        assert_eq!(s_batch.opts[taa_idx].queued, Some(None));
+
+        QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        larp_gpu::sharpen::ask(0.0);
+        super::super::reset_save_count();
+        for &(idx, pick) in &batch {
+            change(&mut s_single, idx, pick);
+        }
+        assert_eq!(super::super::save_count(), 5);
+        assert!(QUEUED.load(std::sync::atomic::Ordering::Acquire));
+        assert!((larp_gpu::sharpen::strength() - 0.5).abs() < 1e-6);
+
+        for (batch_opt, single_opt) in s_batch.opts.iter().zip(s_single.opts.iter()) {
+            assert_eq!(
+                batch_opt.wanted, single_opt.wanted,
+                "wanted mismatch for {}",
+                batch_opt.def.key
+            );
+            assert_eq!(
+                batch_opt.running, single_opt.running,
+                "running mismatch for {}",
+                batch_opt.def.key
+            );
+            assert_eq!(
+                batch_opt.queued, single_opt.queued,
+                "queued mismatch for {}",
+                batch_opt.def.key
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&s_batch.path).unwrap(),
+            std::fs::read_to_string(&s_single.path).unwrap()
+        );
+
+        // Verify an explicit TAA override in the same batch is not clobbered by the
+        // deferred requeue_default_taa_if_needed call.
+        let override_batch = [(upscaler_idx, upscaler_dlss), (taa_idx, taa_on)];
+        super::super::reset_save_count();
+        assert_eq!(change_many(&mut s_batch, &override_batch), 2);
+        assert_eq!(super::super::save_count(), 1);
+        for &(idx, pick) in &override_batch {
+            change(&mut s_single, idx, pick);
+        }
+        assert_eq!(s_batch.opts[taa_idx].wanted, taa_on);
+        assert_eq!(s_batch.opts[taa_idx].queued, Some(taa_on));
+        assert_eq!(s_batch.opts[taa_idx].wanted, s_single.opts[taa_idx].wanted);
+        assert_eq!(s_batch.opts[taa_idx].running, s_single.opts[taa_idx].running);
+        assert_eq!(s_batch.opts[taa_idx].queued, s_single.opts[taa_idx].queued);
+        assert_eq!(
+            std::fs::read_to_string(&s_batch.path).unwrap(),
+            std::fs::read_to_string(&s_single.path).unwrap()
+        );
+
+        QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        larp_gpu::sharpen::ask(0.0);
+        larp_gpu::dlss::ask_upscaler(None);
+        std::fs::remove_dir_all(&dir_batch).unwrap();
+        std::fs::remove_dir_all(&dir_single).unwrap();
+    }
+
+    #[test]
     fn classic_untested_page_follows_untested_order() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

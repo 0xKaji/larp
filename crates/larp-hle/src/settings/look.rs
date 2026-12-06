@@ -1937,13 +1937,52 @@ mod tests {
     #[test]
     fn every_untested_setting_is_explicitly_placed_once_in_untested_layout() {
         let mut seen = Vec::new();
+        let mut seen_markers = Vec::new();
         for (_, sections) in UNTESTED_LAYOUT {
             for (_, keys) in *sections {
                 for &k in *keys {
-                    if k.starts_with('+') {
+                    if let Some(start_key) = k.strip_prefix('+') {
+                        assert!(
+                            super::super::extra::start(start_key).is_some(),
+                            "unknown start marker {k} in UNTESTED_LAYOUT"
+                        );
+                        assert!(
+                            !seen_markers.contains(&k),
+                            "marker {k} placed twice in UNTESTED_LAYOUT"
+                        );
+                        seen_markers.push(k);
+                        continue;
+                    }
+                    if matches!(
+                        k,
+                        "*style"
+                            | "*see"
+                            | "*text"
+                            | "*heap"
+                            | "*restart"
+                            | "*export"
+                            | "*import"
+                            | "*keyboard_driving"
+                            | "*console"
+                    ) {
+                        assert!(
+                            !seen_markers.contains(&k),
+                            "marker {k} placed twice in UNTESTED_LAYOUT"
+                        );
+                        seen_markers.push(k);
                         continue;
                     }
                     assert!(!seen.contains(&k), "untested setting {k} placed twice in UNTESTED_LAYOUT");
+                    let setting = larp_game::settings::SETTINGS
+                        .iter()
+                        .find(|s| s.key == k)
+                        .unwrap_or_else(|| panic!("unknown key {k} in UNTESTED_LAYOUT"));
+                    assert_eq!(
+                        setting.page,
+                        Page::Untested,
+                        "key {k} in UNTESTED_LAYOUT belongs to {:?}, expected Page::Untested",
+                        setting.page
+                    );
                     seen.push(k);
                 }
             }
