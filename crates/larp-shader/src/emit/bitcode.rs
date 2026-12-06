@@ -1228,3 +1228,41 @@ impl Writer {
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 }
+
+#[cfg(test)]
+impl Module {
+    /// Evaluates a straight-line SSA `i1` expression emitted in tests (covering constants,
+    /// bitcasts, bitwise `And`, `OLE`/`IULT` compares, and `dx.op.binary.f32` `FMax`).
+    pub(crate) fn eval_i1(&self, value: V) -> bool {
+        fn eval_u32(m: &Module, v: V) -> u32 {
+            match v {
+                V::Const(i) => match m.consts[i as usize].1 {
+                    Const::Int(x) => x as u32,
+                    Const::Float(bits) => bits,
+                    ref other => panic!("eval_i1: unexpected constant {other:?}"),
+                },
+                V::Inst(i) => match &m.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => eval_u32(m, *inner),
+                    Op::Bin(Bin::And, a, b) => eval_u32(m, *a) & eval_u32(m, *b),
+                    Op::Cmp(p, a, b) => {
+                        let (lhs, rhs) = (eval_u32(m, *a), eval_u32(m, *b));
+                        let ok = match *p {
+                            pred::IULT => lhs < rhs,
+                            pred::OLE => f32::from_bits(lhs) <= f32::from_bits(rhs),
+                            other => panic!("eval_i1: unexpected predicate {other}"),
+                        };
+                        u32::from(ok)
+                    }
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.binary.f32" => {
+                        assert_eq!(m.int_value(args[0]), Some(35), "eval_i1: unexpected binary opcode");
+                        let (a, b) = (f32::from_bits(eval_u32(m, args[1])), f32::from_bits(eval_u32(m, args[2])));
+                        a.max(b).to_bits()
+                    }
+                    other => panic!("eval_i1: unexpected op {other:?}"),
+                },
+                other => panic!("eval_i1: unexpected value {other:?}"),
+            }
+        }
+        (eval_u32(self, value) & 1) != 0
+    }
+}
