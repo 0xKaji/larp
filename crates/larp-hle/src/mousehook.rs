@@ -162,7 +162,10 @@ pub fn clear_motion() {
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
+    if BASE.load(Ordering::Relaxed) == 0
+        || !mouse::mnk_enabled()
+        || mouse::right_stick_mouse_active()
+    {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
@@ -205,7 +208,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mouse::mouse_captured() {
+    if !mouse::mouse_captured()
+        || !mouse::mnk_enabled()
+        || !crate::modules::gameinput::maps_keys_active()
+    {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
