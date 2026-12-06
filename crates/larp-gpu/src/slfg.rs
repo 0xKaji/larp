@@ -737,6 +737,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
+    if wanted == 0 {
+        crate::dlssfg::clear_streamline_history();
+    }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
     if frame == 0 {
@@ -744,6 +747,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
+        crate::dlssfg::clear_streamline_history();
         switch(functions, state, false, wanted, size);
         return;
     }
@@ -752,7 +756,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
+    let active = wanted != 0 && crate::dlss::on() && crate::dlssfg::asks_dlss();
+    let inputs = if active { crate::dlssfg::for_streamline() } else { None };
     let tagged = match &inputs {
         Some(f) => {
             let constants = f.constants();
@@ -942,6 +947,7 @@ pub(crate) fn after_present() {
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
 pub(crate) fn resizing() {
+    crate::dlssfg::clear_streamline_history();
     if !live() {
         return;
     }
@@ -966,7 +972,7 @@ pub fn shown_per_frame() -> u32 {
 
 /// For the layer's menu: what Streamline does, or why it does not.
 pub(crate) fn status() -> Option<String> {
-    if !backend_streamline() {
+    if !backend_streamline() || !crate::dlssfg::asks_dlss() {
         return None;
     }
     if let Some(why) = WHY_NOT.get() {
