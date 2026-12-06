@@ -91,8 +91,11 @@ impl<T> KeptStore<T> {
                 if map.is_empty() {
                     return None;
                 }
-                self.set_dynamic_bit(index, false);
-                map.remove(&index)
+                let old = map.remove(&index);
+                if old.is_some() {
+                    self.set_dynamic_bit(index, false);
+                }
+                old
             }
         }
     }
@@ -103,8 +106,9 @@ impl<T> KeptStore<T> {
         if map.get(&index).is_some_and(same) {
             return None;
         }
+        let res = make();
         self.set_dynamic_bit(index, true);
-        map.insert(index, make())
+        map.insert(index, res)
     }
 
     fn release_range(&self, at: u32, end: u32) -> Vec<T> {
@@ -4512,23 +4516,32 @@ mod tests {
 
     #[test]
     fn kept_store_tracks_title_and_dynamic_slots_and_releases_subrange() {
-        let dynamic_base = 1000;
+        let dynamic_base = 1003;
         let dynamic = 200;
         let store = KeptStore::new(dynamic_base, dynamic);
 
         // Title slot stays kept across dynamic range releases.
         assert_eq!(store.keep(42, Some(1u64)), None);
+        assert_eq!(store.keep(dynamic_base - 1, Some(2u64)), None);
         assert!(store.contains(42));
         assert!(store.matches(42, |v| *v == 1));
         assert_eq!(store.keep_if_different(42, |v| *v == 1, || 99), None);
         assert_eq!(store.keep_if_different(42, |v| *v == 2, || 2), Some(1));
         assert!(store.matches(42, |v| *v == 2));
 
-        // Dynamic slots set bits spanning multiple 64-slot words cleanly.
+        // Slot past the end of the dynamic span is tracked in the stripe map
+        // without setting a bitmap bit or being cleared by release_range.
+        assert_eq!(store.keep(dynamic_base + dynamic, Some(3u64)), None);
+
+        // Dynamic slots set bits spanning multiple 64-slot words cleanly,
+        // including the partial final word (slots 192..200).
         assert_eq!(store.keep(dynamic_base + 5, Some(10)), None);
         assert_eq!(store.keep(dynamic_base + 63, Some(20)), None);
         assert_eq!(store.keep(dynamic_base + 64, Some(30)), None);
         assert_eq!(store.keep(dynamic_base + 150, Some(40)), None);
+        assert_eq!(store.keep(dynamic_base + 192, Some(50)), None);
+        assert_eq!(store.keep(dynamic_base + 195, Some(60)), None);
+        assert_eq!(store.keep(dynamic_base + 199, Some(70)), None);
 
         let mut released = store.release_range(5, 65);
         released.sort_unstable();
@@ -4537,13 +4550,33 @@ mod tests {
         assert!(!store.contains(dynamic_base + 63));
         assert!(!store.contains(dynamic_base + 64));
         assert!(store.contains(dynamic_base + 150));
+        assert!(store.contains(dynamic_base + 192));
+        assert!(store.contains(dynamic_base + 199));
         assert!(store.contains(42));
+        assert!(store.contains(dynamic_base - 1));
+        assert!(store.contains(dynamic_base + dynamic));
+
+        // Releasing mid-word into the very end of the partial final bitmap word
+        // (and clamping an oversized end past `dynamic`) clears slots 192..200.
+        let mut tail_released = store.release_range(193, 256);
+        tail_released.sort_unstable();
+        assert_eq!(tail_released, vec![60, 70]);
+        assert!(store.contains(dynamic_base + 192));
+        assert!(!store.contains(dynamic_base + 195));
+        assert!(!store.contains(dynamic_base + 199));
 
         // Removing missing slot returns None without corrupting neighboring bits.
         assert_eq!(store.keep(dynamic_base + 63, None), None);
         assert!(store.contains(dynamic_base + 150));
-        assert_eq!(store.release_range(150, 200), vec![40]);
+        assert!(store.contains(dynamic_base + 192));
+
+        let mut rest = store.release_range(150, 200);
+        rest.sort_unstable();
+        assert_eq!(rest, vec![40, 50]);
         assert!(store.dynamic_kept.iter().all(|w| w.load(std::sync::atomic::Ordering::Relaxed) == 0));
+        assert!(store.contains(42));
+        assert!(store.contains(dynamic_base - 1));
+        assert!(store.contains(dynamic_base + dynamic));
 
         // Sampler-heap empty store ignores all operations.
         let empty = KeptStore::<u64>::empty();
@@ -4551,6 +4584,124 @@ mod tests {
         assert_eq!(empty.keep_if_different(0, |_| false, || 1), None);
         assert!(!empty.contains(0));
         assert!(empty.release_range(0, 64).is_empty());
+    }
+
+    #[test]
+    fn kept_store_deterministic_same_and_adjacent_stripe_races() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let dynamic_base = 77;
+        let dynamic = 135u32; // 2 full words (0..128) + 7-bit partial final word (128..135)
+        let store = Arc::new(KeptStore::<u64>::new(dynamic_base, dynamic));
+
+        // Two slots on the exact same stripe (stripe = index & 63) in different words,
+        // plus an adjacent stripe in the partial final word and the very last slot.
+        let same_stripe_w1 = dynamic_base + 64; // 141 -> stripe 13, word 1 bit 0
+        let same_stripe_w2 = dynamic_base + 128; // 205 -> stripe 13, word 2 bit 0
+        let adj_stripe_w2 = dynamic_base + 129; // 206 -> stripe 14, word 2 bit 1
+        let last_slot = dynamic_base + dynamic - 1; // 211 -> stripe 19, word 2 bit 6
+        assert_eq!(same_stripe_w1 & 63, same_stripe_w2 & 63);
+        assert_eq!((same_stripe_w2 & 63) + 1, adj_stripe_w2 & 63);
+
+        let assert_bitmap_matches_store = || {
+            for at in 0..dynamic {
+                let word = store.dynamic_kept[(at as usize) >> 6].load(Ordering::Acquire);
+                let bit_set = (word & (1u64 << (at & 63))) != 0;
+                assert_eq!(bit_set, store.contains(dynamic_base + at), "desync at offset {at}");
+            }
+        };
+
+        // 1. Deterministic lock-overlap test: thread A runs `keep_if_different`
+        //    on `same_stripe_w2` (stripe 13) and signals inside `make()` while holding
+        //    stripe 13's lock; thread B concurrently runs `release_range(128, 135)`
+        //    which releases `adj_stripe_w2` (stripe 14, same partial final word!)
+        //    and then waits on stripe 13 to retire `same_stripe_w2` or leave it consistent.
+        assert_eq!(store.keep(adj_stripe_w2, Some(7)), None);
+        let in_make = Arc::new(Barrier::new(2));
+        let retired_count = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            let store = &store;
+            let in_make = &in_make;
+            let retired_count = &retired_count;
+            s.spawn(move || {
+                let prev = store.keep_if_different(
+                    same_stripe_w2,
+                    |_| false,
+                    || {
+                        in_make.wait();
+                        std::thread::yield_now();
+                        99
+                    },
+                );
+                assert!(prev.is_none());
+            });
+            s.spawn(move || {
+                in_make.wait();
+                let released = store.release_range(128, dynamic);
+                retired_count.store(released.len(), Ordering::Release);
+            });
+        });
+        assert!(!store.contains(adj_stripe_w2));
+        assert!(retired_count.load(Ordering::Acquire) >= 1);
+        assert_bitmap_matches_store();
+        let _ = store.release_range(0, dynamic);
+        assert_bitmap_matches_store();
+
+        // 2. Barrier-synchronized rounds racing keep / keep_if_different / keep(None)
+        //    and release_range across same stripe, adjacent stripe, mid-word boundaries,
+        //    and the partial final word up to `dynamic`.
+        let rounds = 400u32;
+        let round_start = Arc::new(Barrier::new(4));
+        let round_end = Arc::new(Barrier::new(4));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for r in 0..rounds {
+                    round_start.wait();
+                    let _ = store.keep(same_stripe_w1, Some(u64::from(r) + 1));
+                    let _ = store.keep(same_stripe_w2, Some(u64::from(r) + 2));
+                    if r % 3 == 0 {
+                        let _ = store.keep(same_stripe_w1, None);
+                    }
+                    round_end.wait();
+                }
+            });
+            s.spawn(|| {
+                for r in 0..rounds {
+                    round_start.wait();
+                    let _ = store.keep_if_different(
+                        adj_stripe_w2,
+                        |v| *v % 2 == u64::from(r % 2),
+                        || u64::from(r) + 1000,
+                    );
+                    let _ = store.keep_if_different(
+                        last_slot,
+                        |v| *v % 3 == u64::from(r % 3),
+                        || u64::from(r) + 2000,
+                    );
+                    round_end.wait();
+                }
+            });
+            s.spawn(|| {
+                for r in 0..rounds {
+                    round_start.wait();
+                    // Span mid-word 0/1/2 boundaries and terminate at the exact dynamic end.
+                    let _ = store.release_range(60 + (r % 8), 127 + (r % 9));
+                    round_end.wait();
+                }
+            });
+            s.spawn(|| {
+                for _ in 0..rounds {
+                    round_start.wait();
+                    round_end.wait();
+                    assert_bitmap_matches_store();
+                }
+            });
+        });
+
+        let _ = store.release_range(0, dynamic);
+        assert_bitmap_matches_store();
+        assert!(store.dynamic_kept.iter().all(|w| w.load(Ordering::Acquire) == 0));
     }
 
     #[test]
@@ -4571,12 +4722,12 @@ mod tests {
             Tracked(id, live.clone())
         };
 
-        let dynamic_base = 128;
-        let dynamic = 256u32;
+        let dynamic_base = 1003;
+        let dynamic = 200u32; // Non-multiple of 64 to exercise the partial final word (192..200)
         let store = Arc::new(KeptStore::<Tracked>::new(dynamic_base, dynamic));
 
         // Mix writers (including keep, keep_if_different, and clear) with
-        // overlapping range releasers across 64-bit word boundaries.
+        // overlapping range releasers across 64-bit word boundaries and the partial final word.
         std::thread::scope(|s| {
             for t in 0..4u32 {
                 let store = &store;
@@ -4584,7 +4735,7 @@ mod tests {
                 s.spawn(move || {
                     let mut seq = u64::from(t) << 32;
                     for step in 0..1500u32 {
-                        let slot = dynamic_base + ((step.wrapping_mul(17) + t) % 96);
+                        let slot = dynamic_base + ((step.wrapping_mul(17) + t) % dynamic);
                         seq += 1;
                         match (step + t) % 4 {
                             0 | 1 => {
@@ -4609,8 +4760,8 @@ mod tests {
                 let store = &store;
                 s.spawn(move || {
                     for step in 0..1000u32 {
-                        let start = ((step * 13 + r * 31) % 88) as u32;
-                        let end = (start + 16).min(dynamic);
+                        let start = ((step * 13 + r * 31) % (dynamic - 10)) as u32;
+                        let end = (start + 24).min(dynamic);
                         let _ = store.release_range(start, end);
                     }
                 });
