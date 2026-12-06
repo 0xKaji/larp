@@ -40,8 +40,10 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -149,15 +151,65 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// A per-thread copy of the last look. The revision invalidates it when any
+/// thread refreshes the shared snapshot; the frame and timestamp preserve
+/// the shared cache's existing lifetime rules.
+#[derive(Clone, Copy)]
+struct LocalLook {
+    frame: u64,
+    at: Instant,
+    revision: u64,
+    figures: Option<Figures>,
+    heaps: u64,
+}
+
+impl LocalLook {
+    fn valid(self, frame: u64, revision: u64, now: Instant) -> bool {
+        revision & 1 == 0
+            && self.revision == revision
+            && self.frame == frame
+            && now.saturating_duration_since(self.at) < HELD
+    }
+}
+
+static LOOK_REVISION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static LOCAL_LOOK: Cell<Option<LocalLook>> = const { Cell::new(None) };
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
     let frame = crate::frame::current();
+    let now = Instant::now();
+
+    // Most texture allocations on a worker happen in the same frame. Keep
+    // the common cache hit thread-local so they do not contend on LOOK.
+    if let Ok(Some(local)) = LOCAL_LOOK.try_with(Cell::get) {
+        let revision = LOOK_REVISION.load(Acquire);
+        if local.valid(frame, revision, now) && LOOK_REVISION.load(Acquire) == revision {
+            return (local.figures, local.heaps);
+        }
+    }
+
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+        let snapshot = LocalLook {
+            frame: l.frame,
+            at: l.at.expect("checked above"),
+            revision: LOOK_REVISION.load(Acquire),
+            figures: l.figures,
+            heaps: l.heaps,
+        };
+        LOCAL_LOOK.with(|cache| cache.set(Some(snapshot)));
         return (l.figures, l.heaps);
     }
+
+    // Odd means a refresh is in progress. Readers which observed the old
+    // even revision must retry instead of accepting a mixed snapshot.
+    LOOK_REVISION.fetch_add(1, AcqRel);
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
@@ -171,6 +223,15 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+    LOOK_REVISION.fetch_add(1, Release);
+    let snapshot = LocalLook {
+        frame: l.frame,
+        at: l.at.expect("just set above"),
+        revision: LOOK_REVISION.load(Acquire),
+        figures: l.figures,
+        heaps: l.heaps,
+    };
+    LOCAL_LOOK.with(|cache| cache.set(Some(snapshot)));
     (l.figures, l.heaps)
 }
 
@@ -351,4 +412,27 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_look_snapshot_requires_same_frame_revision_and_fresh_timestamp() {
+        let at = Instant::now();
+        let snapshot = LocalLook {
+            frame: 17,
+            at,
+            revision: 8,
+            figures: None,
+            heaps: 4096,
+        };
+
+        assert!(snapshot.valid(17, 8, at + HELD - Duration::from_nanos(1)));
+        assert!(!snapshot.valid(18, 8, at));
+        assert!(!snapshot.valid(17, 10, at));
+        assert!(!snapshot.valid(17, 9, at));
+        assert!(!snapshot.valid(17, 8, at + HELD));
+    }
 }
