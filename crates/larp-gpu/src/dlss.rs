@@ -1691,11 +1691,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
             let safe_jitter = sanitize_jitter(jitter);
+            let safe_scale = sanitize_mv_scale(scale);
             let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
             map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            map.set_f32(c"MV.Scale.X", safe_scale[0]);
+            map.set_f32(c"MV.Scale.Y", safe_scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
@@ -1757,7 +1758,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, sanitize_jitter, sanitize_scalars};
+    use super::{History, sanitize_jitter, sanitize_mv_scale, sanitize_scalars};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1806,6 +1807,12 @@ mod tests {
         assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
         assert_eq!(sanitize_jitter([f32::NEG_INFINITY, 0.125]), [0.0, 0.125]);
 
+        assert_eq!(sanitize_mv_scale([1.0, 2.0]), [1.0, 2.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NAN, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NEG_INFINITY, -0.25]), [1.0, -0.25]);
+
         assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
         assert_eq!(sanitize_scalars(1.0, 0.0), (1.0, 0.0));
         assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
@@ -1818,6 +1825,12 @@ mod tests {
 /// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
 fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
     jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Replaces zero (`±0.0`) or non-finite motion-vector scale components with `1.0`
+/// before passing to NGX, preserving valid negative scales.
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
 }
 
 /// Replaces non-positive/non-finite pre-exposure and negative/non-finite frame deltas.
