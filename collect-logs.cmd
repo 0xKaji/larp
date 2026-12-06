@@ -24,6 +24,6 @@ exit /b 0
 
 :failed
 echo.
-echo Collection failed. Check the message above and make sure bin\larp.exe exists.
+echo Collection failed. Check the error message above and ensure both helper files and bin\larp.exe are present.
 pause
 exit /b 1
