@@ -331,16 +331,93 @@ fn queue_budget_allows_oversized_empty_blob_rejects_when_full_and_recovers() {
 fn blobs_skip_persistence_without_blocking_when_budget_is_saturated() {
     let scratch = Scratch::new();
     let store = disk(&scratch.0, A);
-    let budget = QueueBudget::new(1024);
+    let budget = Arc::new(QueueBudget::new(1024));
     assert!(budget.try_acquire(1024));
 
     let blob: Arc<[u8]> = Arc::from(BLOB_A);
     assert!(!keep_with_budget(&store, &budget, PSO, blob.clone(), false));
     assert!(!entry(&store).exists());
     assert!(store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    assert_eq!(budget.used(), 1024);
 
     // Process-only stores without a disk scope still retain blobs in memory.
     let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None));
     assert!(keep_with_budget(&mem_only, &budget, PSO, blob, false));
     assert!(mem_only.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(PSO));
+    budget.release(1024);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn writer_releases_injected_budget_on_success_failure_and_shutdown() {
+    let scratch = Scratch::new();
+    let blob: Arc<[u8]> = Arc::from(BLOB_A);
+
+    // 1. End-to-end successful write through the background writer releases the injected budget.
+    let store = disk(&scratch.0, A);
+    let budget = Arc::new(QueueBudget::new(1024));
+    assert!(keep_with_budget(&store, &budget, PSO, blob.clone(), false));
+    await_persistence(&store, BLOB_A);
+    let began = Instant::now();
+    while budget.used() != 0 {
+        assert!(began.elapsed() < Duration::from_secs(5), "writer did not release injected budget");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+    // 2. Missing writer (sender == None) and disconnected receiver both release both
+    //    `pending` and the reservation immediately without leaking budget.
+    let send_fail_store = disk(&scratch.0, WindowsIdentity { driver: 20, ..A });
+    assert!(!keep_with_sender(&send_fail_store, BudgetRef::Shared(Arc::clone(&budget)), None, PSO, blob.clone(), false));
+    assert_eq!(budget.used(), 0);
+    assert!(send_fail_store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    drop(rx);
+    let tx = Mutex::new(tx);
+    assert!(!keep_with_sender(
+        &send_fail_store,
+        BudgetRef::Shared(Arc::clone(&budget)),
+        Some(&tx),
+        PSO,
+        blob.clone(),
+        false,
+    ));
+    assert_eq!(budget.used(), 0);
+    assert!(send_fail_store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+    // 3. Writer I/O failure (entries dir points to a regular file) still calls `forget`
+    //    and returns used bytes and `pending` back to empty/0.
+    let blocking_file = scratch.0.join("not-a-directory");
+    fs::write(&blocking_file, b"occupies path").unwrap();
+    let mut bad_store = disk(&scratch.0, WindowsIdentity { driver: 30, ..A });
+    bad_store.entries = Some(blocking_file);
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let tx = Mutex::new(tx);
+    assert!(keep_with_sender(
+        &bad_store,
+        BudgetRef::Shared(Arc::clone(&budget)),
+        Some(&tx),
+        PSO,
+        blob.clone(),
+        false,
+    ));
+    assert_eq!(budget.used(), blob.len());
+    run_job(rx.recv().unwrap());
+    assert_eq!(budget.used(), 0);
+    assert!(bad_store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+    // 4. Receiver shutdown before draining queued jobs drops `Reservation` tokens
+    //    and returns used bytes to 0.
+    assert!(keep_with_sender(
+        &send_fail_store,
+        BudgetRef::Shared(Arc::clone(&budget)),
+        Some(&tx),
+        PSO,
+        blob.clone(),
+        false,
+    ));
+    assert_eq!(budget.used(), blob.len());
+    drop(rx);
+    assert_eq!(budget.used(), 0);
 }

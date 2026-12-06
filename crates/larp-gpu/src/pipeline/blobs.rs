@@ -680,6 +680,55 @@ impl QueueBudget {
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         *used = used.saturating_sub(bytes);
     }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Target budget released when a [`Reservation`] is dropped.
+enum BudgetRef {
+    Static(&'static QueueBudget),
+    #[cfg(test)]
+    Shared(Arc<QueueBudget>),
+}
+
+impl BudgetRef {
+    fn reserve(self, bytes: usize) -> Option<Reservation> {
+        let ok = match &self {
+            Self::Static(budget) => budget.try_acquire(bytes),
+            #[cfg(test)]
+            Self::Shared(budget) => budget.try_acquire(bytes),
+        };
+        if ok {
+            Some(Reservation { budget: self, bytes })
+        } else {
+            None
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        match self {
+            Self::Static(budget) => budget.release(bytes),
+            #[cfg(test)]
+            Self::Shared(budget) => budget.release(bytes),
+        }
+    }
+}
+
+/// RAII byte reservation held by a queued writer job so every exit path
+/// (successful write, I/O error, queue-send failure, or receiver shutdown)
+/// releases the originating budget exactly once.
+struct Reservation {
+    budget: BudgetRef,
+    bytes: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
 }
 
 static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
@@ -688,51 +737,74 @@ static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+        reservation: Reservation,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    keep_with_budget(store, &WRITER_BUDGET, name, blob, replace);
+    keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);
 }
 
-fn keep_with_budget(store: &Store, budget: &QueueBudget, name: &str, blob: Arc<[u8]>, replace: bool) -> bool {
+#[cfg(test)]
+fn keep_with_budget(
+    store: &Store,
+    budget: &Arc<QueueBudget>,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+) -> bool {
+    keep_with_sender(store, BudgetRef::Shared(Arc::clone(budget)), writer(), name, blob, replace)
+}
+
+fn keep_with_sender(
+    store: &Store,
+    budget: BudgetRef,
+    sender: Option<&Mutex<Sender<Job>>>,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+) -> bool {
     let Some(dir) = &store.entries else {
         store.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), blob);
         return true;
     };
-    let bytes = blob.len();
-    if !budget.try_acquire(bytes) {
+    let Some(reservation) = budget.reserve(blob.len()) else {
         return false;
-    }
-    if writer().is_none() {
-        budget.release(bytes);
+    };
+    let Some(sender) = sender else {
+        drop(reservation);
         return false;
-    }
-    let sent = {
-        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.insert(name.to_owned(), blob.clone());
-        COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-        let sent = send(Job::Entry {
+    };
+    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+    pending.insert(name.to_owned(), blob.clone());
+    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    let sent = sender
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(Job::Entry {
             dir: dir.clone(),
             pending: store.pending.clone(),
             name: name.to_owned(),
             blob,
             replace,
-        });
-        if !sent {
-            pending.remove(name);
-            if pending.is_empty() && pending.capacity() > 1024 {
-                pending.shrink_to(256);
-            }
-            COUNTS.queue.fetch_sub(1, Relaxed);
-        }
-        sent
-    };
+            reservation,
+        })
+        .is_ok();
     if !sent {
-        budget.release(bytes);
+        pending.remove(name);
+        if pending.is_empty() && pending.capacity() > 1024 {
+            pending.shrink_to(256);
+        }
+        COUNTS.queue.fetch_sub(1, Relaxed);
     }
     sent
 }
@@ -743,8 +815,7 @@ pub(crate) fn queued_writes() -> u64 {
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let bytes = blob.len();
+fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>, reservation: Reservation) {
     {
         let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
@@ -755,7 +826,20 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
         }
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
-    WRITER_BUDGET.release(bytes);
+    drop(reservation);
+}
+
+fn run_job(job: Job) {
+    match job {
+        Job::Entry { dir, pending, name, blob, replace, reservation } => {
+            write(&dir, &name, &blob, replace);
+            forget(&pending, &name, &blob, reservation);
+        }
+        Job::Created => {
+            save_created();
+            say("a save of the list");
+        }
+    }
 }
 
 fn writer() -> Option<&'static Mutex<Sender<Job>>> {
@@ -771,16 +855,7 @@ fn writer() -> Option<&'static Mutex<Sender<Job>>> {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 for job in jobs {
-                    match job {
-                        Job::Entry { dir, pending, name, blob, replace } => {
-                            write(&dir, &name, &blob, replace);
-                            forget(&pending, &name, &blob);
-                        }
-                        Job::Created => {
-                            save_created();
-                            say("a save of the list");
-                        }
-                    }
+                    run_job(job);
                 }
             });
             match spawned {
