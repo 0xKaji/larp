@@ -104,14 +104,14 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
-    open: bool,
+    pub(super) open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
     top: [usize; PAGE_COUNT],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
-    edit: Option<usize>,
+    pub(super) edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
     /// Ignore navigation keys until all keys are released after a rebind finishes.
@@ -212,6 +212,8 @@ pub(super) fn switch_console(s: &mut State) {
 
 /// The other style, kept in its file.
 pub(super) fn switch_style(s: &mut State) {
+    s.menu.edit = None;
+    s.menu.look.choosing = None;
     let to = !classic(s);
     set_value(s, "style", Some(if to { "classic" } else { "new" }));
 }
@@ -227,7 +229,6 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
     if page == TAB_UNTESTED {
-        list.sort_by_key(|&i| super::look::untested_order(s.opts[i].def.key));
         list.insert(0, PRESET_ROW);
     }
     // The first page ends with the preset row, the menu's style (the way to
@@ -1289,13 +1290,22 @@ fn show_classic(s: &State) {
             } else {
                 val.to_owned()
             };
+            let (when_text, when_tone) = if super::extra::preset_needs_restart(s, idx) {
+                (larp_core::i18n::text("menu.when.now_or_restart"), Tone::Later)
+            } else {
+                (larp_core::i18n::text("menu.when.now"), Tone::Now)
+            };
+            let mut spans = vec![
+                span(LABEL_AT, larp_core::i18n::text("look.start.graphics_preset.label"), tone),
+                span(VALUE_AT, shown, Tone::Value),
+                span(WHEN_AT, when_text, when_tone),
+            ];
+            if spans.iter().any(|sp| sp.column == VALUE_AT && larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT) {
+                spans.retain(|sp| sp.column != WHEN_AT);
+            }
             rows.push(row(
                 if selected { Band::Selected } else { Band::Plain },
-                vec![
-                    span(LABEL_AT, larp_core::i18n::text("look.start.graphics_preset.label"), tone),
-                    span(VALUE_AT, shown, Tone::Value),
-                    span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now),
-                ],
+                spans,
             ));
             continue;
         }
@@ -1367,7 +1377,6 @@ fn show_classic(s: &State) {
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
-    };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -1394,6 +1403,14 @@ fn show_classic(s: &State) {
                 (file::when_localized(when), tone, running)
             }
         },
+        None if special_row == Some(PRESET_ROW) => {
+            let idx = s.menu.edit.unwrap_or_else(|| super::extra::graphics_preset_current(s));
+            if super::extra::preset_needs_restart(s, idx) || super::extra::any_preset_pending_restart(s) {
+                (larp_core::i18n::text("look.pending_restart").to_owned(), Tone::Later, String::new())
+            } else {
+                (String::new(), Tone::Dim, String::new())
+            }
+        }
         None => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
@@ -1429,6 +1446,8 @@ fn show_classic(s: &State) {
 
 #[cfg(test)]
 mod release_tests {
+    use crate::settings::extra;
+
     use super::*;
 
     #[test]
@@ -1442,5 +1461,47 @@ mod release_tests {
         assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
         // Up for the whole time: over.
         assert_eq!(release_step(until, until, false), None);
+    }
+
+    #[test]
+    fn classic_preset_row_exists_on_picture_and_untested_and_detects_restart() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-preset-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.ini");
+        std::fs::write(&settings_path, file::default_text()).unwrap();
+        let text = std::fs::read_to_string(&settings_path).unwrap();
+        let file = file::File::parse(&text);
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let mut s = State {
+            path: settings_path,
+            file,
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        assert!(on_page(&s, TAB_PICTURE).contains(&PRESET_ROW));
+        assert_eq!(on_page(&s, TAB_UNTESTED).first().copied(), Some(PRESET_ROW));
+        // When live hooks are inactive, untested preset tiers require restart.
+        assert!(extra::preset_needs_restart(&s, 3));
+        s.live = true;
+        // With live hooks active, Medium (index 4) applies completely live (no upscaler_mode).
+        assert!(!extra::preset_needs_restart(&s, 4));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

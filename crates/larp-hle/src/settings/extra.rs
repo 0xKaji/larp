@@ -408,9 +408,7 @@ const LOW_SETTINGS: &[(&str, &str)] = &[
 ];
 
 const MEDIUM_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "balanced"),
-    ("texture_detail", "full"),
-    ("lod_scale", "1"),
+    ("lod_scale", "0.75"),
     ("small_cull_threshold", "1"),
     ("grass_lod", "0.75"),
     ("vehicle_hd_count", "2"),
@@ -471,10 +469,8 @@ const MEDIUM_SETTINGS: &[(&str, &str)] = &[
 ];
 
 const HIGH_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "quality"),
-    ("texture_detail", "full"),
     ("lod_scale", "1"),
-    ("small_cull_threshold", "0.5"),
+    ("small_cull_threshold", "1"),
     ("grass_lod", "1"),
     ("vehicle_hd_count", "4"),
     ("vehicle_lod_bias", "0"),
@@ -534,13 +530,11 @@ const HIGH_SETTINGS: &[(&str, &str)] = &[
 ];
 
 const ULTRA_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "ultra quality"),
-    ("texture_detail", "full"),
-    ("lod_scale", "1.5"),
-    ("small_cull_threshold", "0"),
-    ("grass_lod", "1.5"),
-    ("vehicle_hd_count", "8"),
-    ("vehicle_lod_bias", "0.5"),
+    ("lod_scale", "1"),
+    ("small_cull_threshold", "1"),
+    ("grass_lod", "1"),
+    ("vehicle_hd_count", "4"),
+    ("vehicle_lod_bias", "0"),
     ("tree_quality", "ultra"),
     ("tree_tessellation_enabled", "on"),
     ("tessellation", "ultra"),
@@ -556,7 +550,7 @@ const ULTRA_SETTINGS: &[(&str, &str)] = &[
     ("lighting_quality", "ultra"),
     ("reflection_quality", "ultra"),
     ("mirror_quality", "ultra"),
-    ("ssro_sample_count", "8"),
+    ("ssro_sample_count", "4"),
     ("subsurface_scatter_quality", "ultra"),
     ("alpha_transmission", "ultra"),
     ("pom_quality", "ultra"),
@@ -578,17 +572,17 @@ const ULTRA_SETTINGS: &[(&str, &str)] = &[
     ("world_height_shadow_quality", "3"),
     ("water_quality", "ultra"),
     ("water_lighting_quality", "ultra"),
-    ("water_reflection_res_x", "2048"),
-    ("water_reflection_res_y", "1024"),
+    ("water_reflection_res_x", "1024"),
+    ("water_reflection_res_y", "512"),
     ("water_reflection_ssr", "on"),
     ("water_simulation_quality", "ultra"),
     ("water_surface_wave_sim_quality", "ultra"),
     ("water_tessellation_quality", "ultra"),
     ("volumetrics_quality", "ultra"),
     ("volumetrics_lighting_quality", "ultra"),
-    ("volumetrics_raymarch_resolution_unclamped", "on"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
     ("texture_streaming_quality", "ultra"),
-    ("max_tex_upgrades_per_frame", "20"),
+    ("max_tex_upgrades_per_frame", "10"),
     ("decoration_resolution_shift", "0"),
     ("ped_max_texture_quality", "ultra"),
     ("ped_prop_max_texture_quality", "ultra"),
@@ -664,6 +658,46 @@ pub(super) fn preset_backup_available(s: &State) -> bool {
         || menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1")
 }
 
+/// Whether applying or restoring the preset at `index` touches any non-env-fixed
+/// option that requires a restart (`When::Start`).
+pub(super) fn preset_needs_restart(s: &State, index: usize) -> bool {
+    let i = index.min(GRAPHICS_PRESET_CHOICES.len() - 1);
+    if i == 0 {
+        return preset_backup_available(s)
+            && all_preset_managed_keys().into_iter().any(|key| {
+                read_backup_value(s, key).is_some()
+                    && s.opts.iter().any(|o| {
+                        o.def.key == key
+                            && o.env.is_none()
+                            && matches!(o.when(s.live), larp_game::settings::When::Start(_))
+                    })
+            });
+    }
+    let id = GRAPHICS_PRESET_CHOICES[i].0;
+    let Some(&(_, _, entries)) = GRAPHICS_PRESETS.iter().find(|&&(p, _, _)| p == id) else {
+        return false;
+    };
+    entries.iter().any(|&(key, _)| {
+        s.opts.iter().any(|o| {
+            o.def.key == key
+                && o.env.is_none()
+                && matches!(o.when(s.live), larp_game::settings::When::Start(_))
+        })
+    })
+}
+
+/// Whether any preset-managed setting currently has a restart-pending change.
+pub(super) fn any_preset_pending_restart(s: &State) -> bool {
+    all_preset_managed_keys().into_iter().any(|key| {
+        s.opts.iter().any(|o| {
+            o.def.key == key
+                && o.env.is_none()
+                && o.wanted != o.running
+                && matches!(o.when(s.live), larp_game::settings::When::Start(_))
+        })
+    })
+}
+
 /// Apply one of the multi-tier presets cleanly and reversibly. Previously
 /// backed-up keys not targeted by the new preset are restored before the new
 /// preset's values are applied in a single settings-file write.
@@ -686,7 +720,6 @@ fn apply_named_preset(s: &mut State, id: &str, label_key: &'static str, entries:
         return;
     }
 
-    let mut backup_keys = Vec::new();
     let mut backup_updates: Vec<(String, Option<String>)> = Vec::new();
     let mut changes: Vec<(usize, super::Pick)> = Vec::new();
 
@@ -703,9 +736,9 @@ fn apply_named_preset(s: &mut State, id: &str, label_key: &'static str, entries:
         {
             changes.push((index, pick));
         }
-        backup_keys.push(graphics_backup_key(key));
+        // Always drop the backup entry (even if fixed by an env var now) so
+        // switching presets never leaves stale backup keys in menu_style.ini.
         backup_updates.push((graphics_backup_key(key), None));
-        backup_keys.push(legacy_backup_key(key));
         backup_updates.push((legacy_backup_key(key), None));
     }
 
@@ -717,21 +750,17 @@ fn apply_named_preset(s: &mut State, id: &str, label_key: &'static str, entries:
                 || "default".to_owned(),
                 |i| opt.def.choices[i].text.to_owned(),
             );
-            backup_keys.push(graphics_backup_key(key));
             backup_updates.push((graphics_backup_key(key), Some(previous)));
         } else if menu::value(s, &graphics_backup_key(key)).is_none()
             && let Some(legacy) = menu::value(s, &legacy_backup_key(key))
         {
-            backup_keys.push(graphics_backup_key(key));
             backup_updates.push((graphics_backup_key(key), Some(legacy)));
         }
         if menu::value(s, &legacy_backup_key(key)).is_some() {
-            backup_keys.push(legacy_backup_key(key));
             backup_updates.push((legacy_backup_key(key), None));
         }
         changes.push((index, pick));
     }
-    let _ = backup_keys;
 
     let mut menu_updates: Vec<(&str, Option<&str>)> = backup_updates
         .iter()
@@ -741,9 +770,10 @@ fn apply_named_preset(s: &mut State, id: &str, label_key: &'static str, entries:
     menu_updates.push((GRAPHICS_ACTIVE_MARKER, Some(id)));
     menu_updates.push((PERFORMANCE_BACKUP_MARKER, None));
     menu::set_values(s, &menu_updates);
-    menu::change_many(s, &changes);
+    let changed = menu::change_many(s, &changes);
 
     let preset_name = name(label_key);
+    tracing::info!("settings: applied graphics preset '{}' ({} changed)", id, changed);
     s.menu.note = Some(larp_core::i18n::format("look.preset.applied", &[&preset_name]));
 }
 
@@ -765,6 +795,9 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         let Some(value) = read_backup_value(s, key) else { continue };
         let Some(index) = s.opts.iter().position(|o| o.def.key == *key) else { continue };
         if s.opts[index].env.is_some() {
+            // Skip modifying settings.ini while an env var overrides this key,
+            // but still clear its backup entry above so stale pre-preset
+            // state does not linger in menu_style.ini if the env var is unset later.
             continue;
         }
         if let Some(pick) = super::parse(s.opts[index].def, &value) {
@@ -779,8 +812,9 @@ pub(super) fn restore_performance_preset(s: &mut State) {
     clears.push((GRAPHICS_ACTIVE_MARKER, None));
     clears.push((PERFORMANCE_BACKUP_MARKER, None));
 
-    menu::change_many(s, &changes);
+    let changed = menu::change_many(s, &changes);
     menu::set_values(s, &clears);
+    tracing::info!("settings: restored previous graphics settings ({} changed)", changed);
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
 }
 
@@ -793,22 +827,6 @@ pub(super) fn apply_graphics_preset_index(s: &mut State, to: usize) {
     let id = GRAPHICS_PRESET_CHOICES[i].0;
     if let Some(&(id, label_key, entries)) = GRAPHICS_PRESETS.iter().find(|&&(p, _, _)| p == id) {
         apply_named_preset(s, id, label_key, entries);
-    }
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(super) fn apply_performance_preset(s: &mut State) {
-    apply_graphics_preset_index(s, 2);
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(super) fn toggle_performance_preset(s: &mut State) {
-    if preset_backup_available(s) {
-        restore_performance_preset(s);
-    } else {
-        apply_graphics_preset_index(s, 2);
     }
 }
 
@@ -967,42 +985,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_graphics_preset_only_uses_valid_settings_and_choices() {
-        for &(id, _, entries) in GRAPHICS_PRESETS {
-            let mut seen_keys = Vec::new();
-            for &(key, value) in entries {
-                assert!(!seen_keys.contains(&key), "preset {id} lists {key} twice");
-                seen_keys.push(key);
-                let setting = larp_game::settings::SETTINGS
-                    .iter()
-                    .find(|s| s.key == key)
-                    .unwrap_or_else(|| panic!("preset {id} references unknown setting {key}"));
-                assert!(
-                    super::super::parse(setting, value).is_some(),
-                    "preset {id}: setting {key} does not offer choice {value:?}"
-                );
-            }
-        }
-        assert!(
-            !CPU_BOOST_SETTINGS
-                .iter()
-                .any(|&(k, _)| matches!(k, "upscaler_mode" | "texture_detail" | "resolution")),
-            "cpu_boost must leave resolution, upscaler, and texture detail untouched"
-        );
-    }
-
-    #[test]
-    fn graphics_preset_switch_and_restore_roundtrip() {
+    fn test_state(tag: &str) -> (PathBuf, State) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("larp-preset-test-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("larp-{tag}-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let settings_path = dir.join("settings.ini");
         std::fs::write(&settings_path, super::super::file::default_text()).unwrap();
-
         let text = std::fs::read_to_string(&settings_path).unwrap();
         let file = super::super::file::File::parse(&text);
         let opts = larp_game::settings::SETTINGS
@@ -1016,7 +1007,7 @@ mod tests {
                 env: None,
             })
             .collect();
-        let mut s = State {
+        let state = State {
             path: settings_path,
             file,
             opts,
@@ -1025,27 +1016,186 @@ mod tests {
             live: false,
             applied: false,
         };
+        (dir, state)
+    }
+
+    fn parsed_numeric(key: &str, value: &str) -> f64 {
+        let setting = larp_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("unknown setting {key}"));
+        let idx = super::super::parse(setting, value)
+            .flatten()
+            .unwrap_or_else(|| panic!("invalid choice {value:?} for {key}"));
+        setting.choices[idx].value
+    }
+
+    #[test]
+    fn every_graphics_preset_stays_valid_and_within_console_defaults() {
+        for &(id, _) in &GRAPHICS_PRESET_CHOICES[1..] {
+            assert!(
+                GRAPHICS_PRESETS.iter().any(|&(p, _, _)| p == id),
+                "preset choice {id} missing from GRAPHICS_PRESETS"
+            );
+        }
+        for &(id, _, entries) in GRAPHICS_PRESETS {
+            let mut seen_keys = Vec::new();
+            for &(key, value) in entries {
+                assert!(!seen_keys.contains(&key), "preset {id} lists {key} twice");
+                seen_keys.push(key);
+                let setting = larp_game::settings::SETTINGS
+                    .iter()
+                    .find(|s| s.key == key)
+                    .unwrap_or_else(|| panic!("preset {id} references unknown setting {key}"));
+                let idx = super::super::parse(setting, value)
+                    .flatten()
+                    .unwrap_or_else(|| panic!("preset {id}: setting {key} does not offer choice {value:?}"));
+                let num = setting.choices[idx].value;
+                match key {
+                    "upscaler_mode" => {
+                        assert!(
+                            matches!(id, "performance" | "low"),
+                            "preset {id} must leave user's upscaler_mode untouched"
+                        );
+                        assert!(num <= 0.5, "preset {id}: upscaler_mode {value} exceeds default 0.5");
+                    }
+                    "texture_detail" => {
+                        assert!(
+                            matches!(id, "performance" | "low"),
+                            "preset {id} must leave user's texture_detail untouched"
+                        );
+                        assert!(num >= 1.0, "preset {id}: texture_detail {value} must stay at or below full");
+                    }
+                    "lod_scale" | "grass_lod" => {
+                        assert!(num <= 1.0, "preset {id}: {key}={value} exceeds console default 1.0");
+                    }
+                    "small_cull_threshold" => {
+                        assert!(num >= 1.0, "preset {id}: small_cull_threshold={value} draws smaller objects than default 1.0");
+                    }
+                    "vehicle_hd_count" => {
+                        assert!(num <= 4.0, "preset {id}: vehicle_hd_count={value} exceeds console default 4");
+                    }
+                    "vehicle_lod_bias" => {
+                        assert!(num <= 0.0, "preset {id}: vehicle_lod_bias={value} exceeds console default 0");
+                    }
+                    "ssro_sample_count" => {
+                        assert!(num <= 4.0, "preset {id}: ssro_sample_count={value} exceeds console cap 4");
+                    }
+                    "water_reflection_res_x" => {
+                        assert!(num <= 1024.0, "preset {id}: water_reflection_res_x={value} exceeds console cap 1024");
+                    }
+                    "water_reflection_res_y" => {
+                        assert!(num <= 512.0, "preset {id}: water_reflection_res_y={value} exceeds console cap 512");
+                    }
+                    "volumetrics_raymarch_resolution_unclamped" => {
+                        assert_eq!(num, 0.0, "preset {id}: volumetrics_raymarch_resolution_unclamped must stay off");
+                    }
+                    "max_tex_upgrades_per_frame" => {
+                        assert!(num <= 10.0, "preset {id}: max_tex_upgrades_per_frame={value} exceeds console cap 10");
+                    }
+                    "decoration_resolution_shift" => {
+                        assert!(num >= 0.0, "preset {id}: decoration_resolution_shift={value} invalid");
+                    }
+                    "directional_screen_space_shadow_quality" | "world_height_shadow_quality" => {
+                        assert!(num <= 3.0, "preset {id}: {key}={value} exceeds max tier 3");
+                    }
+                    _ => {
+                        // Quality enums (0..=3) and switches (0..=1) must remain in standard console range.
+                        assert!(num <= 3.0, "preset {id}: {key}={value} exceeds tier 3");
+                    }
+                }
+            }
+        }
+        assert!(
+            !CPU_BOOST_SETTINGS
+                .iter()
+                .any(|&(k, _)| matches!(k, "upscaler_mode" | "texture_detail" | "resolution")),
+            "cpu_boost must leave resolution, upscaler, and texture detail untouched"
+        );
+        // Tiered progression: Low <= Medium <= High <= Ultra (with small_cull_threshold / decoration_resolution_shift inverted).
+        for &(key, low_val) in LOW_SETTINGS {
+            if matches!(key, "upscaler_mode" | "texture_detail") {
+                continue;
+            }
+            let med_val = MEDIUM_SETTINGS.iter().find(|&&(k, _)| k == key).unwrap().1;
+            let high_val = HIGH_SETTINGS.iter().find(|&&(k, _)| k == key).unwrap().1;
+            let ultra_val = ULTRA_SETTINGS.iter().find(|&&(k, _)| k == key).unwrap().1;
+            let (l, m, h, u) = (
+                parsed_numeric(key, low_val),
+                parsed_numeric(key, med_val),
+                parsed_numeric(key, high_val),
+                parsed_numeric(key, ultra_val),
+            );
+            if matches!(key, "small_cull_threshold" | "decoration_resolution_shift") {
+                assert!(l >= m && m >= h && h >= u, "{key} tier order broken: {l}, {m}, {h}, {u}");
+            } else {
+                assert!(l <= m && m <= h && h <= u, "{key} tier order broken: {l}, {m}, {h}, {u}");
+            }
+        }
+    }
+
+    #[test]
+    fn graphics_preset_switch_and_restore_roundtrip() {
+        let (dir, mut s) = test_state("preset-roundtrip");
         let upscaler_idx = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+        let tex_idx = s.opts.iter().position(|o| o.def.key == "texture_detail").unwrap();
         let gi_idx = s.opts.iter().position(|o| o.def.key == "global_illumination_quality").unwrap();
         let lod_idx = s.opts.iter().position(|o| o.def.key == "lod_scale").unwrap();
+        let water_x_idx = s.opts.iter().position(|o| o.def.key == "water_reflection_res_x").unwrap();
 
         let quality_pick = super::super::parse(s.opts[upscaler_idx].def, "quality").unwrap();
+        let one_down_pick = super::super::parse(s.opts[tex_idx].def, "1 level down").unwrap();
         menu::change(&mut s, upscaler_idx, quality_pick);
+        menu::change(&mut s, tex_idx, one_down_pick);
         let initial_gi = s.opts[gi_idx].wanted;
         let initial_lod = s.opts[lod_idx].wanted;
+        let initial_water_x = s.opts[water_x_idx].wanted;
+
+        // Apply Performance (Safe) (index 2): updates upscaler_mode & texture_detail only.
+        apply_graphics_preset_index(&mut s, 2);
+        assert_eq!(graphics_preset_current(&s), 2);
+        assert_eq!(s.opts[upscaler_idx].text(s.opts[upscaler_idx].wanted), "ultra performance");
+        assert_eq!(s.opts[tex_idx].text(s.opts[tex_idx].wanted), "2 levels down");
+        assert_eq!(s.opts[gi_idx].wanted, initial_gi);
 
         // Apply Low (index 3): changes upscaler_mode, GI, and lod_scale.
         apply_graphics_preset_index(&mut s, 3);
         assert_eq!(graphics_preset_current(&s), 3);
         assert_eq!(s.opts[upscaler_idx].text(s.opts[upscaler_idx].wanted), "performance");
+        assert_eq!(s.opts[tex_idx].text(s.opts[tex_idx].wanted), "1 level down");
         assert_eq!(s.opts[gi_idx].text(s.opts[gi_idx].wanted), "low");
         assert_eq!(s.opts[lod_idx].text(s.opts[lod_idx].wanted), "0.5");
 
-        // Switch to CPU Boost (index 1): restores upscaler_mode & GI to baseline, keeps CPU settings.
+        // Switch to Medium (index 4): restores user's upscaler_mode & texture_detail, applies medium.
+        apply_graphics_preset_index(&mut s, 4);
+        assert_eq!(graphics_preset_current(&s), 4);
+        assert_eq!(s.opts[upscaler_idx].wanted, quality_pick);
+        assert_eq!(s.opts[tex_idx].wanted, one_down_pick);
+        assert_eq!(s.opts[gi_idx].text(s.opts[gi_idx].wanted), "medium");
+
+        // Switch to High (index 5) and Ultra (index 6): user's upscaler & textures remain untouched,
+        // and Ultra caps water_reflection_res_x at 1024 and lod_scale at 1.
+        apply_graphics_preset_index(&mut s, 5);
+        assert_eq!(graphics_preset_current(&s), 5);
+        assert_eq!(s.opts[upscaler_idx].wanted, quality_pick);
+        assert_eq!(s.opts[tex_idx].wanted, one_down_pick);
+        assert_eq!(s.opts[gi_idx].text(s.opts[gi_idx].wanted), "high");
+
+        apply_graphics_preset_index(&mut s, 6);
+        assert_eq!(graphics_preset_current(&s), 6);
+        assert_eq!(s.opts[upscaler_idx].wanted, quality_pick);
+        assert_eq!(s.opts[tex_idx].wanted, one_down_pick);
+        assert_eq!(s.opts[gi_idx].text(s.opts[gi_idx].wanted), "ultra");
+        assert_eq!(s.opts[lod_idx].text(s.opts[lod_idx].wanted), "1");
+        assert_eq!(s.opts[water_x_idx].text(s.opts[water_x_idx].wanted), "1024");
+
+        // Switch to CPU Boost (index 1): restores GI & water_reflection_res_x, keeps CPU settings.
         apply_graphics_preset_index(&mut s, 1);
         assert_eq!(graphics_preset_current(&s), 1);
         assert_eq!(s.opts[upscaler_idx].wanted, quality_pick);
+        assert_eq!(s.opts[tex_idx].wanted, one_down_pick);
         assert_eq!(s.opts[gi_idx].wanted, initial_gi);
+        assert_eq!(s.opts[water_x_idx].wanted, initial_water_x);
         assert_eq!(s.opts[lod_idx].text(s.opts[lod_idx].wanted), "0.5");
 
         // Restore (index 0): restores everything and clears backup markers.
@@ -1053,8 +1203,104 @@ mod tests {
         assert_eq!(graphics_preset_current(&s), 0);
         assert!(!preset_backup_available(&s));
         assert_eq!(s.opts[upscaler_idx].wanted, quality_pick);
+        assert_eq!(s.opts[tex_idx].wanted, one_down_pick);
         assert_eq!(s.opts[gi_idx].wanted, initial_gi);
         assert_eq!(s.opts[lod_idx].wanted, initial_lod);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_performance_preset_backup_migrates_and_restores_cleanly() {
+        let (dir, mut s) = test_state("legacy-backup");
+        let upscaler_idx = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+        let tex_idx = s.opts.iter().position(|o| o.def.key == "texture_detail").unwrap();
+        let quality_pick = super::super::parse(s.opts[upscaler_idx].def, "quality").unwrap();
+        let one_down_pick = super::super::parse(s.opts[tex_idx].def, "1 level down").unwrap();
+
+        // Simulate legacy single-tier backup written by older builds.
+        let ultra_perf = super::super::parse(s.opts[upscaler_idx].def, "ultra performance").unwrap();
+        let two_down = super::super::parse(s.opts[tex_idx].def, "2 levels down").unwrap();
+        menu::change(&mut s, upscaler_idx, ultra_perf);
+        menu::change(&mut s, tex_idx, two_down);
+        menu::set_values(
+            &mut s,
+            &[
+                (PERFORMANCE_BACKUP_MARKER, Some("1")),
+                (&legacy_backup_key("upscaler_mode"), Some("quality")),
+                (&legacy_backup_key("texture_detail"), Some("1 level down")),
+            ],
+        );
+
+        assert!(preset_backup_available(&s));
+        assert_eq!(graphics_preset_current(&s), 2);
+
+        // Switching to Low migrates legacy backups to graphics_preset_backup_* and clears legacy keys.
+        apply_graphics_preset_index(&mut s, 3);
+        assert_eq!(graphics_preset_current(&s), 3);
+        assert_eq!(menu::value(&s, PERFORMANCE_BACKUP_MARKER), None);
+        assert_eq!(menu::value(&s, &legacy_backup_key("upscaler_mode")), None);
+        assert_eq!(menu::value(&s, &graphics_backup_key("upscaler_mode")).as_deref(), Some("quality"));
+        assert_eq!(menu::value(&s, &graphics_backup_key("texture_detail")).as_deref(), Some("1 level down"));
+
+        // Restoring returns the exact legacy baseline values and removes all backup markers.
+        apply_graphics_preset_index(&mut s, 0);
+        assert!(!preset_backup_available(&s));
+        assert_eq!(s.opts[upscaler_idx].wanted, quality_pick);
+        assert_eq!(s.opts[tex_idx].wanted, one_down_pick);
+        assert_eq!(menu::value(&s, &graphics_backup_key("upscaler_mode")), None);
+
+        // Also verify direct transition from legacy Performance -> Medium restores legacy keys at once.
+        menu::change(&mut s, upscaler_idx, ultra_perf);
+        menu::change(&mut s, tex_idx, two_down);
+        menu::set_values(
+            &mut s,
+            &[
+                (PERFORMANCE_BACKUP_MARKER, Some("1")),
+                (&legacy_backup_key("upscaler_mode"), Some("quality")),
+                (&legacy_backup_key("texture_detail"), Some("1 level down")),
+            ],
+        );
+        apply_graphics_preset_index(&mut s, 4);
+        assert_eq!(graphics_preset_current(&s), 4);
+        assert_eq!(s.opts[upscaler_idx].wanted, quality_pick);
+        assert_eq!(s.opts[tex_idx].wanted, one_down_pick);
+        assert_eq!(menu::value(&s, &legacy_backup_key("upscaler_mode")), None);
+        assert_eq!(menu::value(&s, &graphics_backup_key("upscaler_mode")), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn env_var_fixed_keys_skip_apply_and_clear_backups_on_restore() {
+        let (dir, mut s) = test_state("env-restore");
+        let upscaler_idx = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+        let tex_idx = s.opts.iter().position(|o| o.def.key == "texture_detail").unwrap();
+
+        let quality_pick = super::super::parse(s.opts[upscaler_idx].def, "quality").unwrap();
+        let full_pick = super::super::parse(s.opts[tex_idx].def, "full").unwrap();
+        menu::change(&mut s, upscaler_idx, quality_pick);
+        menu::change(&mut s, tex_idx, full_pick);
+
+        // If upscaler_mode is already env-fixed before applying Performance (Safe),
+        // only texture_detail is modified and backed up.
+        s.opts[upscaler_idx].env = Some(("native".to_owned(), 1.0));
+        apply_graphics_preset_index(&mut s, 2);
+        assert_eq!(s.opts[upscaler_idx].wanted, quality_pick);
+        assert_eq!(s.opts[tex_idx].text(s.opts[tex_idx].wanted), "2 levels down");
+        assert_eq!(menu::value(&s, &graphics_backup_key("upscaler_mode")), None);
+        assert_eq!(menu::value(&s, &graphics_backup_key("texture_detail")).as_deref(), Some("full"));
+
+        // Now mark texture_detail env-fixed before restoring: restore keeps settings.ini
+        // untouched for the env-fixed key, while still clearing its backup entry in menu_style.ini.
+        let modified_tex_pick = s.opts[tex_idx].wanted;
+        s.opts[tex_idx].env = Some(("1 level down".to_owned(), 1.0));
+        restore_performance_preset(&mut s);
+        assert!(!preset_backup_available(&s));
+        assert_eq!(s.opts[tex_idx].wanted, modified_tex_pick);
+        assert_eq!(menu::value(&s, &graphics_backup_key("texture_detail")), None);
+        assert_eq!(menu::value(&s, GRAPHICS_BACKUP_MARKER), None);
+        assert_eq!(menu::value(&s, GRAPHICS_ACTIVE_MARKER), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
