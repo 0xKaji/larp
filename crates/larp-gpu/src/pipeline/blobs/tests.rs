@@ -518,20 +518,20 @@ fn parallel_writes_across_buckets_and_same_key_never_corrupt() {
             });
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Wait until every sharded duplicate write for `store` has finished `write` + `forget`
+    // before reading files, scanning for `.tmp`, and dropping `Scratch`.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "queued entries for parallel writes did not drain in time"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     for (name, blob) in &entries {
         let path = path_of(&entries_dir, name);
         let expected = [header(blob).as_slice(), blob.as_slice()].concat();
-        loop {
-            if fs::read(&path).is_ok_and(|actual| actual == expected) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "entry did not finish persisting in time: {path:?}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert_eq!(fs::read(&path).unwrap(), expected);
     }
     for entry in fs::read_dir(&entries_dir).unwrap() {
         let bucket = entry.unwrap().path();
@@ -680,4 +680,51 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+}
+
+#[test]
+fn failed_send_transitions_last_queued_write_and_wakes_end_promptly() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let flush = FlushQueue::new();
+
+    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let waited = std::thread::scope(|scope| {
+        let flush_ref = &flush;
+        let waiter = scope.spawn(move || {
+            queued_rx.recv().unwrap();
+            let began = Instant::now();
+            release_tx.send(()).unwrap();
+            end_in(flush_ref);
+            began.elapsed()
+        });
+
+        keep_with(&store, PSO, Arc::from(BLOB_A), false, &flush, |_job| {
+            assert_eq!(flush.len.load(Acquire), 1);
+            queued_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            // Let the waiter enter FlushQueue::wait_timeout before transitioning 1 -> 0.
+            std::thread::sleep(Duration::from_millis(25));
+            false
+        });
+
+        waiter.join().unwrap()
+    });
+
+    assert!(
+        waited < Duration::from_millis(800),
+        "end() slept waiting for flush after failed send: {waited:?}"
+    );
+    assert_eq!(flush.len.load(Acquire), 0);
+    assert_eq!(flush.peak.load(Relaxed), 1);
+    assert!(!store.on_disk(PSO));
+    assert!(
+        !store
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(PSO)
+    );
 }

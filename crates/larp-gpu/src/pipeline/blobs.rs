@@ -614,9 +614,6 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
-    /// Entries in the writer's queue now, and the most at once.
-    queue: AtomicU64,
-    queue_peak: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -639,8 +636,6 @@ static COUNTS: Counts = Counts {
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
-    queue: AtomicU64::new(0),
-    queue_peak: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -814,6 +809,17 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    keep_with(store, name, blob, replace, &FLUSH, send);
+}
+
+fn keep_with(
+    store: &Store,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+    flush: &FlushQueue,
+    enqueue: impl FnOnce(Job) -> bool,
+) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
@@ -821,8 +827,8 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         return;
     };
     pending.insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
+    flush.push();
+    if !enqueue(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
@@ -830,22 +836,67 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         replace,
     }) {
         pending.remove(name);
-        COUNTS.queue.fetch_sub(1, Relaxed);
+        drop(pending);
+        flush.finish();
     }
 }
 
 /// The entries given to the writer and not written yet.
 pub(crate) fn queued_writes() -> u64 {
-    COUNTS.queue.load(Relaxed)
+    FLUSH.len.load(Relaxed)
 }
 
 /// The most entries given to the writer and not written yet at once, since
 /// the start.
 pub(crate) fn queue_peak() -> u64 {
-    COUNTS.queue_peak.load(Relaxed)
+    FLUSH.peak.load(Relaxed)
 }
 
-static FLUSH: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Queue depth, high-water mark, and flush condvar for pending blob writes.
+struct FlushQueue {
+    len: AtomicU64,
+    peak: AtomicU64,
+    lock: Mutex<()>,
+    done: Condvar,
+}
+
+impl FlushQueue {
+    const fn new() -> Self {
+        Self {
+            len: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            lock: Mutex::new(()),
+            done: Condvar::new(),
+        }
+    }
+
+    fn push(&self) {
+        self.peak.fetch_max(self.len.fetch_add(1, Relaxed) + 1, Relaxed);
+    }
+
+    /// Decrements the queued-write counter and wakes any [`end`] waiter when the
+    /// queue drains to zero.
+    fn finish(&self) {
+        if self.len.fetch_sub(1, AcqRel) == 1 {
+            let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.len.load(Acquire) > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            held = self.done.wait_timeout(held, remaining).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+static FLUSH: FlushQueue = FlushQueue::new();
 static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -893,11 +944,7 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
             pending.remove(name);
         }
     }
-    if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
-        let (lock, done) = &FLUSH;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
+    FLUSH.finish();
 }
 
 /// Sends `job` to the writer pool, started on first use; whether it went.
@@ -1032,20 +1079,14 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+fn end_in(flush: &FlushQueue) {
+    flush.wait_timeout(Duration::from_secs(2));
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
-    let (lock, done) = &FLUSH;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while COUNTS.queue.load(Acquire) > 0 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, remaining).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
+    end_in(&FLUSH);
     say("the end");
 }
 
@@ -1080,8 +1121,8 @@ fn say(at: &str) {
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
-        queue_now = COUNTS.queue.load(Relaxed),
-        queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_now = FLUSH.len.load(Relaxed),
+        queue_peak = FLUSH.peak.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
