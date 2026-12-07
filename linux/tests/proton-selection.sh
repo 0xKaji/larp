@@ -423,5 +423,14 @@ check "AMD FSR 4 (AMD_VULKAN_ICD=AMDVLK): still not GE-Proton11-3" "$(pick "$hom
 fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16" fsr4
 check "AMD FSR 4: a shader-fixed GE-Proton first" "$(pick "$home" amd)" "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16"
 
+# --- FSR 4 pick: only a shader-fixed GE-Proton outranks the other tools ----
+
+home="$(fake_empty_home)"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton10-34" fsr4
+cachy="$home/system-compat/proton-cachyos-slr"
+fake_proton "$cachy" fsr4
+printf '1795000000 cachyos-11.0-20261201-slr\n' >"$cachy/version"
+check "AMD FSR 4: a current proton-cachyos before GE-Proton10 (not shader-fixed)" "$(pick "$home" amd)" "$cachy"
+
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [[ "$failures" -eq 0 ]]

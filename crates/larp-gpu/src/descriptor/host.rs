@@ -323,6 +323,13 @@ pub(crate) fn probe_view_limit() {
         // variant for it (as before the port).
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
         let wide_ok = missing_wide_variants == 0 && !host.is_amd();
+        if uncapped && missing_wide_variants > 0 {
+            tracing::warn!(
+                missing_wide_variants,
+                "LARP_VIEW_HEAP=uncapped: {missing_wide_variants} replacement shaders have no variant for the larger heap; \
+                 lighting can render wrong with them"
+            );
+        }
         let views = if (uncapped || wide_ok) && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
