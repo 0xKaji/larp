@@ -80,6 +80,7 @@ static OPT_RELEASE_HELD: LiveFlag = LiveFlag::new();
 static TEXTURE_AT_CACHE: LiveFlag = LiveFlag::new();
 static COPY_MEMO: LiveFlag = LiveFlag::new();
 static REFLEX_SLEEP: LiveFlag = LiveFlag::new();
+static OPT_SKIP_UNTOUCHED_LISTS: LiveFlag = LiveFlag::new();
 
 #[inline]
 pub fn fast_heap_tables() -> bool {
@@ -167,6 +168,15 @@ pub fn reflex_sleep() -> bool {
 
 pub fn set_reflex_sleep(on: bool) {
     REFLEX_SLEEP.set(on);
+}
+
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    OPT_SKIP_UNTOUCHED_LISTS.get(
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        true,
+        "skip submitting untouched title command lists",
+    )
 }
 
 #[cfg(test)]
