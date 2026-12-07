@@ -254,7 +254,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
         }
         let bad = |plan: &mut Plan| not_a_value(plan, &name, &l.value);
         match l.section.as_str() {
-            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == l.key) {
+            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == larp_game::settings::renamed_key(&l.key).unwrap_or(&l.key)) {
                 None => plan.ignored.push(name),
                 Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
                     Some(pick) => plan.settings.push((i, pick)),
@@ -353,9 +353,17 @@ impl Outcome {
 
 /// Whether a start option's change waits for the next start: not the input
 /// mode (switched live; only button icons wait), not the display mode (set at
-/// once, as Alt+Enter does), and not the panels' (read at their next painting).
+/// once, as Alt+Enter does), not the panels' (read at their next painting),
+/// and not live DualSense controls (`ds_trigger_strength`, `ds_lightbar`,
+/// `haptics_gain`, or `ds_haptics` while the mixer hook is active).
 fn start_needs_restart(key: &str) -> bool {
-    !matches!(key, "controls" | "display_mode") && !key.starts_with("panel_")
+    start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
+}
+
+fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
+    !matches!(key, "controls" | "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+        && !key.starts_with("panel_")
+        && !(key == "ds_haptics" && haptics_live)
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
@@ -792,6 +800,15 @@ mod tests {
     }
 
     #[test]
+    fn an_export_with_an_old_key_still_imports() {
+        let text = "[larp-settings]\nversion = 1\n[settings]\ntex_lod_scale_global = 0.75\n";
+        let plan = plan(&parse(text).unwrap());
+        assert_eq!(plan.settings.len(), 1);
+        assert_eq!(SETTINGS[plan.settings[0].0].key, "texture_distance_all");
+        assert!(plan.ignored.is_empty());
+    }
+
+    #[test]
     fn unknown_keys_are_ignored_and_invalid_values_are_skipped() {
         let text = "[larp-settings]\nversion = 1\n[settings]\nno_such_option = 3\ngamma = banana\nupscaler = default\n\
                     [menu]\nsee = 33\nstyle = sideways\nfuture_thing = 1\n[controls]\nsensitivity = 99\nmove_up = NotAKey\n\
@@ -924,9 +941,14 @@ mod tests {
     fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
         assert!(!start_needs_restart("controls"));
         assert!(!start_needs_restart("display_mode"));
+        assert!(!start_needs_restart("ds_trigger_strength"));
         assert!(!start_needs_restart("panel_shown"));
         assert!(!start_needs_restart("panel_anything"));
         assert!(start_needs_restart("prompts"));
+        assert!(!start_needs_restart("ds_lightbar"));
+        assert!(!start_needs_restart("haptics_gain"));
+        assert!(!start_needs_restart_with_haptics("ds_haptics", true));
+        assert!(start_needs_restart_with_haptics("ds_haptics", false));
         assert!(start_needs_restart("advisor"));
     }
 
