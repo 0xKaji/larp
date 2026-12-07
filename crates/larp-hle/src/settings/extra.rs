@@ -69,6 +69,51 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_DS_TRIGGERS"),
     },
+    Start {
+        key: "ds_trigger_strength",
+        store: Store::Menu,
+        values: &[
+            ("strong", "look.intensity.strong"),
+            ("medium", "look.intensity.medium"),
+            ("weak", "look.intensity.weak"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Start {
+        key: "ds_lightbar",
+        store: Store::Menu,
+        values: &[
+            ("dynamic", "look.lightbar.dynamic"),
+            ("off", "menu.choice.off"),
+            ("blue", "look.lightbar.blue"),
+            ("red", "look.lightbar.red"),
+            ("amber", "look.lightbar.amber"),
+            ("magenta", "look.lightbar.magenta"),
+            ("white", "look.lightbar.white"),
+        ],
+        first: Some("LARP_DS_LIGHTBAR"),
+    },
+    Start {
+        key: "ds_haptics",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_HAPTICS"),
+    },
+    Start {
+        key: "haptics_gain",
+        store: Store::Menu,
+        values: &[
+            ("8", "+8 dB"),
+            ("0", "0 dB"),
+            ("4", "+4 dB"),
+            ("6", "+6 dB"),
+            ("10", "+10 dB"),
+            ("12", "+12 dB"),
+            ("14", "+14 dB"),
+        ],
+        first: Some("LARP_HAPTICS_GAIN_DB"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
@@ -296,7 +341,55 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
+    if o.key == "ds_trigger_strength" {
+        crate::modules::gameinput::set_dualsense_trigger_intensity(value);
+        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_lightbar" {
+        crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
+        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_haptics" {
+        let now = crate::modules::gameinput::set_dualsense_haptics(value);
+        println!(
+            "settings       menu: ds_haptics -> {}{}",
+            name(o.values[to].1),
+            if now { "" } else { " at the next start" }
+        );
+        return;
+    }
+    if o.key == "haptics_gain" {
+        if let Ok(db) = value.parse::<f32>() {
+            crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
+        }
+        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+}
+
+/// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
+/// mode is kept as the menu's row keeps it, so the row shows what is on the
+/// screen and the next start opens in it. Nothing is kept while the
+/// environment or the command line fixes the option, as it goes first at the
+/// next start anyway.
+pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
+    let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
+        return;
+    };
+    if fixed(i) {
+        return;
+    }
+    let o = &STARTS[i];
+    let wanted = if borderless { "borderless" } else { "windowed" };
+    let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
+    if current(s, i) == to {
+        return;
+    }
+    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
+    println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
 const GRAPHICS_PRESET_CHOICES: &[(&str, &str)] = &[
@@ -318,7 +411,7 @@ const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
 /// simulation, and BVH/RT shadow submission work while preserving
 /// resolution, upscaling, texture detail, and core lighting.
 const CPU_BOOST_SETTINGS: &[(&str, &str)] = &[
-    ("lod_scale", "0.5"),
+    ("object_detail_distance", "0.5"),
     ("small_cull_threshold", "2"),
     ("grass_lod", "0.5"),
     ("vehicle_hd_count", "2"),
@@ -347,7 +440,7 @@ const CPU_BOOST_SETTINGS: &[(&str, &str)] = &[
 const LOW_SETTINGS: &[(&str, &str)] = &[
     ("upscaler_mode", "performance"),
     ("texture_detail", "1 level down"),
-    ("lod_scale", "0.5"),
+    ("object_detail_distance", "0.5"),
     ("small_cull_threshold", "2"),
     ("grass_lod", "0.25"),
     ("vehicle_hd_count", "1"),
@@ -399,16 +492,16 @@ const LOW_SETTINGS: &[(&str, &str)] = &[
     ("volumetrics_lighting_quality", "low"),
     ("volumetrics_raymarch_resolution_unclamped", "off"),
     ("texture_streaming_quality", "low"),
-    ("max_tex_upgrades_per_frame", "2"),
-    ("decoration_resolution_shift", "2"),
-    ("ped_max_texture_quality", "low"),
-    ("ped_prop_max_texture_quality", "low"),
-    ("vehicle_max_texture_quality", "low"),
-    ("weapon_max_texture_quality", "low"),
+    ("texture_upgrades_a_frame", "2"),
+    ("decoration_texture_shift", "2"),
+    ("people_texture_limit", "low"),
+    ("people_props_texture_limit", "low"),
+    ("vehicle_texture_limit", "low"),
+    ("weapon_texture_limit", "low"),
 ];
 
 const MEDIUM_SETTINGS: &[(&str, &str)] = &[
-    ("lod_scale", "0.75"),
+    ("object_detail_distance", "0.75"),
     ("small_cull_threshold", "1"),
     ("grass_lod", "0.75"),
     ("vehicle_hd_count", "2"),
@@ -460,16 +553,16 @@ const MEDIUM_SETTINGS: &[(&str, &str)] = &[
     ("volumetrics_lighting_quality", "medium"),
     ("volumetrics_raymarch_resolution_unclamped", "off"),
     ("texture_streaming_quality", "medium"),
-    ("max_tex_upgrades_per_frame", "5"),
-    ("decoration_resolution_shift", "1"),
-    ("ped_max_texture_quality", "medium"),
-    ("ped_prop_max_texture_quality", "medium"),
-    ("vehicle_max_texture_quality", "medium"),
-    ("weapon_max_texture_quality", "medium"),
+    ("texture_upgrades_a_frame", "5"),
+    ("decoration_texture_shift", "1"),
+    ("people_texture_limit", "medium"),
+    ("people_props_texture_limit", "medium"),
+    ("vehicle_texture_limit", "medium"),
+    ("weapon_texture_limit", "medium"),
 ];
 
 const HIGH_SETTINGS: &[(&str, &str)] = &[
-    ("lod_scale", "1"),
+    ("object_detail_distance", "1"),
     ("small_cull_threshold", "1"),
     ("grass_lod", "1"),
     ("vehicle_hd_count", "4"),
@@ -521,16 +614,16 @@ const HIGH_SETTINGS: &[(&str, &str)] = &[
     ("volumetrics_lighting_quality", "high"),
     ("volumetrics_raymarch_resolution_unclamped", "off"),
     ("texture_streaming_quality", "high"),
-    ("max_tex_upgrades_per_frame", "10"),
-    ("decoration_resolution_shift", "0"),
-    ("ped_max_texture_quality", "high"),
-    ("ped_prop_max_texture_quality", "high"),
-    ("vehicle_max_texture_quality", "high"),
-    ("weapon_max_texture_quality", "high"),
+    ("texture_upgrades_a_frame", "10"),
+    ("decoration_texture_shift", "0"),
+    ("people_texture_limit", "high"),
+    ("people_props_texture_limit", "high"),
+    ("vehicle_texture_limit", "high"),
+    ("weapon_texture_limit", "high"),
 ];
 
 const ULTRA_SETTINGS: &[(&str, &str)] = &[
-    ("lod_scale", "1"),
+    ("object_detail_distance", "1"),
     ("small_cull_threshold", "1"),
     ("grass_lod", "1"),
     ("vehicle_hd_count", "4"),
@@ -582,12 +675,12 @@ const ULTRA_SETTINGS: &[(&str, &str)] = &[
     ("volumetrics_lighting_quality", "ultra"),
     ("volumetrics_raymarch_resolution_unclamped", "off"),
     ("texture_streaming_quality", "ultra"),
-    ("max_tex_upgrades_per_frame", "10"),
-    ("decoration_resolution_shift", "0"),
-    ("ped_max_texture_quality", "ultra"),
-    ("ped_prop_max_texture_quality", "ultra"),
-    ("vehicle_max_texture_quality", "ultra"),
-    ("weapon_max_texture_quality", "ultra"),
+    ("texture_upgrades_a_frame", "10"),
+    ("decoration_texture_shift", "0"),
+    ("people_texture_limit", "ultra"),
+    ("people_props_texture_limit", "ultra"),
+    ("vehicle_texture_limit", "ultra"),
+    ("weapon_texture_limit", "ultra"),
 ];
 
 const GRAPHICS_PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
@@ -974,6 +1067,42 @@ mod tests {
         }
     }
 
+    /// Alt+Enter keeps the mode it switched to in the menu's file, the way
+    /// the menu's row does: borderless written, windowed (the default) taken
+    /// out, and a switch to what is already kept writes nothing.
+    #[test]
+    fn alt_enter_keeps_the_display_mode_for_the_next_start() {
+        if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
+            return; // LARP_DISPLAY_MODE set where the tests run: the option is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("larp-extra-alt-enter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let kept = |s: &State| menu::value(s, "display_mode");
+        alt_enter_switched(&mut s, true);
+        let after_on = kept(&s);
+        let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        alt_enter_switched(&mut s, true);
+        let after_again = kept(&s);
+        alt_enter_switched(&mut s, false);
+        let after_off = kept(&s);
+        let file_off = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after_on.as_deref(), Some("borderless"));
+        assert!(file_on.contains("display_mode = borderless"), "{file_on:?}");
+        assert_eq!(after_again.as_deref(), Some("borderless"));
+        assert_eq!(after_off, None);
+        assert!(!file_off.contains("display_mode"), "{file_off:?}");
+    }
+
     #[test]
     fn every_start_option_has_a_default_first_and_distinct_values() {
         for o in STARTS {
@@ -1066,7 +1195,7 @@ mod tests {
                         );
                         assert!(num >= 1.0, "preset {id}: texture_detail {value} must stay at or below full");
                     }
-                    "lod_scale" | "grass_lod" => {
+                    "object_detail_distance" | "grass_lod" => {
                         assert!(num <= 1.0, "preset {id}: {key}={value} exceeds console default 1.0");
                     }
                     "small_cull_threshold" => {
@@ -1090,11 +1219,11 @@ mod tests {
                     "volumetrics_raymarch_resolution_unclamped" => {
                         assert_eq!(num, 0.0, "preset {id}: volumetrics_raymarch_resolution_unclamped must stay off");
                     }
-                    "max_tex_upgrades_per_frame" => {
-                        assert!(num <= 10.0, "preset {id}: max_tex_upgrades_per_frame={value} exceeds console cap 10");
+                    "texture_upgrades_a_frame" => {
+                        assert!(num <= 10.0, "preset {id}: texture_upgrades_a_frame={value} exceeds console cap 10");
                     }
-                    "decoration_resolution_shift" => {
-                        assert!(num >= 0.0, "preset {id}: decoration_resolution_shift={value} invalid");
+                    "decoration_texture_shift" => {
+                        assert!(num >= 0.0, "preset {id}: decoration_texture_shift={value} invalid");
                     }
                     "directional_screen_space_shadow_quality" | "world_height_shadow_quality" => {
                         assert!(num <= 3.0, "preset {id}: {key}={value} exceeds max tier 3");
@@ -1112,7 +1241,7 @@ mod tests {
                 .any(|&(k, _)| matches!(k, "upscaler_mode" | "texture_detail" | "resolution")),
             "cpu_boost must leave resolution, upscaler, and texture detail untouched"
         );
-        // Tiered progression: Low <= Medium <= High <= Ultra (with small_cull_threshold / decoration_resolution_shift inverted).
+        // Tiered progression: Low <= Medium <= High <= Ultra (with small_cull_threshold / decoration_texture_shift inverted).
         for &(key, low_val) in LOW_SETTINGS {
             if matches!(key, "upscaler_mode" | "texture_detail") {
                 continue;
@@ -1126,7 +1255,7 @@ mod tests {
                 parsed_numeric(key, high_val),
                 parsed_numeric(key, ultra_val),
             );
-            if matches!(key, "small_cull_threshold" | "decoration_resolution_shift") {
+            if matches!(key, "small_cull_threshold" | "decoration_texture_shift") {
                 assert!(l >= m && m >= h && h >= u, "{key} tier order broken: {l}, {m}, {h}, {u}");
             } else {
                 assert!(l <= m && m <= h && h <= u, "{key} tier order broken: {l}, {m}, {h}, {u}");
@@ -1140,7 +1269,7 @@ mod tests {
         let upscaler_idx = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
         let tex_idx = s.opts.iter().position(|o| o.def.key == "texture_detail").unwrap();
         let gi_idx = s.opts.iter().position(|o| o.def.key == "global_illumination_quality").unwrap();
-        let lod_idx = s.opts.iter().position(|o| o.def.key == "lod_scale").unwrap();
+        let lod_idx = s.opts.iter().position(|o| o.def.key == "object_detail_distance").unwrap();
         let water_x_idx = s.opts.iter().position(|o| o.def.key == "water_reflection_res_x").unwrap();
 
         let quality_pick = super::super::parse(s.opts[upscaler_idx].def, "quality").unwrap();
@@ -1158,7 +1287,7 @@ mod tests {
         assert_eq!(s.opts[tex_idx].text(s.opts[tex_idx].wanted), "2 levels down");
         assert_eq!(s.opts[gi_idx].wanted, initial_gi);
 
-        // Apply Low (index 3): changes upscaler_mode, GI, and lod_scale.
+        // Apply Low (index 3): changes upscaler_mode, GI, and object_detail_distance.
         apply_graphics_preset_index(&mut s, 3);
         assert_eq!(graphics_preset_current(&s), 3);
         assert_eq!(s.opts[upscaler_idx].text(s.opts[upscaler_idx].wanted), "performance");
@@ -1174,7 +1303,7 @@ mod tests {
         assert_eq!(s.opts[gi_idx].text(s.opts[gi_idx].wanted), "medium");
 
         // Switch to High (index 5) and Ultra (index 6): user's upscaler & textures remain untouched,
-        // and Ultra caps water_reflection_res_x at 1024 and lod_scale at 1.
+        // and Ultra caps water_reflection_res_x at 1024 and object_detail_distance at 1.
         apply_graphics_preset_index(&mut s, 5);
         assert_eq!(graphics_preset_current(&s), 5);
         assert_eq!(s.opts[upscaler_idx].wanted, quality_pick);
