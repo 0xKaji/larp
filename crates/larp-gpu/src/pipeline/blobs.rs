@@ -235,6 +235,8 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -751,6 +753,22 @@ fn writer_count(logical: usize) -> usize {
     (logical / 4).clamp(2, 4)
 }
 
+/// Routes a pipeline key deterministically to one writer shard.
+fn shard(name: &str, count: usize) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hasher);
+    (hasher.finish() as usize) % count
+}
+
+/// Clears the thread-local write buffer and caps retained capacity after large blobs.
+fn trim_write_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > (4 << 20) {
+        buf.shrink_to(1 << 20);
+    }
+}
+
 fn created_dirs() -> &'static RwLock<HashSet<PathBuf>> {
     CREATED_DIRS.get_or_init(|| RwLock::new(HashSet::new()))
 }
@@ -783,16 +801,13 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
 
 /// Sends `job` to the writer pool, started on first use; whether it went.
 fn send(job: Job) -> bool {
-    static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    static WRITER: OnceLock<Option<Vec<Mutex<Sender<Job>>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let jobs = Arc::new(Mutex::new(jobs));
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let count = writer_count(logical);
-        let mut started = 0usize;
+        let mut senders = Vec::with_capacity(count);
         for i in 0..count {
-            let jobs = Arc::clone(&jobs);
+            let (sender, jobs) = channel::<Job>();
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipeline-blobs-{i}"))
                 .spawn(move || {
@@ -802,39 +817,40 @@ fn send(job: Job) -> bool {
                         use windows::Win32::System::Threading::*;
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
-                    loop {
-                        let Ok(job) = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv() else {
-                            break;
-                        };
+                    for job in jobs {
                         match job {
                             Job::Entry { dir, pending, name, blob, replace } => {
                                 write(&dir, &name, &blob, replace);
                                 forget(&pending, &name, &blob);
                             }
                             Job::Created => {
-                                let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                                 save_created();
                                 say("a save of the list");
                             }
                         }
                     }
                 });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, worker = i, "pipeline blobs: writer thread not started");
-            } else {
-                started += 1;
+            match spawned {
+                Ok(_) => senders.push(Mutex::new(sender)),
+                Err(e) => {
+                    tracing::warn!(error = %e, worker = i, "pipeline blobs: writer thread not started");
+                }
             }
         }
-        if started > 0 {
-            Some(Mutex::new(sender))
-        } else {
+        if senders.is_empty() {
             tracing::warn!("pipeline blobs: no thread to write them, pipelines are not kept");
             None
+        } else {
+            Some(senders)
         }
     });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writer.as_ref().is_some_and(|senders| {
+        let index = match &job {
+            Job::Entry { name, .. } => shard(name, senders.len()),
+            Job::Created => 0,
+        };
+        senders[index].lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok()
+    })
 }
 
 /// Writes the entry named `name` (on a writer thread): to a unique temporary
@@ -874,9 +890,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             buf.extend_from_slice(&header(blob));
             buf.extend_from_slice(blob);
             let res = file.write_all(&buf);
-            if buf.capacity() > (4 << 20) {
-                buf.shrink_to(1 << 20);
-            }
+            trim_write_buf(&mut buf);
             res
         })?;
         drop(file);

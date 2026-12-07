@@ -331,7 +331,10 @@ fn parallel_writes_across_buckets_and_same_key_never_corrupt() {
     let entries_dir = store.entries.as_ref().unwrap().clone();
     let entries: Vec<(String, Vec<u8>)> = (0u8..64)
         .map(|i| {
-            let name = format!("{i:02x}{:030x}", i as u64 * 0x9e37_79b9_7f4a_7c15);
+            let name = format!(
+                "{i:02x}{:030x}",
+                (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            );
             let blob = vec![i.wrapping_mul(31).wrapping_add(7); 64 + usize::from(i) * 17];
             (name, blob)
         })
@@ -392,6 +395,96 @@ fn dir_cache_recovers_after_external_bucket_removal() {
         fs::read(path_of(&root, PSO)).unwrap(),
         [header(BLOB_B).as_slice(), BLOB_B].concat()
     );
+}
+
+#[test]
+fn key_sharding_is_deterministic_and_in_bounds() {
+    for count in 1..=4 {
+        let first = shard(PSO, count);
+        assert!(first < count);
+        assert_eq!(shard(PSO, count), first);
+        for i in 0u8..32 {
+            let key = format!(
+                "{i:02x}{:030x}",
+                (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            );
+            let idx = shard(&key, count);
+            assert!(idx < count);
+            assert_eq!(shard(&key, count), idx);
+        }
+    }
+}
+
+#[test]
+fn same_key_writes_preserve_fifo_order_and_end_flushes() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let entries_dir = store.entries.as_deref().unwrap();
+    let blob_a = vec![0x41u8; 64 * 1024];
+    let expected_b = [header(BLOB_B).as_slice(), BLOB_B].concat();
+    let mut keys = vec![PSO.to_owned()];
+    for i in 0u8..8 {
+        keys.push(format!(
+            "{i:02x}{:030x}",
+            (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ));
+    }
+
+    for key in &keys {
+        keep(&store, key, Arc::from(blob_a.as_slice()), false);
+        keep(&store, key, Arc::from(BLOB_B), true);
+    }
+    end();
+
+    for key in &keys {
+        assert_eq!(fs::read(path_of(entries_dir, key)).unwrap(), expected_b);
+    }
+}
+
+#[test]
+fn trim_write_buf_caps_retained_capacity_after_large_blob() {
+    let mut small = Vec::with_capacity(64 * 1024);
+    small.extend_from_slice(BLOB_A);
+    let small_cap = small.capacity();
+    trim_write_buf(&mut small);
+    assert!(small.is_empty());
+    assert_eq!(small.capacity(), small_cap);
+
+    let mut buf = Vec::new();
+    let large = vec![0x5Au8; (4 << 20) + 1024];
+    buf.reserve(HEADER + large.len());
+    buf.extend_from_slice(&header(&large));
+    buf.extend_from_slice(&large);
+    assert!(buf.capacity() > (4 << 20));
+
+    trim_write_buf(&mut buf);
+    assert!(buf.is_empty());
+    assert!(
+        buf.capacity() <= (1 << 20),
+        "retained capacity {} exceeded 1 MiB cap",
+        buf.capacity()
+    );
+}
+
+#[test]
+fn failed_rename_removes_temp_file() {
+    let scratch = Scratch::new();
+    let root = scratch.0.join("blobs-failed-rename");
+    let target = path_of(&root, PSO);
+    fs::create_dir_all(&target).unwrap();
+
+    write(&root, PSO, BLOB_A, true);
+
+    assert!(target.is_dir());
+    let bucket = target.parent().unwrap();
+    for entry in fs::read_dir(bucket).unwrap() {
+        let path = entry.unwrap().path();
+        assert_ne!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("tmp"),
+            "leftover temp file after failed write: {path:?}"
+        );
+    }
 }
 
 /// The only user of [`in_play`] among the tests, so no other test writes
