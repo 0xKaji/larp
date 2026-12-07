@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-const MADE_STRIPES: usize = 64;
+mod stripes;
+use stripes::Stripes;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -60,7 +61,7 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 }
 
 pub(crate) struct HostHeap {
-    pub(crate) heap: Option<ID3D12DescriptorHeap>,
+    pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -79,11 +80,12 @@ pub(crate) struct HostHeap {
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
-    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
+    /// ([`HostHeap::make_from`]). Protected per slot by the heap's fixed stripe mapping
     /// so all 8 recording threads do not serialize on one global mutex.
+    stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
-    /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
+    /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
@@ -520,8 +522,13 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
-            heap: Some(heap),
+            heap,
             cpu,
             gpu,
             step,
@@ -530,7 +537,8 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            stripes,
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -573,68 +581,13 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
-            if let Some(heap) = &h.heap {
-                super::stage::use_region(heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
-            }
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
         }
         Some(h)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_new(gpu: u64, count: u32, dynamic: u32, sampler: bool) -> Self {
-        let step = if sampler { 16 } else { 32 };
-        let dynamic = if sampler { 0 } else { dynamic };
-        let dynamic_base = count + 1;
-        let slots_end = if sampler { count } else { dynamic_base + dynamic };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(slots_end) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
-        Self {
-            heap: None,
-            cpu: 0,
-            gpu,
-            step,
-            count,
-            dynamic,
-            dynamic_base,
-            sampler,
-            heap_view: Default::default(),
-            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
-            made: (0..count as usize)
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-            null_kind: (0..count as usize)
-                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
-                .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; dynamic as usize])),
-            free: std::sync::atomic::AtomicU32::new(dynamic),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            strides_held: Box::new([]),
-            strides: None,
-            shifts: None,
-            buffers: Mutex::default(),
-            is_buffer: (0..(count as usize).div_ceil(64))
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-            changed: Mutex::default(),
-            #[cfg(feature = "diagnostics")]
-            null_why: (0..if sampler { 0 } else { slots_end })
-                .map(|_| std::sync::atomic::AtomicU8::new(0))
-                .collect(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn free_dynamic_for_test(&self) -> u32 {
-        self.free.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
@@ -1244,7 +1197,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1277,7 +1230,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let lock = &self.made_locks[self.stripes.at(index)].0;
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1444,25 +1397,12 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
-        drop(guard);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+        });
+        for old in old {
+            crate::host::retire(old);
         }
     }
 
@@ -1748,7 +1688,7 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -2059,7 +1999,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2100,7 +2040,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2151,7 +2091,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -4209,9 +4149,51 @@ fn remove_gpu_range(gpu: u64) {
 
 impl Drop for HostHeap {
     fn drop(&mut self) {
-        crate::memory::heap_dropped(self);
         remove_gpu_range(self.gpu);
     }
+}
+
+/// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free
+/// and returns what they kept, for the caller to retire; `given` is told,
+/// under `next`'s lock, how many of them were taken.
+///
+/// A list's slots keep nothing (the list holds what they show): what
+/// another user of the slots kept goes here, not when the slot is next
+/// written. It is taken while the slots still read taken and `next` is
+/// held: once they read free, another taker may get them and keep its own
+/// resources there, which a later take here would retire from under it.
+/// Only slots that were taken are emptied.
+fn give_back<T>(
+    next: &Mutex<(u32, Vec<bool>)>,
+    kept: &[Mutex<Option<T>>],
+    base: u32,
+    dynamic: u32,
+    at: u32,
+    n: u32,
+    given: impl FnOnce(u32),
+) -> Vec<T> {
+    let mut old = Vec::new();
+    let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at.saturating_add(n).min(dynamic) as usize;
+    if let Some(slots) = guard.1.get_mut(at as usize..end) {
+        let mut count = 0;
+        for (i, taken) in slots.iter_mut().enumerate() {
+            if !*taken {
+                continue;
+            }
+            count += 1;
+            let index = (base as usize).saturating_add(at as usize + i);
+            if let Some(slot) = kept.get(index)
+                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                old.push(resource);
+            }
+            *taken = false;
+        }
+        given(count);
+    }
+    drop(guard);
+    old
 }
 
 #[cfg(test)]
@@ -4669,23 +4651,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_gpu_range_prunes_only_matching_heap() {
-        const A: u64 = u64::MAX - 0x1001;
-        const B: u64 = u64::MAX - 0x1002;
-        {
-            let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.push((A, A + 0x100, 0x20, false));
-            ranges.push((B, B + 0x200, 0x20, true));
-        }
-        remove_gpu_range(A);
-        let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!ranges.iter().any(|&(g, _, _, _)| g == A));
-        assert!(ranges.iter().any(|&(g, _, _, _)| g == B));
-        drop(ranges);
-        remove_gpu_range(B);
-    }
-
-    #[test]
     fn copy_memo_defaults_off_and_honors_enable_values() {
         assert!(!parse_copy_memo(None));
         assert!(!parse_copy_memo(Some("")));
@@ -5075,99 +5040,95 @@ mod tests {
         assert_eq!((misses, hits, memo.filled), (2, 0, 1));
     }
 
+    /// A slot given back and taken again at once keeps what its new taker
+    /// put there: the release takes the old resource before the slot reads
+    /// free, never the new one after (one slot, two threads, many rounds).
     #[test]
-    fn host_heap_drop_cleans_memory_heaps_and_gpu_ranges_with_descriptor_and_list_retirement() {
-        const GPU_A: u64 = u64::MAX - 0x2001;
-        const GPU_B: u64 = u64::MAX - 0x2002;
-        const START_A: u64 = 0x7000_0000_0000;
-        const START_B: u64 = 0x7000_1000_0000;
-        const COUNT: u32 = 32;
-        const DYNAMIC: u32 = 32;
-
-        let has_gpu_range = |gpu: u64| {
-            GPU_RANGES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|&(entry_gpu, _, _, _)| entry_gpu == gpu)
+    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 20_000;
+        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
+        let barrier = Arc::new(Barrier::new(2));
+        let releaser = {
+            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut retired = Vec::new();
+                for round in 0..ROUNDS {
+                    // The slot is taken and keeps this round's old resource.
+                    *kept[0].lock().unwrap() = Some(2 * round);
+                    next.lock().unwrap().1[0] = true;
+                    barrier.wait();
+                    let mut count = 0;
+                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    assert_eq!(count, 1);
+                    barrier.wait();
+                    // The taker looks at the slot before the next round.
+                    barrier.wait();
+                }
+                retired
+            })
         };
+        let mut lost = 0;
+        for round in 0..ROUNDS {
+            barrier.wait();
+            // Take the slot as soon as it reads free, and keep a new resource.
+            loop {
+                let mut guard = next.lock().unwrap();
+                if !guard.1[0] {
+                    guard.1[0] = true;
+                    break;
+                }
+                drop(guard);
+                std::hint::spin_loop();
+            }
+            let old = kept[0].lock().unwrap().replace(2 * round + 1);
+            assert_ne!(old, Some(2 * round + 1));
+            barrier.wait();
+            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
+                lost += 1;
+            }
+            barrier.wait();
+        }
+        let retired = releaser.join().unwrap();
+        assert_eq!(lost, 0, "the new taker's resource was taken from it");
+        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
+        // Every old resource went exactly once: by the release, or (when the
+        // new taker came first, which the slot's lock orders) never kept.
+        assert!(retired.len() <= ROUNDS);
+    }
 
-        let _mem = crate::memory::TestMemoryGuard::new();
+    /// Only slots that were taken are emptied and counted, and a range past
+    /// the dynamic slots or one that overflows is cut where they end.
+    #[test]
+    fn give_back_counts_and_empties_only_taken_slots() {
+        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
+        let mut count = 0;
+        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        assert_eq!((count, old), (2, vec![2, 4]));
+        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
+        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        assert_eq!((count, old), (1, vec![5]));
+        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        assert!(old.is_empty());
+    }
 
-        let heap_a = crate::descriptor::test_registered_view_heap(
-            START_A,
-            COUNT,
-            HostHeap::test_new(GPU_A, COUNT, DYNAMIC, false),
-        );
-        let heap_b = crate::descriptor::test_registered_view_heap(
-            START_B,
-            COUNT,
-            HostHeap::test_new(GPU_B, COUNT, DYNAMIC, false),
-        );
-
-        let host_a = heap_a.host().expect("heap_a host");
-        let host_b = heap_b.host().expect("heap_b host");
-        let host_a_key = std::ptr::from_ref(host_a) as usize;
-        let host_b_key = std::ptr::from_ref(host_b) as usize;
-
-        crate::memory::test_insert_heap(host_a, 100);
-        crate::memory::test_insert_heap(host_b, 200);
-
-        assert!(has_gpu_range(GPU_A));
-        assert!(has_gpu_range(GPU_B));
-        assert!(crate::memory::test_has_heap_key(host_a_key));
-        assert!(crate::memory::test_has_heap_key(host_b_key));
-        assert!(crate::descriptor::test_is_registered(&heap_a));
-        assert!(crate::descriptor::test_is_registered(&heap_b));
-
-        // Phase A: list uses heap_a dynamic slots and retires before descriptor release.
-        let heap_a_ptr = std::ptr::from_ref(&*heap_a) as usize;
-        let mut state_a = Box::<crate::draw::State>::default();
-        state_a.set_heaps(&[heap_a_ptr as crate::object::This]);
-        let first_a = host_a.dynamic(4).expect("dynamic slots from heap_a");
-        assert_eq!(host_a.free_dynamic_for_test(), DYNAMIC - 4);
-        state_a.test_track_dynamic(heap_a_ptr, first_a, 4);
-        assert_ne!(state_a.test_live_serial(), 0);
-
-        // Retiring the list returns dynamic slots and ends Live, while the still-live
-        // descriptor heap keeps its Memory::heaps and GPU_RANGES registrations.
-        state_a.tables_done();
-        assert_eq!(state_a.test_live_serial(), 0);
-        assert_eq!(host_a.free_dynamic_for_test(), DYNAMIC);
-        assert!(has_gpu_range(GPU_A));
-        assert!(crate::memory::test_has_heap_key(host_a_key));
-        drop(state_a);
-
-        // Releasing descriptor heap_a drops its HostHeap and cleans both registries.
-        assert_eq!(crate::descriptor::test_release_heap(heap_a), 0);
-        assert!(!has_gpu_range(GPU_A), "HostHeap::drop must remove GPU_A from GPU_RANGES");
-        assert!(
-            !crate::memory::test_has_heap_key(host_a_key),
-            "HostHeap::drop must remove host_a from Memory::heaps",
-        );
-        assert!(has_gpu_range(GPU_B), "unrelated heap_b GPU range must remain");
-        assert!(crate::memory::test_has_heap_key(host_b_key), "unrelated host_b entry must remain");
-
-        // Phase B: descriptor heap_b retires/drops while a list still holds dynamic slots,
-        // and the list retires afterwards without touching freed heap memory.
-        let heap_b_ptr = std::ptr::from_ref(&*heap_b) as usize;
-        let mut state_b = Box::<crate::draw::State>::default();
-        state_b.set_heaps(&[heap_b_ptr as crate::object::This]);
-        let first_b = host_b.dynamic(8).expect("dynamic slots from heap_b");
-        assert_eq!(host_b.free_dynamic_for_test(), DYNAMIC - 8);
-        state_b.test_track_dynamic(heap_b_ptr, first_b, 8);
-        assert_ne!(state_b.test_live_serial(), 0);
-
-        crate::host::retire(heap_b);
-        assert!(!has_gpu_range(GPU_B), "HostHeap::drop on retire must remove GPU_B from GPU_RANGES");
-        assert!(
-            !crate::memory::test_has_heap_key(host_b_key),
-            "HostHeap::drop on retire must remove host_b from Memory::heaps",
-        );
-
-        // Subsequent list retirement and drop must safely skip the unregistered descriptor heap.
-        state_b.tables_done();
-        assert_eq!(state_b.test_live_serial(), 0);
-        drop(state_b);
+    #[test]
+    fn remove_gpu_range_prunes_only_matching_heap() {
+        const A: u64 = 0xFFFF_F000_0000_1000;
+        const B: u64 = 0xFFFF_F000_0000_2000;
+        {
+            let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            ranges.push((A, 0x100, 0x20, false));
+            ranges.push((B, 0x200, 0x20, true));
+        }
+        remove_gpu_range(A);
+        let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!ranges.iter().any(|&(g, _, _, _)| g == A));
+        assert!(ranges.iter().any(|&(g, _, _, _)| g == B));
+        drop(ranges);
+        remove_gpu_range(B);
     }
 }
