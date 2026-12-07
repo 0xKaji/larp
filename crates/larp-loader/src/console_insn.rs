@@ -1158,4 +1158,40 @@ mod tests {
         let last = rip_at(DECODED_SLOTS - 1);
         assert_eq!(cache.lookup(last, &RDPRU), Some(classify(&RDPRU, last)));
     }
+
+    #[test]
+    fn decoded_cache_excludes_replaced_and_unrecognized_and_regions_holds_capacity() {
+        let mut cache = DecodedCache::EMPTY;
+        let rip = 0x4000;
+        cache.insert(rip, &RDPRU, classify(&RDPRU, rip));
+        assert!(cache.lookup(rip, &RDPRU).is_some());
+
+        // Self-patched short jump (`Op::Replaced`) must not cache and clears stale entry.
+        let replaced = [0xeb, 0x02];
+        let replaced_decoded = classify(&replaced, rip);
+        assert_eq!(replaced_decoded.op, Some(Op::Replaced));
+        cache.insert(rip, &replaced, replaced_decoded);
+        assert_eq!(cache.lookup(rip, &replaced), None);
+        assert_eq!(cache.lookup(rip, &RDPRU), None);
+
+        // Unrecognized opcode (`ud2` -> `op: None`) must not cache and clears stale entry.
+        cache.insert(rip, &RDPRU, classify(&RDPRU, rip));
+        let ud2 = [0x0f, 0x0b];
+        let ud2_decoded = classify(&ud2, rip);
+        assert_eq!(ud2_decoded.op, None);
+        cache.insert(rip, &ud2, ud2_decoded);
+        assert_eq!(cache.lookup(rip, &ud2), None);
+        assert_eq!(cache.lookup(rip, &RDPRU), None);
+
+        // `Regions` retains all `REGION_SLOTS` concurrent regions without thrashing.
+        let mut regions = Regions::EMPTY;
+        for i in 0..REGION_SLOTS {
+            let start = 0x1_0000_0000 + (i as u64) * 0x10_0000;
+            regions.remember(start, start + 0x2000);
+        }
+        for i in 0..REGION_SLOTS {
+            let start = 0x1_0000_0000 + (i as u64) * 0x10_0000;
+            assert_eq!(regions.find(start + 0x100), Some(start + 0x2000));
+        }
+    }
 }
