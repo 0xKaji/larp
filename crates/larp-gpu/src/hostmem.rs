@@ -371,50 +371,60 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 /// How often the line is written.
 const EVERY: Duration = Duration::from_secs(30);
 
-/// When the line was last written, in milliseconds from [`START`]; whether
-/// the card's use was above its budget at the last look.
+/// When the line was last written, in milliseconds from [`START`] (0:
+/// never; a line is stored as 1 ms at the least); whether the card's use
+/// was above its budget at the last look; whether it passed the budget
+/// since the last line.
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
+static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`] at debug, and at info, in every build, when the card's use
-/// passes its budget: the moment a report from a small card needs it
-/// (which pool holds the memory), and release builds log at info at most.
+/// [`EVERY`] at debug, and at info, in every build, while the card's use
+/// is over its budget: at once when it passes it, then every [`EVERY`]
+/// while it stays over, which is what a report from a small card needs
+/// (which pool holds the memory, and which grows), and release builds log
+/// at info at most. The first line after a pass says so.
 ///
-/// Whether the use is over the budget is read from the figures
-/// `crate::cardmem` asks the system for once a frame anyway (no call into
-/// the system here); the system's two counts the line shows are asked only
-/// when it is written.
+/// The budget is `crate::cardmem`'s: the system's, or `--card-budget`'s
+/// where that is lower, so a large card is made to show the line as a
+/// small one would. Whether the use is over it is read from the figures
+/// `cardmem` asks the system for at most once a frame (no extra call into
+/// the system when the frame already looked); the system's two counts the
+/// line shows are asked only when it is written.
 pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
-    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.system);
-    let was_over = OVER.swap(over, Ordering::Relaxed);
-    let passed = over && !was_over;
-    if !wanted(passed, tracing::enabled!(tracing::Level::DEBUG), now, WRITTEN.load(Ordering::Relaxed)) {
+    let now = (start.elapsed().as_millis() as u64).max(1);
+    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
+    if over && !OVER.swap(over, Ordering::Relaxed) {
+        PASS_UNSAID.store(true, Ordering::Relaxed);
+    } else {
+        OVER.store(over, Ordering::Relaxed);
+    }
+    if !wanted(over, tracing::enabled!(tracing::Level::DEBUG), now, WRITTEN.load(Ordering::Relaxed)) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
+    let passed = PASS_UNSAID.swap(false, Ordering::Relaxed);
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    line(groups, passed);
+    line(groups, over, passed);
 }
 
 /// Whether [`second`] writes the line (`now` and `written`, the last
-/// line's time, in milliseconds; `written` 0 for none yet): with debug on,
-/// [`EVERY`] after the last; when the card's use has just passed its
-/// budget, at once, but not again within [`EVERY`] of the last line, so
-/// that a use going back and forth over the budget gives a line every
-/// [`EVERY`] at most.
-fn wanted(passed: bool, debug: bool, now: u64, written: u64) -> bool {
+/// line's time, in milliseconds; `written` 0 for none yet): every
+/// [`EVERY`] while the card's use is over its budget or debug is on, the
+/// first at once. A use going back and forth over the budget, or staying
+/// over it, gives a line every [`EVERY`].
+fn wanted(over: bool, debug: bool, now: u64, written: u64) -> bool {
     let due = written == 0 || now >= written + EVERY.as_millis() as u64;
-    (passed || debug) && due
+    (over || debug) && due
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -450,7 +460,13 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let text = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
-        if passed { ", as the card's use passes its budget" } else { "" },
+        if passed {
+            ", as the card's use passes its budget"
+        } else if over {
+            ", the card's use over its budget"
+        } else {
+            ""
+        },
         mb(card),
         list(Place::Card),
         mb(a.free[0]),
@@ -484,7 +500,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
-    if passed {
+    if over {
         tracing::info!("{text}");
     } else {
         tracing::debug!("{text}");
@@ -498,13 +514,13 @@ mod tests {
     const E: u64 = EVERY.as_millis() as u64;
 
     #[test]
-    fn passing_the_budget_is_written_without_debug() {
+    fn a_use_over_the_budget_is_written_without_debug() {
         assert!(wanted(true, false, 5_000, 0));
         assert!(wanted(true, false, 100_000, 100_000 - E));
     }
 
     #[test]
-    fn without_debug_or_a_pass_nothing_is_written() {
+    fn without_debug_or_a_use_over_the_budget_nothing_is_written() {
         assert!(!wanted(false, false, 100_000, 0));
         assert!(!wanted(false, false, 100_000, 1));
     }
@@ -521,5 +537,19 @@ mod tests {
         assert!(wanted(true, false, 10_000, 0));
         assert!(!wanted(true, false, 12_000, 10_000));
         assert!(wanted(true, false, 10_000 + E, 10_000));
+    }
+
+    #[test]
+    fn a_use_that_stays_over_the_budget_is_written_every_interval() {
+        // Over from 10 s, under at 11 s, over again at 12 s and from then on.
+        let mut written = 0;
+        let mut lines = Vec::new();
+        for (now, over) in [(10_000, true), (11_000, false)].into_iter().chain((12..=100).map(|s| (s * 1_000, true))) {
+            if wanted(over, false, now, written) {
+                written = now;
+                lines.push(now);
+            }
+        }
+        assert_eq!(lines, [10_000, 10_000 + E, 10_000 + 2 * E, 10_000 + 3 * E]);
     }
 }
