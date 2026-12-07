@@ -356,19 +356,29 @@ fn unaligned_blocks() -> bool {
     })
 }
 
-/// Shapes by description key, first level shown and whether the texture is
-/// a mip handle's (`crate::mips`); `None`: the layout library does not know
-/// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+/// Shapes by description key, first level shown, whether the texture is
+/// a mip handle's (`crate::mips`), and `unaligned_ok`; `None`: the layout
+/// library does not know the description.
+static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool, bool), Option<Arc<Shape>>>> =
+    Mutex::new(BTreeMap::new());
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
-        return s.clone();
-    }
     // unaligned_ok comes from the host device caps
-    let made = make_shape(key, first, handle, unaligned_blocks()).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
-    made
+    shape_with(key, first, handle, unaligned_blocks())
+}
+
+fn shape_with(
+    key: &[u32; 14],
+    first: u32,
+    handle: bool,
+    unaligned_ok: bool,
+) -> Option<Arc<Shape>> {
+    let entry = (*key, first, handle, unaligned_ok);
+    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).cloned() {
+        return s;
+    }
+    let made = make_shape(key, first, handle, unaligned_ok).map(Arc::new);
+    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).entry(entry).or_insert(made).clone()
 }
 
 /// Picks the host texture's base mip level (`base`) for a placement holding
@@ -5040,5 +5050,44 @@ mod tests {
         assert_eq!(fallback_12.levels, 4);
         let host_12 = crate::resource::placed_host_desc(&fallback_12.desc).unwrap();
         assert_eq!((host_12.Width, host_12.Height, host_12.MipLevels), (12, 12, 4));
+    }
+
+    #[test]
+    fn shape_with_pins_unaligned_ok_wiring_and_cache() {
+        const BC7_UNORM: u32 = 98;
+        let bc_key = desc_key_2d(256, 256, 9, BC7_UNORM);
+
+        let aligned = shape_with(&bc_key, 7, false, false).expect("256x256 BC7 shape (false)");
+        assert_eq!(aligned.levels(), (6, 7));
+        assert_eq!(aligned.levels, 3);
+        assert_eq!(aligned.size, 4096);
+        assert_eq!(aligned.len, 4096);
+        let aligned_host = crate::resource::placed_host_desc(&aligned.desc).unwrap();
+        assert_eq!((aligned_host.Width, aligned_host.Height, aligned_host.MipLevels), (4, 4, 3));
+        assert_eq!(crate::resource::placed_bytes(&aligned.desc), Some(4096));
+
+        let aligned_cached =
+            shape_with(&bc_key, 7, false, false).expect("cached shape_with (false)");
+        assert!(Arc::ptr_eq(&aligned, &aligned_cached));
+
+        let unaligned = shape_with(&bc_key, 7, false, true).expect("256x256 BC7 shape (true)");
+        assert_eq!(unaligned.levels(), (7, 7));
+        assert_eq!(unaligned.levels, 2);
+        assert_eq!(unaligned.size, 4096);
+        let unaligned_host = crate::resource::placed_host_desc(&unaligned.desc).unwrap();
+        assert_eq!(
+            (unaligned_host.Width, unaligned_host.Height, unaligned_host.MipLevels),
+            (2, 2, 2)
+        );
+        assert!(!Arc::ptr_eq(&aligned, &unaligned));
+
+        let handle_aligned =
+            shape_with(&bc_key, 7, true, false).expect("handle shape_with (false)");
+        let handle_unaligned =
+            shape_with(&bc_key, 7, true, true).expect("handle shape_with (true)");
+        assert_eq!(handle_aligned.levels(), (6, 7));
+        assert_eq!(handle_unaligned.levels(), (7, 7));
+        assert!(!Arc::ptr_eq(&aligned, &handle_aligned));
+        assert!(!Arc::ptr_eq(&handle_aligned, &handle_unaligned));
     }
 }
