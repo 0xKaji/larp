@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -1390,17 +1390,66 @@ unsafe impl Send for CachedRootSignature {}
 // SAFETY: as above.
 unsafe impl Sync for CachedRootSignature {}
 
+struct InFlight {
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let _done = self
+            .ready
+            .wait_while(done, |finished| !*finished)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+struct InFlightGuard<'a, V> {
+    cache: &'a RootSignatureCache<V>,
+    key: &'a RootSignatureKey,
+    flight: Arc<InFlight>,
+}
+
+impl<V> Drop for InFlightGuard<'_, V> {
+    fn drop(&mut self) {
+        {
+            let mut inflight = self.cache.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if inflight
+                .get(self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+            {
+                inflight.remove(self.key);
+            }
+        }
+        {
+            let mut done = self.flight.done.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+        }
+        self.flight.ready.notify_all();
+    }
+}
+
 /// Per-`Host` cache of host D3D12 root signatures and their serialized blobs.
 /// Storing this on `Host` ties all cached `ID3D12RootSignature` COM lifetimes
 /// to `Host` / `ID3D12Device`.
 pub(crate) struct RootSignatureCache<V = CachedRootSignature> {
     entries: RwLock<HashMap<RootSignatureKey, Arc<V>>>,
+    inflight: Mutex<HashMap<RootSignatureKey, Arc<InFlight>>>,
 }
 
 impl<V> Default for RootSignatureCache<V> {
     fn default() -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -1420,9 +1469,53 @@ impl<V> RootSignatureCache<V> {
             return Ok(Arc::clone(hit));
         }
 
-        let created = Arc::new(build(&key)?);
-        let mut write = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        Ok(Arc::clone(write.entry(key).or_insert(created)))
+        loop {
+            let flight = {
+                let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = inflight.get(&key) {
+                    Err(Arc::clone(existing))
+                } else if let Some(hit) = self
+                    .entries
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                {
+                    return Ok(Arc::clone(hit));
+                } else {
+                    let flight = Arc::new(InFlight::new());
+                    inflight.insert(key.clone(), Arc::clone(&flight));
+                    Ok(flight)
+                }
+            };
+
+            match flight {
+                Err(existing) => {
+                    existing.wait();
+                    if let Some(hit) = self
+                        .entries
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                    {
+                        return Ok(Arc::clone(hit));
+                    }
+                }
+                Ok(flight) => {
+                    let _guard = InFlightGuard {
+                        cache: self,
+                        key: &key,
+                        flight,
+                    };
+                    let created = Arc::new(build(&key)?);
+                    let entry = {
+                        let mut write = self.entries.write().unwrap_or_else(|e| e.into_inner());
+                        Arc::clone(write.entry(key.clone()).or_insert(created))
+                    };
+                    drop(_guard);
+                    return Ok(entry);
+                }
+            }
+        }
     }
 }
 
@@ -1562,16 +1655,26 @@ fn cached_root_signature(
     })
 }
 
-fn serialize_root_signature_blob(
-    params: &[D3D12_ROOT_PARAMETER1],
-    samplers: &[D3D12_STATIC_SAMPLER_DESC],
-    compute: bool,
-) -> windows::core::Result<ID3DBlob> {
+fn root_signature_flags(compute: bool, directly_indexed: bool) -> D3D12_ROOT_SIGNATURE_FLAGS {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    if directly_indexed {
+        input
+            | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+    } else {
+        input
+    }
+}
+
+fn serialize_root_signature_blob(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<ID3DBlob> {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1580,9 +1683,7 @@ fn serialize_root_signature_blob(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
@@ -1608,17 +1709,30 @@ fn serialize_root_signature_blob(
     }
 }
 
-fn serialize_root_signature(
+#[cfg(test)]
+fn serialize_root_signature_with_flags(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
-    compute: bool,
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<Arc<[u8]>> {
-    let blob = serialize_root_signature_blob(params, samplers, compute)?;
+    let blob = serialize_root_signature_blob(params, samplers, flags)?;
     // SAFETY: `blob` stays alive across the slice copy.
     let bytes = unsafe {
         std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
     };
     Ok(Arc::from(bytes))
+}
+
+fn named_root_blob(serialized: &[u8], places: &[u8]) -> Arc<[u8]> {
+    if places.is_empty() {
+        Arc::from(serialized)
+    } else {
+        // Only names the cached blobs from here on.
+        let mut named = Vec::with_capacity(serialized.len() + places.len());
+        named.extend_from_slice(serialized);
+        named.extend_from_slice(places);
+        Arc::from(named)
+    }
 }
 
 fn root_signature(
@@ -1628,7 +1742,11 @@ fn root_signature(
     compute: bool,
     places: &[u8],
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
-    let serialized = serialize_root_signature_blob(params, samplers, compute)?;
+    let serialized = serialize_root_signature_blob(
+        params,
+        samplers,
+        root_signature_flags(compute, true),
+    )?;
     // SAFETY: `serialized` stays alive across `CreateRootSignature` and slice copy.
     let bytes = unsafe {
         std::slice::from_raw_parts(
@@ -1638,15 +1756,7 @@ fn root_signature(
     };
     // SAFETY: `bytes` holds valid serialized root signature bytes.
     let root = unsafe { device.CreateRootSignature(0, bytes)? };
-    let blob = if places.is_empty() {
-        Arc::from(bytes)
-    } else {
-        // Only names the cached blobs from here on.
-        let mut named = Vec::with_capacity(bytes.len() + places.len());
-        named.extend_from_slice(bytes);
-        named.extend_from_slice(places);
-        Arc::from(named)
-    };
+    let blob = named_root_blob(bytes, places);
     Ok((root, blob))
 }
 
@@ -1690,10 +1800,10 @@ mod root_signature_cache_tests {
         }
     }
 
-    fn legacy_serialize_root_signature(
+    fn with_legacy_root_signature_descs<R>(
         stages: &[(&larp_shader::emit::HostShader, D3D12_SHADER_VISIBILITY)],
-        compute: bool,
-    ) -> windows::core::Result<Arc<[u8]>> {
+        f: impl FnOnce(&[D3D12_ROOT_PARAMETER1], &[D3D12_STATIC_SAMPLER_DESC]) -> R,
+    ) -> R {
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
@@ -1785,10 +1895,67 @@ mod root_signature_cache_tests {
                 });
             }
         }
-        let blob = serialize_root_signature(&params, &samplers, compute)?;
+        let out = f(&params, &samplers);
         drop(params);
         drop(ranges);
-        Ok(blob)
+        out
+    }
+
+    fn assert_root_signature_descs_eq(
+        a_params: &[D3D12_ROOT_PARAMETER1],
+        a_samplers: &[D3D12_STATIC_SAMPLER_DESC],
+        b_params: &[D3D12_ROOT_PARAMETER1],
+        b_samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    ) {
+        assert_eq!(a_params.len(), b_params.len());
+        for (a, b) in a_params.iter().zip(b_params.iter()) {
+            assert_eq!(a.ParameterType.0, b.ParameterType.0);
+            assert_eq!(a.ShaderVisibility.0, b.ShaderVisibility.0);
+            // SAFETY: active union variant is determined by `ParameterType`.
+            unsafe {
+                if a.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
+                    let (ac, bc) = (a.Anonymous.Constants, b.Anonymous.Constants);
+                    assert_eq!(ac.ShaderRegister, bc.ShaderRegister);
+                    assert_eq!(ac.RegisterSpace, bc.RegisterSpace);
+                    assert_eq!(ac.Num32BitValues, bc.Num32BitValues);
+                } else if a.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                    let (at, bt) = (a.Anonymous.DescriptorTable, b.Anonymous.DescriptorTable);
+                    assert_eq!(at.NumDescriptorRanges, bt.NumDescriptorRanges);
+                    assert_eq!(at.NumDescriptorRanges, 1);
+                    let (ar, br) = (&*at.pDescriptorRanges, &*bt.pDescriptorRanges);
+                    assert_eq!(ar.RangeType.0, br.RangeType.0);
+                    assert_eq!(ar.NumDescriptors, br.NumDescriptors);
+                    assert_eq!(ar.BaseShaderRegister, br.BaseShaderRegister);
+                    assert_eq!(ar.RegisterSpace, br.RegisterSpace);
+                    assert_eq!(ar.Flags.0, br.Flags.0);
+                    assert_eq!(
+                        ar.OffsetInDescriptorsFromTableStart,
+                        br.OffsetInDescriptorsFromTableStart
+                    );
+                } else {
+                    let (ad, bd) = (a.Anonymous.Descriptor, b.Anonymous.Descriptor);
+                    assert_eq!(ad.ShaderRegister, bd.ShaderRegister);
+                    assert_eq!(ad.RegisterSpace, bd.RegisterSpace);
+                    assert_eq!(ad.Flags.0, bd.Flags.0);
+                }
+            }
+        }
+        assert_eq!(a_samplers.len(), b_samplers.len());
+        for (a, b) in a_samplers.iter().zip(b_samplers.iter()) {
+            assert_eq!(a.Filter.0, b.Filter.0);
+            assert_eq!(a.AddressU.0, b.AddressU.0);
+            assert_eq!(a.AddressV.0, b.AddressV.0);
+            assert_eq!(a.AddressW.0, b.AddressW.0);
+            assert_eq!(a.MipLODBias.to_bits(), b.MipLODBias.to_bits());
+            assert_eq!(a.MaxAnisotropy, b.MaxAnisotropy);
+            assert_eq!(a.ComparisonFunc.0, b.ComparisonFunc.0);
+            assert_eq!(a.BorderColor.0, b.BorderColor.0);
+            assert_eq!(a.MinLOD.to_bits(), b.MinLOD.to_bits());
+            assert_eq!(a.MaxLOD.to_bits(), b.MaxLOD.to_bits());
+            assert_eq!(a.ShaderRegister, b.ShaderRegister);
+            assert_eq!(a.RegisterSpace, b.RegisterSpace);
+            assert_eq!(a.ShaderVisibility.0, b.ShaderVisibility.0);
+        }
     }
 
     #[test]
@@ -1991,13 +2158,23 @@ mod root_signature_cache_tests {
         let compute_stages = [(&cs, D3D12_SHADER_VISIBILITY_ALL)];
         let minimal_stages = [(&minimal_vs, D3D12_SHADER_VISIBILITY_VERTEX)];
 
+        // Test executables lack Agility SDK (`D3D12SDKVersion`), so System32 `d3d12.dll`
+        // may reject the `*_HEAP_DIRECTLY_INDEXED` root signature flags (`0xc00`).
+        // Probe an empty root signature once so we exercise `0xc00` when supported and
+        // otherwise validate full descriptor/sampler serialization with baseline flags.
+        let directly_indexed = serialize_root_signature_with_flags(
+            &[],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+        )
+        .is_ok();
+
         for (stages, compute) in [
             (graphics_stages.as_slice(), false),
             (compute_stages.as_slice(), true),
             (minimal_stages.as_slice(), false),
         ] {
-            let legacy_blob = legacy_serialize_root_signature(stages, compute)
-                .expect("legacy root signature should serialize");
             let mut param_keys = Vec::new();
             let mut sampler_keys = Vec::new();
             let mut stage_bindings = Vec::new();
@@ -2023,10 +2200,40 @@ mod root_signature_cache_tests {
                 params: param_keys,
                 samplers: sampler_keys,
             };
-            let cached_blob = with_root_signature_descs(&key, |params, samplers| {
-                serialize_root_signature(params, samplers, key.compute)
-            })
-            .expect("cached root signature should serialize");
+            let prod_flags = root_signature_flags(key.compute, true);
+            assert!(prod_flags.contains(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED));
+            assert!(prod_flags.contains(D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
+            assert_eq!(
+                prod_flags.contains(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),
+                !key.compute
+            );
+            let flags = root_signature_flags(key.compute, directly_indexed);
+            let (legacy_blob, cached_blob) = with_legacy_root_signature_descs(
+                stages,
+                |legacy_params, legacy_samplers| {
+                    with_root_signature_descs(&key, |cached_params, cached_samplers| {
+                        assert_root_signature_descs_eq(
+                            legacy_params,
+                            legacy_samplers,
+                            cached_params,
+                            cached_samplers,
+                        );
+                        let legacy = serialize_root_signature_with_flags(
+                            legacy_params,
+                            legacy_samplers,
+                            flags,
+                        )
+                        .expect("legacy root signature should serialize");
+                        let cached = serialize_root_signature_with_flags(
+                            cached_params,
+                            cached_samplers,
+                            flags,
+                        )
+                        .expect("cached root signature should serialize");
+                        (legacy, cached)
+                    })
+                },
+            );
             assert!(!legacy_blob.is_empty());
             assert_eq!(&*legacy_blob, &*cached_blob);
         }
@@ -2042,6 +2249,241 @@ mod root_signature_cache_tests {
         let valid = shader_bytecode(&buf);
         assert_eq!(valid.pShaderBytecode, buf.as_ptr().cast());
         assert_eq!(valid.BytecodeLength, buf.len());
+    }
+
+    #[test]
+    fn named_root_blob_appends_sampler_places_without_changing_empty_case() {
+        let serialized = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        assert_eq!(&*named_root_blob(&serialized, &[]), &serialized);
+        let places = b"sampler places\x01\x00\x00\x00";
+        let combined = named_root_blob(&serialized, places);
+        assert_eq!(&combined[..serialized.len()], &serialized);
+        assert_eq!(&combined[serialized.len()..], places);
+    }
+
+    #[test]
+    fn root_signature_cache_coalesces_eight_concurrent_cold_misses() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        const WORKERS: usize = 8;
+        let cache = RootSignatureCache::<usize>::default();
+        let start = Barrier::new(WORKERS);
+        let calls = AtomicUsize::new(0);
+        let key = RootSignatureKey {
+            compute: true,
+            params: vec![RootParamKey::Constants {
+                shader_register: 0,
+                register_space: USER_DATA_SPACE,
+                num_32bit_values: 8,
+                visibility: D3D12_SHADER_VISIBILITY_ALL.0,
+            }],
+            samplers: Vec::new(),
+        };
+
+        let results: Vec<Arc<usize>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    let cache = &cache;
+                    let start = &start;
+                    let calls = &calls;
+                    let key = key.clone();
+                    scope.spawn(move || {
+                        start.wait();
+                        cache
+                            .get_or_insert_with(key, |_| {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(40));
+                                Ok::<_, std::convert::Infallible>(777)
+                            })
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for hit in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0], hit));
+        }
+        assert_eq!(*results[0], 777);
+        assert!(cache.inflight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn root_signature_cache_allows_different_keys_in_parallel() {
+        use std::time::Duration;
+
+        let cache = RootSignatureCache::<u32>::default();
+        let entered = (Mutex::new(0usize), Condvar::new());
+        let key_a = RootSignatureKey {
+            compute: false,
+            params: vec![RootParamKey::Constants {
+                shader_register: 0,
+                register_space: USER_DATA_SPACE,
+                num_32bit_values: 4,
+                visibility: D3D12_SHADER_VISIBILITY_VERTEX.0,
+            }],
+            samplers: Vec::new(),
+        };
+        let key_b = RootSignatureKey {
+            compute: true,
+            params: vec![RootParamKey::Constants {
+                shader_register: 0,
+                register_space: USER_DATA_SPACE,
+                num_32bit_values: 8,
+                visibility: D3D12_SHADER_VISIBILITY_ALL.0,
+            }],
+            samplers: Vec::new(),
+        };
+
+        std::thread::scope(|scope| {
+            for (key, val) in [(key_a, 1u32), (key_b, 2u32)] {
+                let cache = &cache;
+                let entered = &entered;
+                scope.spawn(move || {
+                    let got = cache
+                        .get_or_insert_with(key, |_| {
+                            let (count, ready) = entered;
+                            let mut guard = count.lock().unwrap();
+                            *guard += 1;
+                            ready.notify_all();
+                            let (_guard, timeout) = ready
+                                .wait_timeout_while(guard, Duration::from_secs(3), |n| *n < 2)
+                                .unwrap();
+                            assert!(
+                                !timeout.timed_out(),
+                                "distinct root signature keys were serialized"
+                            );
+                            Ok::<_, std::convert::Infallible>(val)
+                        })
+                        .unwrap();
+                    assert_eq!(*got, val);
+                });
+            }
+        });
+        assert!(cache.inflight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn root_signature_cache_cleans_up_on_error_and_panic_without_wedging_waiters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let cache = RootSignatureCache::<u32>::default();
+
+        // Error cleanup while another thread is waiting on the same key.
+        let err_key = RootSignatureKey {
+            compute: false,
+            params: vec![RootParamKey::Constants {
+                shader_register: 0,
+                register_space: USER_DATA_SPACE,
+                num_32bit_values: 2,
+                visibility: D3D12_SHADER_VISIBILITY_PIXEL.0,
+            }],
+            samplers: Vec::new(),
+        };
+        let err_started = (Mutex::new(false), Condvar::new());
+        let err_calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let t1 = scope.spawn(|| {
+                cache.get_or_insert_with(err_key.clone(), |_| {
+                    let (started, ready) = &err_started;
+                    *started.lock().unwrap() = true;
+                    ready.notify_all();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while cache
+                        .inflight
+                        .lock()
+                        .unwrap()
+                        .get(&err_key)
+                        .is_some_and(|f| Arc::strong_count(f) < 3)
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    if err_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err("simulated root signature build failure")
+                    } else {
+                        Ok(42)
+                    }
+                })
+            });
+            let t2 = scope.spawn(|| {
+                let (started, ready) = &err_started;
+                let guard = started.lock().unwrap();
+                let _guard = ready.wait_while(guard, |s| !*s).unwrap();
+                cache.get_or_insert_with(err_key.clone(), |_| {
+                    err_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, &'static str>(42)
+                })
+            });
+            assert!(t1.join().unwrap().is_err());
+            assert_eq!(*t2.join().unwrap().unwrap(), 42);
+        });
+        assert!(cache.inflight.lock().unwrap().is_empty());
+
+        // Panic cleanup while another thread is waiting on the same key.
+        let panic_key = RootSignatureKey {
+            compute: true,
+            params: vec![RootParamKey::Constants {
+                shader_register: 0,
+                register_space: USER_DATA_SPACE,
+                num_32bit_values: 6,
+                visibility: D3D12_SHADER_VISIBILITY_ALL.0,
+            }],
+            samplers: Vec::new(),
+        };
+        let panic_started = (Mutex::new(false), Condvar::new());
+        std::thread::scope(|scope| {
+            let t1 = scope.spawn(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = cache.get_or_insert_with(
+                        panic_key.clone(),
+                        |_| -> Result<u32, std::convert::Infallible> {
+                            let (started, ready) = &panic_started;
+                            *started.lock().unwrap() = true;
+                            ready.notify_all();
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while cache
+                                .inflight
+                                .lock()
+                                .unwrap()
+                                .get(&panic_key)
+                                .is_some_and(|f| Arc::strong_count(f) < 3)
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                            panic!("simulated panic in builder");
+                        },
+                    );
+                }))
+            });
+            let t2 = scope.spawn(|| {
+                let (started, ready) = &panic_started;
+                let guard = started.lock().unwrap();
+                let _guard = ready.wait_while(guard, |s| !*s).unwrap();
+                cache
+                    .get_or_insert_with(panic_key.clone(), |_| {
+                        Ok::<_, std::convert::Infallible>(99)
+                    })
+                    .unwrap()
+            });
+            assert!(t1.join().unwrap().is_err());
+            assert_eq!(*t2.join().unwrap(), 99);
+        });
+        assert!(cache.inflight.lock().unwrap().is_empty());
+        let cached = cache
+            .get_or_insert_with(panic_key, |_| -> Result<u32, std::convert::Infallible> {
+                panic!("should hit cached entry after waiter retry succeeded")
+            })
+            .unwrap();
+        assert_eq!(*cached, 99);
     }
 }
 
