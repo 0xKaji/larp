@@ -133,7 +133,21 @@ fn parse_bucket_entry_key(bucket: u8, rest: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// Parallel-scanned 256-bucket index of valid on-disk pipeline blob keys.
+/// Parallel-scanned 256-bucket **header/length-valid candidate index** of
+/// on-disk pipeline blob keys.
+///
+/// Startup scanning ([`DiskIndex::scan`]) inspects only each file's 32-byte
+/// [`HEADER`] (`TAG` magic + declared payload length matching `file_len - HEADER`),
+/// deliberately trading startup BLAKE3 hashing of every cached blob for fast
+/// 32-byte header checks.
+///
+/// Because payload bytes are not hashed during startup scan, a file whose header
+/// and length are intact but whose payload is corrupted is treated as
+/// candidate-present during warm-up skips ([`pass_over_if_on_disk`]). Actual
+/// payload integrity (`header[16..HEADER]`) is verified lazily when [`read`]
+/// loads the blob; on [`Found::Damaged`] or host refusal, [`pipeline_in`] evicts
+/// the key from `DiskIndex`, compiles without a cached blob as a fallback, and
+/// queues the repaired entry (re-inserting the key via [`write_indexed`]).
 struct DiskIndex([RwLock<HashSet<[u8; 16]>>; 256]);
 
 impl DiskIndex {
@@ -239,6 +253,9 @@ impl Store {
         Self { entries, index, pending: Arc::default() }
     }
 
+    /// Returns whether `name` is queued in memory or candidate-present on disk
+    /// (header/length-valid in [`DiskIndex`], without verifying payload BLAKE3
+    /// integrity until [`read`]).
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
@@ -529,8 +546,8 @@ fn header_matches_len(header: &[u8], file_len: u64) -> bool {
         && u64::from_le_bytes(header[8..16].try_into().unwrap_or_default()) == payload_len
 }
 
-/// Reads the header of `path` and validates [`TAG`] and the declared payload
-/// length against `file_len`.
+/// Reads the 32-byte header of `path` and validates [`TAG`] and the declared
+/// payload length against `file_len` without hashing the payload bytes.
 fn valid_blob_header(path: &Path, file_len: u64) -> bool {
     use std::io::Read;
     if file_len <= HEADER as u64 {
@@ -565,16 +582,21 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
-/// If the current thread is only warming blobs and `name` is already on disk or
-/// queued for the writer, records the pass-over and returns `true` so the
-/// caller can skip building PSO descriptions.
-pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
-    if WARMING.get().0 && store().is_some_and(|store| store.on_disk(name)) {
+fn pass_over_in(store: Option<&Store>, name: &str) -> bool {
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return true;
     }
     false
+}
+
+/// If the current thread is only warming blobs and `name` is candidate-present
+/// on disk (header/length-valid in [`DiskIndex`]) or queued for the writer,
+/// records the pass-over and returns `true` so the caller can skip building
+/// PSO descriptions.
+pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+    pass_over_in(store(), name)
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -766,9 +788,7 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
+    if kind != "compute" && pass_over_in(store, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);

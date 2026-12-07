@@ -522,6 +522,67 @@ fn warmup_compiles_and_repairs_blob_with_bad_tag_or_mismatched_length() {
     }
 }
 
+#[test]
+fn disk_index_treats_corrupt_payload_with_valid_header_as_candidate_until_read_evicts_and_repairs() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let initial = disk(&scratch.0, A);
+    let entries_dir = initial.entries.clone().unwrap();
+    drop(initial);
+
+    // Valid VICBLOB1 magic tag and matching declared payload length, with
+    // corrupted payload bytes so the header's 16-byte BLAKE3 checksum fails.
+    let mut corrupt_payload = [header(BLOB_A).as_slice(), BLOB_A].concat();
+    corrupt_payload[HEADER] ^= 0xff;
+    write_raw(&entries_dir, PSO, &corrupt_payload);
+
+    // Startup scan validates only the 32-byte header/length, so DiskIndex
+    // treats the key as candidate-present and warm-up skips initially.
+    let store = disk(&scratch.0, A);
+    let key = parse_hex_key(PSO).unwrap();
+    assert!(store.index.as_ref().unwrap().contains(&key));
+    assert!(store.on_disk(PSO));
+    let (passed, skipped) = unless_on_disk(true, || pass_over_in(Some(&store), PSO));
+    assert!(passed);
+    assert!(skipped);
+    assert!(driver.request(&store, BLOB_A, true));
+    driver.assert_calls(&[]);
+
+    // Actual read() verifies BLAKE3 and detects the corrupted payload.
+    assert!(matches!(read(&store, PSO), Found::Damaged));
+
+    // On Found::Damaged, pipeline_in never feeds corrupted bytes to the driver
+    // and evicts the bad key from DiskIndex even if fallback compilation fails.
+    let err = pipeline_in(
+        Some(&store),
+        PSO,
+        "graphics",
+        |cached| {
+            assert!(cached.is_none(), "corrupted payload must never reach driver");
+            Err(E_INVALIDARG.into())
+        },
+        |pso: &Arc<[u8]>| Ok(pso.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), E_INVALIDARG);
+    assert!(!store.index.as_ref().unwrap().contains(&key));
+    assert!(!store.on_disk(PSO));
+
+    // With the bad key evicted, warm-up no longer skips; fallback compiles and
+    // repairs the valid blob on disk.
+    assert!(!driver.request(&store, BLOB_A, true));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&store, BLOB_A);
+    drop(store);
+
+    let repaired = disk(&scratch.0, A);
+    assert!(repaired.on_disk(PSO));
+    assert!(driver.request(&repaired, BLOB_A, true));
+    driver.assert_calls(&[]);
+    assert!(!driver.request(&repaired, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}
+
 /// The only user of [`in_play`] among the tests, so no other test writes
 /// these counters.
 #[test]
