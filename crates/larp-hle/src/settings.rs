@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, PerfOpt, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -299,6 +299,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::PerfFlag(_) => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -316,6 +321,29 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
             None
         }
+    }
+}
+
+static HIGH_PRIORITY: AtomicBool = AtomicBool::new(false);
+
+fn high_priority() -> bool {
+    HIGH_PRIORITY.load(Ordering::Acquire)
+}
+
+fn set_high_priority(on: bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    };
+    let class = if on {
+        HIGH_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    HIGH_PRIORITY.store(on, Ordering::Release);
+    // SAFETY: GetCurrentProcess() returns the current process pseudo-handle and
+    // HIGH_PRIORITY_CLASS / NORMAL_PRIORITY_CLASS are safe non-realtime priority classes.
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), class);
     }
 }
 
@@ -342,6 +370,28 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::PerfFlag(opt) => {
+            let default_on = !matches!(
+                opt,
+                PerfOpt::TextureAtCache | PerfOpt::CopyMemo | PerfOpt::HighPriority
+            );
+            let on = value.map_or(default_on, |v| v >= 0.5);
+            match opt {
+                PerfOpt::FastHeapTables => larp_gpu::perf_flags::set_fast_heap_tables(on),
+                PerfOpt::CopyBatch => larp_gpu::perf_flags::set_opt_copy_batch(on),
+                PerfOpt::ViewMirror => larp_gpu::perf_flags::set_opt_view_mirror(on),
+                PerfOpt::ListReuse => larp_gpu::perf_flags::set_opt_list_reuse(on),
+                PerfOpt::ReleaseHeld => larp_gpu::perf_flags::set_opt_release_held(on),
+                PerfOpt::TextureAtCache => larp_gpu::perf_flags::set_texture_at_cache(on),
+                PerfOpt::CopyMemo => larp_gpu::perf_flags::set_copy_memo(on),
+                PerfOpt::ReflexSleep => larp_gpu::perf_flags::set_reflex_sleep(on),
+                PerfOpt::HighPriority => {
+                    if on || value.is_some() || high_priority() {
+                        set_high_priority(on);
+                    }
+                }
+            }
+        }
         Target::Language => {
             const LANG_TAGS: [&str; 10] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
@@ -395,7 +445,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language | Target::FirstPerson | Target::PerfFlag(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -816,7 +866,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => None,
+            | Target::Language
+            | Target::PerfFlag(_) => None,
         }
     }
 }
@@ -862,7 +913,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => {}
+            | Target::Language
+            | Target::PerfFlag(_) => {}
         }
     }
 }
@@ -1042,10 +1094,10 @@ fn thread() -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use larp_game::settings::{BLOCK_SIZE, PerfOpt, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
+        Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu, ours, parse, put, state,
     };
 
     #[test]
@@ -1162,5 +1214,20 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn perf_flag_live_toggle_updates_gpu_flags() {
+        assert!(larp_gpu::perf_flags::fast_heap_tables());
+        ours(Target::PerfFlag(PerfOpt::FastHeapTables), Some(0.0));
+        assert!(!larp_gpu::perf_flags::fast_heap_tables());
+        ours(Target::PerfFlag(PerfOpt::FastHeapTables), None);
+        assert!(larp_gpu::perf_flags::fast_heap_tables());
+
+        assert!(!larp_gpu::perf_flags::copy_memo());
+        ours(Target::PerfFlag(PerfOpt::CopyMemo), Some(1.0));
+        assert!(larp_gpu::perf_flags::copy_memo());
+        ours(Target::PerfFlag(PerfOpt::CopyMemo), None);
+        assert!(!larp_gpu::perf_flags::copy_memo());
     }
 }
