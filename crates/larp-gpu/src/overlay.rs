@@ -1015,6 +1015,22 @@ mod copy {
         blend: bool,
     }
 
+    /// Pops an idle pooled slot (`Arc::strong_count == 1`) whose capacity fits
+    /// `[need, max(2 * need, 64 KiB)]`, returning `None` when a fresh upload
+    /// buffer must be allocated.
+    pub(super) fn pop_reusable_slot<T>(
+        pool: &mut Vec<Arc<T>>,
+        need: u64,
+        capacity_of: impl Fn(&T) -> u64,
+    ) -> Option<Arc<T>> {
+        let max_fit = need.saturating_mul(2).max(64 * 1024);
+        let idx = pool.iter().position(|s| {
+            let cap = capacity_of(s);
+            Arc::strong_count(s) == 1 && cap >= need && cap <= max_fit
+        })?;
+        Some(pool.swap_remove(idx))
+    }
+
     impl Drawn {
         /// Acquires an upload slot of at least `need` bytes, reusing an idle
         /// pooled slot when available instead of calling `CreateCommittedResource`.
@@ -1024,13 +1040,8 @@ mod copy {
                     self.pool.push(old);
                 }
             }
-            let max_fit = need.saturating_mul(2).max(64 * 1024);
-            if let Some(idx) = self
-                .pool
-                .iter()
-                .position(|s| Arc::strong_count(s) == 1 && s.capacity >= need && s.capacity <= max_fit)
-            {
-                return Some(self.pool.swap_remove(idx));
+            if let Some(slot) = pop_reusable_slot(&mut self.pool, need, |s| s.capacity) {
+                return Some(slot);
             }
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, need)?;
             Some(Arc::new(UploadSlot { resource, data, capacity: need }))
@@ -1340,6 +1351,133 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn upload_pool_distinguishes_cold_allocations_from_steady_state_reuse() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+
+        struct MockSlot {
+            capacity: u64,
+        }
+
+        let need = 512 * 1024u64;
+        let mut current: Option<Arc<MockSlot>> = None;
+        let mut pool: Vec<Arc<MockSlot>> = Vec::new();
+        // Simulate a 2-frame in-flight GPU queue holding `Held(Arc<_>)` tokens
+        // (slot retired after 2 subsequent presents, so 3 cold slots cover
+        // 2 in-flight frames + 1 newly prepared frame).
+        let mut in_flight: VecDeque<Arc<MockSlot>> = VecDeque::new();
+        let mut cold_allocs = 0usize;
+        let mut steady_allocs = 0usize;
+
+        for refresh in 0..100usize {
+            if let Some(old) = current.take()
+                && pool.len() < 4
+            {
+                pool.push(old);
+            }
+            let slot = match super::copy::pop_reusable_slot(&mut pool, need, |s| s.capacity) {
+                Some(reused) => reused,
+                None => {
+                    if refresh < 3 {
+                        cold_allocs += 1;
+                    } else {
+                        steady_allocs += 1;
+                    }
+                    Arc::new(MockSlot { capacity: need })
+                }
+            };
+            in_flight.push_back(slot.clone());
+            current = Some(slot);
+            if in_flight.len() > 2 {
+                in_flight.pop_front();
+            }
+        }
+        assert_eq!(cold_allocs, 3, "cold pool needs 3 slots while 2 previous frames remain in flight");
+        assert_eq!(steady_allocs, 0, "steady-state refreshes must incur zero new allocations");
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run in --release with -- --ignored --nocapture"]
+    fn bench_squeeze_old_vs_new() {
+        fn old_squeeze_rgba(from: &[[u8; 4]], (w, h): (usize, usize), (nw, nh): (usize, usize)) -> Vec<[u8; 4]> {
+            fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+                let step = from as f32 / to as f32;
+                (0..to)
+                    .map(|i| {
+                        let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+                        (a.floor() as usize..(b.ceil() as usize).min(from))
+                            .filter_map(|j| {
+                                let w = ((j + 1) as f32).min(b) - (j as f32).max(a);
+                                (w > 0.0).then_some((j, w / step))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            }
+            let (xs, ys) = (weights(w, nw), weights(h, nh));
+            let mut across = vec![[0f32; 4]; nw * h];
+            for y in 0..h {
+                for (x, taps) in xs.iter().enumerate() {
+                    let mut sum = [0f32; 4];
+                    for &(j, wt) in taps {
+                        let p = from[y * w + j];
+                        for n in 0..4 {
+                            sum[n] += f32::from(p[n]) * wt;
+                        }
+                    }
+                    across[y * nw + x] = sum;
+                }
+            }
+            let mut pixels = vec![[0u8; 4]; nw * nh];
+            for (y, taps) in ys.iter().enumerate() {
+                for x in 0..nw {
+                    let mut sum = [0f32; 4];
+                    for &(j, wt) in taps {
+                        let p = across[j * nw + x];
+                        for n in 0..4 {
+                            sum[n] += p[n] * wt;
+                        }
+                    }
+                    pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+            pixels
+        }
+
+        let (w, h) = (640u32, 480u32);
+        let rgba: Vec<[u8; 4]> = (0..(w * h) as usize)
+            .map(|i| [(i * 13 % 256) as u8, (i * 37 % 256) as u8, (i * 71 % 256) as u8, (i * 19 % 256) as u8])
+            .collect();
+        let iters = 200usize;
+        for (label, fx, fy) in [
+            ("2D 640x480 -> 480x360", 0.75f32, 0.75f32),
+            ("X-only 640x480 -> 480x480", 0.75f32, 1.0f32),
+            ("Y-only 640x480 -> 640x360", 1.0f32, 0.75f32),
+        ] {
+            let nw = ((w as f32 * fx).round() as usize).clamp(1, w as usize);
+            let nh = ((h as f32 * fy).round() as usize).clamp(1, h as usize);
+            let old_inputs: Vec<Vec<[u8; 4]>> = (0..iters).map(|_| rgba.clone()).collect();
+            let t0 = std::time::Instant::now();
+            for buf in old_inputs {
+                let out = old_squeeze_rgba(std::hint::black_box(&buf), (w as usize, h as usize), (nw, nh));
+                std::hint::black_box(out[0]);
+            }
+            let old_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let new_inputs: Vec<super::Picture> = (0..iters)
+                .map(|_| super::Picture { width: w, height: h, pixels: Vec::new(), rgba: Some(rgba.clone()) })
+                .collect();
+            let t1 = std::time::Instant::now();
+            for pic in new_inputs {
+                let out = super::squeeze(std::hint::black_box(pic), fx, fy);
+                std::hint::black_box(out.rgba.as_ref().unwrap()[0]);
+            }
+            let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
         }
     }
 }
