@@ -494,16 +494,55 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
 }
 
 #[test]
-fn queue_budget_allows_oversized_empty_blob_rejects_when_full_and_recovers() {
+fn queue_budget_rejects_oversized_and_saturated_writes_and_recovers() {
     let budget = QueueBudget::new(1024);
-    assert!(budget.try_acquire(4096));
+    assert!(!budget.try_acquire(1025));
+    assert_eq!(budget.used(), 0);
+    assert!(!budget.try_acquire(4096));
+    assert_eq!(budget.used(), 0);
+    assert!(budget.try_acquire(1024));
     assert!(!budget.try_acquire(1));
-    budget.release(4096);
+    budget.release(1024);
+    assert_eq!(budget.used(), 0);
     assert!(budget.try_acquire(512));
     assert!(budget.try_acquire(512));
     assert!(!budget.try_acquire(1));
     budget.release(512);
     assert!(budget.try_acquire(256));
+}
+
+#[test]
+fn queue_budget_rejects_single_blob_over_max_queue_bytes_when_empty() {
+    let _serial = dropped_serial();
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let budget = Arc::new(QueueBudget::new(MAX_QUEUE_BYTES));
+    assert_eq!(budget.used(), 0);
+    assert!(budget.has_room());
+
+    assert!(!budget.try_acquire(MAX_QUEUE_BYTES + 1));
+    assert_eq!(budget.used(), 0);
+    assert!(budget.has_room());
+    assert!(BudgetRef::Shared(Arc::clone(&budget)).reserve(MAX_QUEUE_BYTES + 1).is_none());
+    assert_eq!(budget.used(), 0);
+
+    let before = COUNTS.dropped.load(Relaxed);
+    let oversized = blob(MAX_QUEUE_BYTES + 1);
+    assert!(!keep_with_budget(&store, &budget, PSO, oversized, false));
+    assert_eq!(COUNTS.dropped.load(Relaxed), before + 1);
+    assert_eq!(budget.used(), 0);
+    assert!(budget.has_room());
+    assert!(store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    assert!(!entry(&store).exists());
+
+    // Exact-limit acquisition still succeeds when the queue is empty.
+    assert!(budget.try_acquire(MAX_QUEUE_BYTES));
+    assert_eq!(budget.used(), MAX_QUEUE_BYTES);
+    assert!(!budget.has_room());
+    assert!(!budget.try_acquire(1));
+    budget.release(MAX_QUEUE_BYTES);
+    assert_eq!(budget.used(), 0);
+    assert!(budget.has_room());
 }
 
 fn dropped_serial() -> std::sync::MutexGuard<'static, ()> {
@@ -623,10 +662,9 @@ fn budget_has_room_tracks_limit_and_recovery() {
     budget.release(512);
     assert!(budget.has_room());
 
-    // An oversized empty-queue write also saturates `has_room` until drained.
-    assert!(budget.try_acquire(4096));
-    assert!(!budget.has_room());
-    budget.release(4096);
+    // Rejecting an oversized blob on an empty queue leaves `has_room` intact.
+    assert!(!budget.try_acquire(4096));
+    assert_eq!(budget.used(), 0);
     assert!(budget.has_room());
 }
 

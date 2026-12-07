@@ -816,17 +816,20 @@ impl QueueBudget {
         Self { limit, used: Mutex::new(0) }
     }
 
-    /// Reserves `bytes` unless queued writes already exceed `limit`.
+    /// Reserves `bytes` without blocking if queued writes remain within `limit`.
     ///
-    /// Allows one oversized blob when the queue is empty (`used == 0`) so
-    /// large pipelines still persist, and returns `false` without blocking
-    /// once saturated so pipeline creation never stalls on disk I/O.
+    /// Rejects `bytes > limit` even when `used == 0` so peak queued blob RAM
+    /// never overshoots `limit`, and returns `false` without blocking once
+    /// saturated so pipeline creation never stalls on disk I/O.
     fn try_acquire(&self, bytes: usize) -> bool {
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        if *used > 0 && used.saturating_add(bytes) > self.limit {
+        if bytes > self.limit {
             return false;
         }
-        *used = used.saturating_add(bytes);
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if *used > self.limit - bytes {
+            return false;
+        }
+        *used += bytes;
         true
     }
 
@@ -889,6 +892,11 @@ impl Drop for Reservation {
     }
 }
 
+/// Process-wide writer queue byte budget used by [`keep`].
+///
+/// Tests inject an isolated `Arc<QueueBudget>` via `keep_with_budget` instead
+/// of sharing this static so parallel tests never contend on or exhaust the
+/// global 64 MiB budget; preserve that injection seam across refactors.
 static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
 
 /// Whether the background writer queue byte budget is currently below the
