@@ -511,6 +511,8 @@ bool near_edge(bool inA_, int2 q, float zP)
     w = saturate(w * 64.0);
     if (w > 0.0)
     {
+        // PASS == 7 reads/writes normalized [0.0, 1.0] R10G10B10A2_UNORM PQ values directly (unlike PASS == 6's
+        // 0..255 internal buffers), so pq_decode/pq_encode stay in [0.0, 1.0] without 255x scaling.
         if (is_pq)
         {
             const float4 gen = outImg[p];
