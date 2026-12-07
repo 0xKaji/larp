@@ -84,7 +84,10 @@ fn records(kind: u32) -> bool {
 /// Bytes of `XMemAllocDefault` blocks not freed yet (outside 32-bit
 /// memory, which is a reservation above).
 static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// Bytes of physical pages allocated and not freed yet.
+/// Logical bytes of physical pages the title holds (`XMemAllocatePhysicalPages`
+/// minus `XMemFreePhysicalPages`), regardless of whether their `SEC_RESERVE`
+/// section slices have been host-committed (`commit`) yet or remain mapped
+/// after free.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The committed private bytes of `reservations`; a reservation found
@@ -188,8 +191,9 @@ fn forget_walked_out(recorded: &[(usize, Reservation)], walked: &BTreeMap<usize,
     }
 }
 
-/// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
-/// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
+/// The title's own memory in use: committed private bytes of its
+/// `XMemVirtualAlloc` reservations, its `XMemAllocDefault` blocks, and the
+/// logical bytes of physical pages it holds ([`PHYSICAL_BYTES`]). Walked
 /// again at most every 250 ms (the title asks often). When a walk is not
 /// complete ([`committed_private`]) the last complete figure stands, and is
 /// walked for again at the next asking; `None` before there is one.
@@ -215,9 +219,14 @@ fn title_used() -> Option<usize> {
     let Some(private) = private else {
         return last.map(|(_, used)| used);
     };
-    // `PHYSICAL_BYTES` counts every physical page the title holds, those of
-    // its alias pool too, which commit no memory of the process: so this
-    // can exceed the process' own committed figure.
+    // `PHYSICAL_BYTES` counts every physical page the title currently holds
+    // (`XMemAllocatePhysicalPages` minus `XMemFreePhysicalPages`), even when
+    // the underlying `SEC_RESERVE` section slices have not been `MEM_COMMIT`ted
+    // on the host yet (unmapped non-alias slices or untouched alias-pool
+    // pages) — unlike `XMemVirtualAlloc` reservations above, which count only
+    // `MEM_COMMIT`ted `MEM_PRIVATE` pages. Because reserved/unmapped physical
+    // pages commit no process memory until mapped (`commit`) or faulted,
+    // `title_used` can exceed the process's own `PagefileUsage` figure.
     let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
     *last = Some((Instant::now(), used));
     Some(used)
@@ -753,8 +762,8 @@ pub fn alias_pool_pages(count: usize) {
         }
         let at = r.ExceptionInformation[1];
         // Whether the page is the pool's is read from the host's own record
-        // of it, with no lock: the mapping table is held across a whole
-        // change of mapping, a wait for readers included, and a fault passed
+        // of it, with no lock: the mapping table is held across the change
+        // of mapping itself (after any wait for readers), and a fault passed
         // on while it is held is one no later handler serves: the process
         // dies. A reserved page of a mapped view, outside a change of
         // mapping, is a page of the pool:
@@ -1179,6 +1188,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 const FRAMES: usize = PAGE >> 12;
 
 /// Pages still mapped stay readable through their views until unmapped.
+/// Their logical count is subtracted from [`PHYSICAL_BYTES`] immediately,
+/// while any mapped backing `SEC_RESERVE` slice stays unavailable for reuse
+/// ([`Places::give`]) until every view mapping it unmaps.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
     if pages.is_null() {
         return 0;
@@ -1194,6 +1206,17 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         }
     }
     1
+}
+
+/// Checks whether the recomputed remapping range `now` stays inside `waited`
+/// after re-acquiring `PHYSICAL`. Returns `Ok(())` when contained, or `Err`
+/// with their union so the caller waits across both before retrying.
+fn settle(waited: (usize, usize), now: (usize, usize)) -> Result<(), (usize, usize)> {
+    if now.0 >= waited.0 && now.1 <= waited.1 {
+        Ok(())
+    } else {
+        Err((waited.0.min(now.0), waited.1.max(now.1)))
+    }
 }
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
@@ -1223,9 +1246,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     // `mapped_pages` do not stall behind a reader in place: compute the
     // range and whether it is shown already under the table, drop it, wait
     // for readers holding nothing, re-acquire the table and recompute the
-    // range, and proceed once it lies inside the range waited for (else
-    // retry over the union). The lock order is always the spans' wait
-    // before the table, never the table and then the wait.
+    // range, and proceed once [`settle`] reports it lies inside the range
+    // waited for (else retry over the union). The lock order is always the
+    // spans' wait before the table, never the table and then the wait.
     let range = |physical: &Physical| {
         let (from, to) = reach(physical, base, n * PAGE);
         if pages.is_null() { (from, to) } else { joins(physical, from, to) }
@@ -1241,10 +1264,10 @@ pub extern "system" fn XMemMapPhysicalPages(
                 return address;
             }
         }
-        let (mut from, mut to) = range(&lock);
+        let mut waited = range(&lock);
         drop(lock);
         loop {
-            let changing = larp_gpu::title_memory_remapping(from, to - from);
+            let changing = larp_gpu::title_memory_remapping(waited.0, waited.1 - waited.0);
             let lock = physical();
             if !pages.is_null() && n > 0 {
                 // SAFETY: the title passes `n` page numbers.
@@ -1256,12 +1279,13 @@ pub extern "system" fn XMemMapPhysicalPages(
                     return address;
                 }
             }
-            let (new_from, new_to) = range(&lock);
-            if new_from >= from && new_to <= to {
-                _changing = changing;
-                break lock;
+            match settle(waited, range(&lock)) {
+                Ok(()) => {
+                    _changing = changing;
+                    break lock;
+                }
+                Err(next) => waited = next,
             }
-            (from, to) = (from.min(new_from), to.max(new_to));
             drop(lock);
             drop(changing);
         }
@@ -1341,11 +1365,13 @@ fn count_change(n: usize, map: bool) {
 /// For the alias pool's layout on the host and its diagnostics line
 /// (`larp_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
 /// the physical page it shows, named by its section and its place there
-/// ([`Physical::slice`]: one place for each page, kept while the page
-/// lives). The views are what is mapped, so nothing more is kept for it.
-/// `false`, with nothing listed, while a mapping call holds the table: the
-/// askers hold locks of `larp_gpu`'s and do not wait for one (a mapping
-/// call waits for the title memory's readers under the table's lock).
+/// ([`Physical::slice`]: one place per live page, reclaimed once freed and
+/// all its views have unmapped). The views are what is mapped, so nothing more is kept for it.
+/// `false`, with nothing listed, while a mapping call holds `PHYSICAL`: the
+/// askers hold locks of `larp_gpu`'s and do not wait for `PHYSICAL`
+/// (`PHYSICAL` is dropped across `title_memory_remapping`'s wait for
+/// `title_memory_reading`, so `mapped_pages` only skips while an unmap/map
+/// update actually holds `PHYSICAL`).
 fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
     let physical = match PHYSICAL.try_lock() {
         Ok(physical) => physical,
@@ -2338,6 +2364,45 @@ mod tests {
         // SAFETY: `[dirty_page, dirty_page + 0x1000)` is `MEM_COMMIT` `PAGE_READWRITE`.
         let subpage = unsafe { std::slice::from_raw_parts(dirty_page.cast::<u8>(), 0x1000) };
         assert!(subpage.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn settle_accepts_contained_and_exact_ranges() {
+        assert_eq!(settle((0x1000, 0x4000), (0x1000, 0x4000)), Ok(()));
+        assert_eq!(settle((0x1000, 0x4000), (0x2000, 0x3000)), Ok(()));
+        assert_eq!(settle((0x1000, 0x4000), (0x2000, 0x4000)), Ok(()));
+        assert_eq!(settle((0x1000, 0x4000), (0x1000, 0x3000)), Ok(()));
+        assert_eq!(settle((0x1000, 0x4000), (0x2000, 0x2000)), Ok(()));
+    }
+
+    #[test]
+    fn settle_widens_lower_upper_and_both_bounds() {
+        assert_eq!(settle((0x2000, 0x4000), (0x1000, 0x4000)), Err((0x1000, 0x4000)));
+        assert_eq!(settle((0x2000, 0x4000), (0x2000, 0x5000)), Err((0x2000, 0x5000)));
+        assert_eq!(settle((0x2000, 0x4000), (0x1000, 0x5000)), Err((0x1000, 0x5000)));
+        // Expanding one bound while the other shrinks must keep the wider union.
+        assert_eq!(settle((0x2000, 0x4000), (0x1000, 0x3000)), Err((0x1000, 0x4000)));
+        assert_eq!(settle((0x2000, 0x4000), (0x3000, 0x5000)), Err((0x2000, 0x5000)));
+    }
+
+    #[test]
+    fn settle_converges_across_widening_rounds() {
+        let observed = [(0x2000, 0x4000), (0x3000, 0x6000), (0x2000, 0x6000)];
+        let mut waited = (0x3000, 0x4000);
+        let mut rounds = 0;
+        for &now in &observed {
+            rounds += 1;
+            match settle(waited, now) {
+                Ok(()) => break,
+                Err(next) => {
+                    assert!(next.0 <= waited.0 && next.1 >= waited.1);
+                    waited = next;
+                }
+            }
+        }
+        assert_eq!(rounds, 3);
+        assert_eq!(waited, (0x2000, 0x6000));
+        assert_eq!(settle(waited, (0x3000, 0x5000)), Ok(()));
     }
 
     /// A complete walk's total.
