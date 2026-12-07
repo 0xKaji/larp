@@ -160,6 +160,9 @@ impl GraphicsState {
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
     pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
+        // Invalidate before reading or returning early so a caller's failed
+        // or partial update can never leave a stale cached description.
+        self.described.take();
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -234,7 +237,6 @@ impl GraphicsState {
                 _ => return false,
             }
         }
-        self.described.take();
         true
     }
 
@@ -1351,6 +1353,41 @@ mod tests {
         });
     }
 
+    fn feed_subobject<T: Copy>(g: &mut GraphicsState, kind: u32, data: T) -> bool {
+        let mut buf = vec![0u8; 4 + std::mem::size_of::<T>()];
+        buf[..4].copy_from_slice(&kind.to_ne_bytes());
+        // SAFETY: `buf` holds `kind` at +0 and an unaligned `T` at +4.
+        unsafe {
+            buf.as_mut_ptr().add(4).cast::<T>().write_unaligned(data);
+            g.read(kind, buf.as_ptr())
+        }
+    }
+
+    fn feed_input_layout(
+        g: &mut GraphicsState,
+        elements: Option<&[D3D12_INPUT_ELEMENT_DESC]>,
+    ) -> bool {
+        #[repr(C)]
+        struct InputLayoutSubobject {
+            kind: u32,
+            _pad: u32,
+            layout: D3D12_INPUT_LAYOUT_DESC,
+        }
+        let layout = match elements {
+            Some(elements) => D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: elements.as_ptr(),
+                NumElements: elements.len() as u32,
+            },
+            None => D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: std::ptr::null(),
+                NumElements: 0,
+            },
+        };
+        let subobject = InputLayoutSubobject { kind: 12, _pad: 0, layout };
+        // SAFETY: `subobject` holds kind 12 at +0 and `D3D12_INPUT_LAYOUT_DESC` at +8.
+        unsafe { g.read(12, std::ptr::from_ref(&subobject).cast()) }
+    }
+
     #[test]
     fn graphics_state_describe_matches_legacy_format() {
         let default_state = GraphicsState::default();
@@ -1377,5 +1414,65 @@ mod tests {
         assert_eq!(custom.describe(), custom.describe_legacy());
         // Cached pointer stays stable across repeated calls.
         assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
+    }
+
+    #[test]
+    fn graphics_state_read_invalidates_cached_describe() {
+        let mut state = GraphicsState::default();
+        let initial = state.describe().to_owned();
+        assert_eq!(initial, state.describe_legacy());
+
+        assert!(feed_subobject(&mut state, 9, 0x0F0F_00FFu32));
+        let after_mask = state.describe().to_owned();
+        assert_ne!(after_mask, initial);
+        assert_eq!(after_mask, state.describe_legacy());
+
+        assert!(feed_subobject(&mut state, 14, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0));
+        let after_topology = state.describe().to_owned();
+        assert_ne!(after_topology, after_mask);
+        assert_eq!(after_topology, state.describe_legacy());
+
+        let mut depth1 = state.depth1();
+        depth1.DepthBoundsTestEnable = true.into();
+        depth1.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        assert!(feed_subobject(&mut state, 21, depth1));
+        let after_depth = state.describe().to_owned();
+        assert_ne!(after_depth, after_topology);
+        assert_eq!(after_depth, state.describe_legacy());
+
+        let name = CString::new("POSITION").unwrap();
+        let elements = [D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(name.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        }];
+        assert!(feed_input_layout(&mut state, Some(&elements)));
+        let after_inputs = state.describe().to_owned();
+        assert_ne!(after_inputs, after_depth);
+        assert_eq!(after_inputs, state.describe_legacy());
+        assert_eq!(state.describe().as_ptr(), state.describe().as_ptr());
+    }
+
+    #[test]
+    fn graphics_state_read_unknown_kind_after_mutation_invalidates_describe() {
+        let mut state = GraphicsState::default();
+        let initial = state.describe().to_owned();
+        assert_eq!(initial, state.describe_legacy());
+
+        assert!(feed_subobject(&mut state, 17, DXGI_SAMPLE_DESC { Count: 4, Quality: 1 }));
+        assert!(!feed_subobject(&mut state, 999, 0u32));
+        let after_unknown = state.describe().to_owned();
+        assert_ne!(after_unknown, initial);
+        assert_eq!(after_unknown, state.describe_legacy());
+
+        assert!(feed_subobject(&mut state, 13, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF.0));
+        assert!(!feed_input_layout(&mut state, None));
+        let after_null_layout = state.describe().to_owned();
+        assert_ne!(after_null_layout, after_unknown);
+        assert_eq!(after_null_layout, state.describe_legacy());
     }
 }
