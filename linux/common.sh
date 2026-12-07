@@ -123,7 +123,16 @@ larp_proton_has_fsr4() {
 larp_find_fsr4_proton() {
   local root cand
   local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
-  while IFS=$'\t' read -r _ cand; do
+  local name minor
+  while IFS=$'\t' read -r name cand; do
+    # GE-Proton 11 before 11-16 crashes RADV once host ray tracing starts
+    # (11-3 seen): not picked by itself (PROTONPATH can still name one).
+    if [[ "$name" =~ ^GE-Proton11-([0-9]+)$ ]]; then
+      minor="${BASH_REMATCH[1]}"
+      if ((10#$minor < 16)); then
+        continue
+      fi
+    fi
     if larp_proton_has_fsr4 "$cand"; then
       printf '%s\n' "$cand"
       return 0
@@ -160,8 +169,6 @@ larp_find_proton() {
   local -a library_roots=()
   local -A seen_roots=()
   local root vdf lib cand
-
-  local root cand
 
   # AMD: first a Proton that can turn FSR 3.1 into FSR 4 (PROTON_FSR4_UPGRADE)
   # and offer FSR's ML frame generation (an amdxc64.dll exporting

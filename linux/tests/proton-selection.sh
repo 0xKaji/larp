@@ -131,6 +131,20 @@ check "AMD: a newer tree without the export is passed over" \
   "$(pick "$home" amd)" "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16"
 
 home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3" fsr4
+check "AMD: GE-Proton 11 before 11-16 (crashes RADV) is not picked by itself" \
+  "$(pick "$home" amd)" "$experimental"
+check "AMD: ... but an explicit PROTONPATH to it is kept" \
+  "$(pick "$home" amd "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3")" \
+  "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3"
+
+home="$(fake_home)"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton12-1" fsr4
+check "AMD: a later GE-Proton major is picked" \
+  "$(pick "$home" amd)" "$home/.local/share/Steam/compatibilitytools.d/GE-Proton12-1"
+
+home="$(fake_home)"
 fake_proton "$home/system-compat/proton-cachyos" fsr4
 check "AMD: a system-wide FSR 4 Proton is found" "$(pick "$home" amd)" "$home/system-compat/proton-cachyos"
 
