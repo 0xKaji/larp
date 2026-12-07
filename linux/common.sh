@@ -268,6 +268,20 @@ larp_proton_radv_skip() {
   return 1
 }
 
+# Whether a GE-Proton folder name is a build whose vkd3d-proton has the
+# dxil-spirv structurizer fix (GE-Proton11-16 and later, GE-Proton12+): older
+# ones translate some of the title's shaders into SPIR-V a driver can crash on.
+larp_ge_proton_fixed() {
+  local name="${1##*/}"
+  if [[ "$name" =~ ^GE-Proton([0-9]+)-([0-9]+)(-|$) ]]; then
+    local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
+    if ((10#$major > 11)) || { ((10#$major == 11)) && ((10#$minor >= 16)); }; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
 # The newest Proton under the given Steam roots' compatibilitytools.d, or the
 # system-wide one ($LARP_SYSTEM_COMPAT_TOOLS, /usr/share/steam/compatibilitytools.d),
 # that can run FSR 4; nothing when there is none. Newest by the folder's name
@@ -374,13 +388,25 @@ larp_find_proton() {
     fi
   done
 
+  # Next a GE-Proton with the shader translation fix, in any library: stable
+  # Proton 11.0 and older GE-Proton builds ship a vkd3d-proton whose
+  # dxil-spirv cannot structure some of the title's shaders.
+  for root in "${library_roots[@]}"; do
+    while IFS= read -r cand; do
+      if [[ -f "$cand/proton" ]] && larp_ge_proton_fixed "$cand"; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    done < <((compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr)
+  done
+
   for root in "${library_roots[@]}"; do
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/steamapps/common/Proton *" 2>/dev/null | sort -r)
+    done < <(compgen -G "$root/steamapps/common/Proton *" 2>/dev/null | sort -Vr)
 
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then

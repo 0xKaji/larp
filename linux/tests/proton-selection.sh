@@ -394,5 +394,22 @@ check "Mixed AMD+NVIDIA (LARP_LINUX_GPU=amd on RADV): applies RADV skip" \
 check "Mixed AMD+NVIDIA (LARP_LINUX_GPU=amd + AMD_VULKAN_ICD=AMDVLK): skips RADV guard" \
   "$(pick "$home" amd "" AMD_VULKAN_ICD=AMDVLK)" "$cachy"
 
+# --- fallback order: shader-fixed GE-Proton, then stable Proton by version ---
+
+home="$(fake_empty_home)"
+steam="$home/.local/share/Steam"
+fake_proton "$steam/steamapps/common/Proton 9.0" no-switch
+fake_proton "$steam/steamapps/common/Proton 11.0" no-switch
+check "NVIDIA: stable Protons by version (11.0 before 9.0)" "$(pick "$home" nvidia)" "$steam/steamapps/common/Proton 11.0"
+fake_proton "$steam/compatibilitytools.d/GE-Proton11-3" fsr4
+check "NVIDIA: GE-Proton before 11-16 does not outrank stable Proton" "$(pick "$home" nvidia)" "$steam/steamapps/common/Proton 11.0"
+fake_proton "$steam/compatibilitytools.d/GE-Proton11-16-x86_64" fsr4
+check "NVIDIA: a shader-fixed GE-Proton outranks stable Proton 11.0" "$(pick "$home" nvidia)" "$steam/compatibilitytools.d/GE-Proton11-16-x86_64"
+fake_proton "$steam/compatibilitytools.d/GE-Proton12-1" fsr4
+check "NVIDIA: the newest shader-fixed GE-Proton by version" "$(pick "$home" nvidia)" "$steam/compatibilitytools.d/GE-Proton12-1"
+home="$(fake_home)"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-20" fsr4
+check "NVIDIA: Experimental still first" "$(pick "$home" nvidia)" "$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [[ "$failures" -eq 0 ]]
