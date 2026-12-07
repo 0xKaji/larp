@@ -119,6 +119,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Cached host root signatures and serialized blobs scoped to `device`,
+    /// so every `ID3D12RootSignature` COM reference releases when `Host` drops.
+    pub(crate) root_signatures: crate::pipeline::host::RootSignatureCache,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2200,6 +2203,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            root_signatures: crate::pipeline::host::RootSignatureCache::default(),
         })
     }
 }
