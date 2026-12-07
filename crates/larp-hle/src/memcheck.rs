@@ -8,12 +8,16 @@
 //! size the region; `larp_gpu::host` measured it). Several checks per
 //! call, every frame, cost whole frames; a kept answer costs a lookup.
 //!
-//! The safe access is [`read`] / [`read_bytes`] and [`write`] /
-//! [`write_bytes`]: the bytes move with one instruction a vectored handler
-//! watches, so a page freed, decommitted or made read-only between the
-//! check and the copy fails the call (no crash): the region is forgotten
-//! and the answer is "not readable" / "not written". If the handler could
-//! not be registered, no copy is tried at all (every call fails).
+//! Reads are safe: [`read`] / [`read_bytes`] move the bytes with one
+//! instruction a vectored handler watches, so a page freed, decommitted or
+//! made unreadable between the check and the copy fails the call (no
+//! crash): the region is forgotten and the answer is "not readable". A
+//! source that overlaps the destination buffer is refused. If the handler
+//! could not be registered, no copy is tried at all (every call fails).
+//!
+//! Writes are `unsafe`: [`write`] / [`write_bytes`] use the same watched
+//! copy, so a fault fails the call, but nothing here can tell what lives at
+//! an address, so the caller vouches for it (see their `# Safety`).
 //!
 //! [`readable`] / [`writable`] only answer what the kernel said: nothing
 //! pins the memory after the answer, so they are `unsafe` and advisory (see
@@ -32,8 +36,8 @@
 //!   (`MEM_IMAGE`, which stays while the title runs); private memory and
 //!   mapped views are asked again each time.
 //! - A watched write does not know what lives at `at`: it stops a fault,
-//!   not a write into memory the title freed and gave to something else.
-//!   The caller writes only where it knows the object is alive.
+//!   not a write into memory the title freed and gave to something else,
+//!   nor into this process's own (Rust-owned) memory.
 
 use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::Instant;
@@ -210,8 +214,9 @@ pub fn forget(at: usize) {
 }
 
 /// Copies `buf.len()` bytes at `at` into `buf` after the check; false if
-/// the memory is not readable, the copy faulted (then the region is
-/// forgotten; part of `buf` may be written) or the copy is not watched.
+/// the memory is not readable, `[at, at + len)` overlaps `buf` (the copy
+/// runs forward only), the copy faulted (then the region is forgotten; part
+/// of `buf` may be written) or the copy is not watched.
 pub fn read_bytes(at: usize, buf: &mut [u8]) -> bool {
     read_bytes_if(handler_registered(), at, buf)
 }
@@ -220,7 +225,7 @@ fn read_bytes_if(watched: bool, at: usize, buf: &mut [u8]) -> bool {
     if buf.is_empty() {
         return true;
     }
-    if !watched || !check(at, buf.len(), Use::GuardedRead) {
+    if !watched || overlap(at, buf.as_ptr() as usize, buf.len()) || !check(at, buf.len(), Use::GuardedRead) {
         return false;
     }
     if watched_copy(buf.as_mut_ptr(), at as *const u8, buf.len()) {
@@ -232,10 +237,23 @@ fn read_bytes_if(watched: bool, at: usize, buf: &mut [u8]) -> bool {
 }
 
 /// Copies `bytes` to `at` after the check; false if the memory is not
-/// writable, the copy faulted (then the region is forgotten; part of the
-/// bytes may be written) or the copy is not watched. A fault is stopped,
-/// not a write into memory freed and reused: see the module's text.
-pub fn write_bytes(at: usize, bytes: &[u8]) -> bool {
+/// writable, `[at, at + len)` overlaps `bytes`, the copy faulted (then the
+/// region is forgotten; part of the bytes may be written) or the copy is
+/// not watched.
+///
+/// # Safety
+///
+/// The check and the watched copy stop a fault, not a wrong write. The
+/// caller guarantees that `[at, at + bytes.len())`:
+/// - is memory of the title (its image, heaps or stacks), or else memory no
+///   Rust owner or reference reads or writes during the call (never a live
+///   `Vec`, `String`, static or value behind a reference: this writes under
+///   them);
+/// - holds an object that is alive for the whole call (not freed and
+///   reused since the address was read), and that the title does not write
+///   at the same time on another thread, or tolerates our write if it does;
+/// - takes `bytes` as a valid value for whatever the title stores there.
+pub unsafe fn write_bytes(at: usize, bytes: &[u8]) -> bool {
     write_bytes_if(handler_registered(), at, bytes)
 }
 
@@ -243,7 +261,7 @@ fn write_bytes_if(watched: bool, at: usize, bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
-    if !watched || !check(at, bytes.len(), Use::GuardedWrite) {
+    if !watched || overlap(at, bytes.as_ptr() as usize, bytes.len()) || !check(at, bytes.len(), Use::GuardedWrite) {
         return false;
     }
     if watched_copy(at as *mut u8, bytes.as_ptr(), bytes.len()) {
@@ -252,6 +270,11 @@ fn write_bytes_if(watched: bool, at: usize, bytes: &[u8]) -> bool {
     forget(at);
     forget(at + bytes.len() - 1);
     false
+}
+
+/// Whether `[a, a + len)` and `[b, b + len)` share a byte (`len` > 0).
+fn overlap(a: usize, b: usize, len: usize) -> bool {
+    a < b.saturating_add(len) && b < a.saturating_add(len)
 }
 
 mod sealed {
@@ -288,11 +311,16 @@ pub fn read<T: Plain>(at: usize) -> Option<T> {
 
 /// Writes a [`Plain`] value at `at` through the watched copy (as
 /// [`write_bytes`]).
-pub fn write<T: Plain>(at: usize, value: T) -> bool {
+///
+/// # Safety
+///
+/// As [`write_bytes`], for `[at, at + size_of::<T>())`.
+pub unsafe fn write<T: Plain>(at: usize, value: T) -> bool {
     // SAFETY: the value's own bytes; `T: Plain` has no padding (integers,
     // floats and arrays of them), so every byte is initialized.
     let bytes = unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), size_of::<T>()) };
-    write_bytes(at, bytes)
+    // SAFETY: the caller's guarantee, passed on.
+    unsafe { write_bytes(at, bytes) }
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +457,18 @@ mod tests {
         unsafe { readable(at, len) }
     }
 
+    /// The tests write only buffers and pages they own, and nothing reads or
+    /// writes them through a reference during the write.
+    fn put<T: Plain>(at: usize, value: T) -> bool {
+        // SAFETY: as above.
+        unsafe { write(at, value) }
+    }
+
+    fn put_bytes(at: usize, bytes: &[u8]) -> bool {
+        // SAFETY: as above.
+        unsafe { write_bytes(at, bytes) }
+    }
+
     fn advisory_writable(at: usize, len: usize) -> bool {
         // SAFETY: the answer is only compared, nothing is written raw.
         unsafe { writable(at, len) }
@@ -451,8 +491,8 @@ mod tests {
             Some([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
         );
         assert_eq!(read::<[u16; 2]>(at), Some([0x2211, 0x4433]));
-        assert!(write::<u16>(at + 2, 0xbeef));
-        assert!(write_bytes(at + 6, &[0x99]));
+        assert!(put::<u16>(at + 2, 0xbeef));
+        assert!(put_bytes(at + 6, &[0x99]));
         assert_eq!(data, [0x11, 0x22, 0xef, 0xbe, 0x55, 0x66, 0x99, 0x88]);
     }
 
@@ -462,8 +502,8 @@ mod tests {
         assert!(!advisory_readable(0x1000, 4));
         assert!(!advisory_readable(usize::MAX - 2, 8));
         assert_eq!(read::<u64>(0x10), None);
-        assert!(!write::<u64>(0x10, 1));
-        assert!(!write_bytes(usize::MAX - 2, &[0; 8]));
+        assert!(!put::<u64>(0x10, 1));
+        assert!(!put_bytes(usize::MAX - 2, &[0; 8]));
     }
 
     #[test]
@@ -475,13 +515,13 @@ mod tests {
         assert_ne!(base, 0);
         assert!(!advisory_readable(base, 4));
         assert_eq!(read::<u32>(base), None);
-        assert!(!write::<u32>(base, 1));
+        assert!(!put::<u32>(base, 1));
         // Commit the first page, read it (kept), then decommit it: the kept
         // answer is used and the copies fail instead of crashing.
         // SAFETY: inside our reservation.
         let page = unsafe { VirtualAlloc(base as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_eq!(page, base);
-        assert!(write::<u32>(base, 7));
+        assert!(put::<u32>(base, 7));
         assert_eq!(read::<u32>(base), Some(7));
         // SAFETY: our own page, no reference into it remains.
         assert_ne!(unsafe { VirtualFree(base as *mut _, 0x1000, MEM_DECOMMIT) }, 0);
@@ -497,7 +537,7 @@ mod tests {
         assert_eq!(read::<u32>(base), Some(0));
         // SAFETY: our own page, no reference into it remains.
         assert_ne!(unsafe { VirtualFree(base as *mut _, 0x1000, MEM_DECOMMIT) }, 0);
-        assert!(!write::<u32>(base, 9), "a copy into a page gone fails");
+        assert!(!put::<u32>(base, 9), "a copy into a page gone fails");
         // SAFETY: our own reservation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
         forget(base);
@@ -509,7 +549,7 @@ mod tests {
         // SAFETY: a fresh allocation of ours.
         let base = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
-        assert!(write::<u32>(base, 5), "kept as read-write");
+        assert!(put::<u32>(base, 5), "kept as read-write");
         let mut old = 0u32;
         // SAFETY: our own page.
         assert_ne!(
@@ -517,11 +557,11 @@ mod tests {
             0
         );
         assert!(
-            !write::<u32>(base, 6),
+            !put::<u32>(base, 6),
             "the kept answer is stale: the copy faults and fails"
         );
         assert_eq!(read::<u32>(base), Some(5), "nothing written");
-        assert!(!write::<u32>(base, 6), "asked again: read-only");
+        assert!(!put::<u32>(base, 6), "asked again: read-only");
         // SAFETY: our own allocation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
         forget(base);
@@ -537,7 +577,7 @@ mod tests {
             assert!(!advisory_readable(base, 4));
             assert!(!advisory_writable(base, 4));
             assert_eq!(read::<u32>(base), None);
-            assert!(!write::<u32>(base, 1));
+            assert!(!put::<u32>(base, 1));
             // SAFETY: our own allocation.
             unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
             forget(base);
@@ -553,10 +593,32 @@ mod tests {
         assert!(advisory_readable(base, 4));
         assert!(!advisory_writable(base, 4));
         assert_eq!(read::<u32>(base), Some(0));
-        assert!(!write::<u32>(base, 1));
+        assert!(!put::<u32>(base, 1));
         // SAFETY: our own allocation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
         forget(base);
+    }
+
+    /// The copy runs forward: a source overlapping the destination would be
+    /// read after being overwritten, so it is refused, buffer untouched.
+    #[test]
+    fn overlapping_source_and_buffer_are_refused() {
+        let mut data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let at = data.as_ptr() as usize;
+        assert!(!read_bytes(at, &mut data[1..]), "source below the buffer");
+        assert!(!read_bytes(at + 1, &mut data[..7]), "source above the buffer");
+        assert!(!read_bytes(at, &mut data[..]), "the same bytes");
+        assert_eq!(data, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let (head, tail) = data.split_at_mut(4);
+        assert!(read_bytes(head.as_ptr() as usize, tail), "side by side is fine");
+        assert_eq!(data, [1, 2, 3, 4, 1, 2, 3, 4]);
+        let src = [9u8, 9, 9, 9];
+        assert!(
+            !put_bytes(src.as_ptr() as usize + 1, &src),
+            "a write over its own bytes"
+        );
+        assert!(overlap(10, 13, 4) && overlap(13, 10, 4) && !overlap(10, 14, 4) && !overlap(14, 10, 4));
+        assert!(!overlap(usize::MAX - 1, 0, 4));
     }
 
     #[test]
