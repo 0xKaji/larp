@@ -16,7 +16,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-const MADE_STRIPES: usize = 64;
+mod stripes;
+use stripes::Stripes;
+
 const KEPT_STRIPES: usize = 64;
 
 #[repr(align(64))]
@@ -27,9 +29,10 @@ struct KeptStripe<T>(Mutex<crate::host::FastMap<u32, T>>);
 
 /// Sparse striped storage for host resources held by descriptor slots.
 ///
-/// Dynamic slots mirror membership in `dynamic_kept` so [`release_range`] can
-/// skip unkept words, while every bitmap mutation happens strictly under the
-/// matching stripe lock to stay serialized with [`keep`] and [`keep_if_different`].
+/// Dynamic slots mirror membership in `dynamic_kept` so `release_range_where`
+/// can skip unkept words, while every bitmap mutation happens strictly under
+/// the matching stripe lock to stay serialized with `keep` and
+/// `keep_if_different`.
 struct KeptStore<T> {
     stripes: Box<[KeptStripe<T>]>,
     dynamic_kept: Box<[std::sync::atomic::AtomicU64]>,
@@ -111,7 +114,12 @@ impl<T> KeptStore<T> {
         map.insert(index, res)
     }
 
-    fn release_range(&self, at: u32, end: u32) -> Vec<T> {
+    fn release_range_where(
+        &self,
+        at: u32,
+        end: u32,
+        mut should_release: impl FnMut(u32) -> bool,
+    ) -> Vec<T> {
         let from = at as usize;
         let to = (end as usize).min(self.dynamic as usize);
         if from >= to || self.stripes.is_empty() || self.dynamic_kept.is_empty() {
@@ -129,7 +137,11 @@ impl<T> KeptStore<T> {
             while rem != 0 {
                 let bit = rem.trailing_zeros() as usize;
                 rem &= rem - 1;
-                let idx = self.dynamic_base + ((w << 6) | bit) as u32;
+                let rel = ((w << 6) | bit) as u32;
+                if !should_release(rel) {
+                    continue;
+                }
+                let idx = self.dynamic_base + rel;
                 if let Some(stripe) = self.stripe(idx) {
                     let mut map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(old) = map.remove(&idx) {
@@ -140,6 +152,11 @@ impl<T> KeptStore<T> {
             }
         }
         retired
+    }
+
+    #[cfg(test)]
+    fn release_range(&self, at: u32, end: u32) -> Vec<T> {
+        self.release_range_where(at, end, |_| true)
     }
 
     fn contains(&self, index: u32) -> bool {
@@ -230,11 +247,12 @@ pub(crate) struct HostHeap {
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
-    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
+    /// ([`HostHeap::make_from`]). Protected per slot by the heap's fixed stripe mapping
     /// so all 8 recording threads do not serialize on one global mutex.
+    stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
-    /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
+    /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
@@ -673,6 +691,11 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
             cpu,
@@ -683,7 +706,8 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            stripes,
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1346,7 +1370,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1377,7 +1401,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let lock = &self.made_locks[self.stripes.at(index)].0;
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1544,19 +1568,11 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let old = give_back(&self.next, &self.kept, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
-        drop(guard);
-        // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        for old in self.kept.release_range(at, end as u32) {
+        });
+        for old in old {
             crate::host::retire(old);
         }
     }
@@ -1835,7 +1851,7 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -2139,7 +2155,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2180,7 +2196,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2230,7 +2246,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -4279,6 +4295,44 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+/// Marks the dynamic slots `at..at + n` (from `kept.dynamic_base` on in
+/// `kept`) free and returns what they kept, for the caller to retire;
+/// `given` is told, under `next`'s lock, how many of them were taken.
+///
+/// A list's slots keep nothing (the list holds what they show): what
+/// another user of the slots kept goes here, not when the slot is next
+/// written. It is taken while the slots still read taken and `next` is
+/// held: once they read free, another taker may get them and keep its own
+/// resources there, which a later take here would retire from under it.
+/// Only slots that were taken are emptied.
+fn give_back<T>(
+    next: &Mutex<(u32, Vec<bool>)>,
+    kept: &KeptStore<T>,
+    dynamic: u32,
+    at: u32,
+    n: u32,
+    given: impl FnOnce(u32),
+) -> Vec<T> {
+    let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at.saturating_add(n).min(dynamic) as usize;
+    let Some(slots) = guard.1.get_mut(at as usize..end) else {
+        return Vec::new();
+    };
+    let old = kept.release_range_where(at, end as u32, |rel| {
+        rel.checked_sub(at)
+            .and_then(|off| slots.get(off as usize).copied())
+            .unwrap_or(false)
+    });
+    let mut count = 0u32;
+    for &taken in slots.iter() {
+        count += u32::from(taken);
+    }
+    slots.fill(false);
+    given(count);
+    drop(guard);
+    old
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5392,5 +5446,142 @@ mod tests {
             .expect("fresh lookup at seq 2");
         assert!(Arc::ptr_eq(&next, &new_arc));
         assert_eq!((misses, hits, memo.filled), (2, 0, 1));
+    }
+
+    /// A slot given back and taken again at once keeps what its new taker
+    /// put there: the release takes the old resource before the slot reads
+    /// free, never the new one after (one slot, two threads, many rounds).
+    #[test]
+    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 20_000;
+        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let kept = Arc::new(KeptStore::<usize>::new(0, 1));
+        let barrier = Arc::new(Barrier::new(2));
+        let releaser = {
+            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut retired = Vec::new();
+                for round in 0..ROUNDS {
+                    // The slot is taken and keeps this round's old resource.
+                    let _ = kept.keep(0, Some(2 * round));
+                    next.lock().unwrap().1[0] = true;
+                    barrier.wait();
+                    let mut count = 0;
+                    retired.extend(give_back(&next, &kept, 1, 0, 1, |given| count = given));
+                    assert_eq!(count, 1);
+                    barrier.wait();
+                    // The taker looks at the slot before the next round.
+                    barrier.wait();
+                }
+                retired
+            })
+        };
+        let mut lost = 0;
+        for round in 0..ROUNDS {
+            barrier.wait();
+            // Take the slot as soon as it reads free, and keep a new resource.
+            loop {
+                let mut guard = next.lock().unwrap();
+                if !guard.1[0] {
+                    guard.1[0] = true;
+                    break;
+                }
+                drop(guard);
+                std::hint::spin_loop();
+            }
+            let old = kept.keep(0, Some(2 * round + 1));
+            assert_ne!(old, Some(2 * round + 1));
+            barrier.wait();
+            if !kept.matches(0, |&v| v == 2 * round + 1) {
+                lost += 1;
+            }
+            barrier.wait();
+        }
+        let retired = releaser.join().unwrap();
+        assert_eq!(lost, 0, "the new taker's resource was taken from it");
+        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
+        // Every old resource went exactly once: by the release, or (when the
+        // new taker came first, which the slot's lock orders) never kept.
+        assert!(retired.len() <= ROUNDS);
+    }
+
+    /// Only slots that were taken are emptied and counted, and a range past
+    /// the dynamic slots or one that overflows is cut where they end.
+    #[test]
+    fn give_back_counts_and_empties_only_taken_slots() {
+        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        let kept = KeptStore::new(2, 4);
+        for i in 0..6u32 {
+            assert_eq!(kept.keep(i, Some(i)), None);
+        }
+        let mut count = 0;
+        let old = give_back(&next, &kept, 4, 0, 3, |given| count = given);
+        assert_eq!((count, old), (2, vec![2, 4]));
+        assert!(kept.matches(3, |&v| v == 3), "a free slot keeps what it had");
+        assert!(kept.matches(0, |&v| v == 0), "title slots stay untouched");
+        assert!(kept.matches(1, |&v| v == 1), "title slots stay untouched");
+        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+        let old = give_back(&next, &kept, 4, 3, u32::MAX, |given| count = given);
+        assert_eq!((count, old), (1, vec![5]));
+        assert!(!kept.contains(5));
+        let old = give_back(&next, &kept, 4, 9, 1, |_| panic!("nothing to give back"));
+        assert!(old.is_empty());
+    }
+
+    /// Sparse bitmap release under `next` only empties taken slots that hold
+    /// kept resources across word boundaries and a partial final word, leaving
+    /// free slots and non-dynamic slots untouched and keeping bitmap/map in sync.
+    #[test]
+    fn give_back_sparse_bitmap_only_empties_taken_kept_slots_across_words() {
+        use std::sync::atomic::Ordering;
+
+        let dynamic_base = 1003u32;
+        let dynamic = 200u32;
+        let kept = KeptStore::new(dynamic_base, dynamic);
+        let mut taken = vec![false; dynamic as usize];
+
+        assert_eq!(kept.keep(42, Some(9001u64)), None);
+        assert_eq!(kept.keep(dynamic_base - 1, Some(9002u64)), None);
+        assert_eq!(kept.keep(dynamic_base + dynamic, Some(9003u64)), None);
+
+        let taken_kept = [5u32, 63, 64, 128, 192, 199];
+        let taken_unkept = [10u32, 65, 130, 195];
+        let free_kept = [7u32, 66, 129, 198];
+
+        for &rel in &taken_kept {
+            taken[rel as usize] = true;
+            assert_eq!(kept.keep(dynamic_base + rel, Some(u64::from(rel) + 100)), None);
+        }
+        for &rel in &taken_unkept {
+            taken[rel as usize] = true;
+        }
+        for &rel in &free_kept {
+            assert_eq!(kept.keep(dynamic_base + rel, Some(u64::from(rel) + 2000)), None);
+        }
+
+        let next = Mutex::new((0u32, taken));
+        let mut count = 0;
+        let mut retired = give_back(&next, &kept, dynamic, 5, 195, |given| count = given);
+        retired.sort_unstable();
+        assert_eq!(count, (taken_kept.len() + taken_unkept.len()) as u32);
+        assert_eq!(retired, taken_kept.iter().map(|&r| u64::from(r) + 100).collect::<Vec<_>>());
+        assert!(next.lock().unwrap().1[5..200].iter().all(|&t| !t));
+
+        for &rel in &taken_kept {
+            assert!(!kept.contains(dynamic_base + rel));
+        }
+        for &rel in &free_kept {
+            assert!(kept.matches(dynamic_base + rel, |&v| v == u64::from(rel) + 2000));
+        }
+        assert!(kept.matches(42, |&v| v == 9001));
+        assert!(kept.matches(dynamic_base - 1, |&v| v == 9002));
+        assert!(kept.matches(dynamic_base + dynamic, |&v| v == 9003));
+
+        for at in 0..dynamic {
+            let word = kept.dynamic_kept[(at as usize) >> 6].load(Ordering::Acquire);
+            let bit_set = (word & (1u64 << (at & 63))) != 0;
+            assert_eq!(bit_set, kept.contains(dynamic_base + at), "desync at offset {at}");
+        }
     }
 }
