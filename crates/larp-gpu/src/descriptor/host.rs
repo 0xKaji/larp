@@ -3180,9 +3180,30 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
     let d = unsafe { texture.GetDesc() };
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
+    let ok = in_texture_bounds(mips, depth, words, at, unordered);
+    if !ok {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            tracing::warn!(
+                unordered,
+                view = ?words,
+                width = d.Width,
+                height = d.Height,
+                depth_or_array = d.DepthOrArraySize,
+                mips = d.MipLevels,
+                format = d.Format.0,
+                "texture view: of a mip or slice its host texture does not have, left null"
+            );
+        }
+    }
+    ok
+}
+
+/// [`in_texture`] against explicit resource `mips` and `depth` counts.
+fn in_texture_bounds(mips: u32, depth: u32, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
     let dimension = words[1];
-    let ok = if unordered {
+    if unordered {
         let mip = words[at];
         match dimension {
             // Texture1D, Texture2D.
@@ -3201,30 +3222,19 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
             // TextureCubeArray: First2DArrayFace + 6 * NumCubes within depth.
             10 => {
+                let first_face = words[at + 2];
+                let num_cubes = words[at + 3];
                 within(words[at], words[at + 1], mips)
-                    && words[at + 2] < depth
-                    && words[at + 3] > 0
-                    && u64::from(words[at + 3]) * 6 <= u64::from(depth - words[at + 2])
+                    && first_face < depth
+                    && num_cubes > 0
+                    && num_cubes
+                        .checked_mul(6)
+                        .and_then(|faces| first_face.checked_add(faces))
+                        .is_some_and(|end| end <= depth)
             }
             _ => true,
         }
-    };
-    if !ok {
-        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-            tracing::warn!(
-                unordered,
-                view = ?words,
-                width = d.Width,
-                height = d.Height,
-                depth_or_array = d.DepthOrArraySize,
-                mips = d.MipLevels,
-                format = d.Format.0,
-                "texture view: of a mip or slice its host texture does not have, left null"
-            );
-        }
     }
-    ok
 }
 
 /// A view's description as dwords.
@@ -4634,8 +4644,13 @@ mod tests {
                 },
             },
         };
-        // SAFETY: 40-byte POD layout.
-        let words: [u32; 10] = unsafe { *std::ptr::from_ref(&cube).cast() };
+        let mut words = view_words(&cube);
+        assert_eq!(words[4], 2, "TextureCube.MostDetailedMip at word 4");
+        assert_eq!(words[5], 4, "TextureCube.MipLevels at word 5");
+        assert_eq!(words[6], 1.5f32.to_bits(), "TextureCube.ResourceMinLODClamp at word 6");
+        // Unused trailing words in a title's cube SRV must be overwritten on promotion.
+        words[7] = 0xDEAD_BEEF;
+        words[8] = 0xCAFE_BABE;
         let promoted = srv_desc(&words);
         assert_eq!(promoted.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
         // SAFETY: `ViewDimension` was promoted to `TEXTURECUBEARRAY`.
@@ -4645,6 +4660,127 @@ mod tests {
         assert_eq!(array.First2DArrayFace, 0);
         assert_eq!(array.NumCubes, 1);
         assert_eq!(array.ResourceMinLODClamp, 1.5);
+
+        let all_mips = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MostDetailedMip: 1,
+                    MipLevels: u32::MAX,
+                    ResourceMinLODClamp: 0.25,
+                },
+            },
+        };
+        let promoted_all = srv_desc(&view_words(&all_mips));
+        // SAFETY: `ViewDimension` was promoted to `TEXTURECUBEARRAY`.
+        let array_all = unsafe { promoted_all.Anonymous.TextureCubeArray };
+        assert_eq!(array_all.MostDetailedMip, 1);
+        assert_eq!(array_all.MipLevels, u32::MAX);
+        assert_eq!(array_all.First2DArrayFace, 0);
+        assert_eq!(array_all.NumCubes, 1);
+        assert_eq!(array_all.ResourceMinLODClamp, 0.25);
+
+        // Existing TextureCubeArray union fields pass through at the expected offsets.
+        let cube_array = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MostDetailedMip: 3,
+                    MipLevels: 5,
+                    First2DArrayFace: 6,
+                    NumCubes: 4,
+                    ResourceMinLODClamp: 2.25,
+                },
+            },
+        };
+        let array_words = view_words(&cube_array);
+        assert_eq!(array_words[4], 3, "TextureCubeArray.MostDetailedMip at word 4");
+        assert_eq!(array_words[5], 5, "TextureCubeArray.MipLevels at word 5");
+        assert_eq!(array_words[6], 6, "TextureCubeArray.First2DArrayFace at word 6");
+        assert_eq!(array_words[7], 4, "TextureCubeArray.NumCubes at word 7");
+        assert_eq!(array_words[8], 2.25f32.to_bits(), "TextureCubeArray.ResourceMinLODClamp at word 8");
+        let kept = srv_desc(&array_words);
+        assert_eq!(kept.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+        // SAFETY: `ViewDimension` is `TEXTURECUBEARRAY`.
+        let kept_array = unsafe { kept.Anonymous.TextureCubeArray };
+        assert_eq!(kept_array.MostDetailedMip, 3);
+        assert_eq!(kept_array.MipLevels, 5);
+        assert_eq!(kept_array.First2DArrayFace, 6);
+        assert_eq!(kept_array.NumCubes, 4);
+        assert_eq!(kept_array.ResourceMinLODClamp, 2.25);
+    }
+
+    #[test]
+    fn in_texture_bounds_checks_cube_array_slices_mips_and_overflow() {
+        let cube_array_words = |first_mip: u32, mip_levels: u32, first_face: u32, num_cubes: u32, min_lod: f32| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                        MostDetailedMip: first_mip,
+                        MipLevels: mip_levels,
+                        First2DArrayFace: first_face,
+                        NumCubes: num_cubes,
+                        ResourceMinLODClamp: min_lod,
+                    },
+                },
+            };
+            view_words(&desc)
+        };
+
+        // Exact single-cube and multi-cube bounds with non-zero mip/LOD fields.
+        assert!(in_texture_bounds(4, 6, &cube_array_words(1, 3, 0, 1, 1.5), 4, false));
+        assert!(in_texture_bounds(4, 6, &cube_array_words(3, u32::MAX, 0, 1, 0.5), 4, false));
+        assert!(in_texture_bounds(4, 18, &cube_array_words(0, 4, 6, 2, 0.0), 4, false));
+
+        // Promoted single cube checks 6 faces against depth.
+        let promoted_words = view_words(&srv_desc(&view_words(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MostDetailedMip: 1,
+                    MipLevels: 2,
+                    ResourceMinLODClamp: 0.75,
+                },
+            },
+        })));
+        assert!(in_texture_bounds(4, 6, &promoted_words, 4, false));
+        assert!(!in_texture_bounds(4, 5, &promoted_words, 4, false));
+
+        // Slice count / face offset / mip out-of-bounds.
+        assert!(!in_texture_bounds(4, 6, &cube_array_words(0, 1, 0, 0, 0.0), 4, false));
+        assert!(!in_texture_bounds(4, 6, &cube_array_words(0, 1, 1, 1, 0.0), 4, false));
+        assert!(!in_texture_bounds(4, 6, &cube_array_words(0, 1, 6, 1, 0.0), 4, false));
+        assert!(!in_texture_bounds(4, 17, &cube_array_words(0, 1, 6, 2, 0.0), 4, false));
+        assert!(!in_texture_bounds(4, 6, &cube_array_words(4, 1, 0, 1, 0.0), 4, false));
+        assert!(!in_texture_bounds(4, 6, &cube_array_words(2, 3, 0, 1, 0.0), 4, false));
+        assert!(!in_texture_bounds(4, 6, &cube_array_words(0, 0, 0, 1, 0.0), 4, false));
+
+        // Checked arithmetic rejects u32 multiplication and addition overflows.
+        assert!(!in_texture_bounds(4, 6, &cube_array_words(0, 1, 0, u32::MAX, 0.0), 4, false));
+        assert!(!in_texture_bounds(4, 6, &cube_array_words(0, 1, 0, (u32::MAX / 6) + 1, 0.0), 4, false));
+        assert!(!in_texture_bounds(
+            4,
+            u32::MAX,
+            &cube_array_words(0, 1, u32::MAX - 5, 1, 0.0),
+            4,
+            false
+        ));
+        assert!(!in_texture_bounds(
+            4,
+            u32::MAX,
+            &cube_array_words(0, 1, u32::MAX, 1, 0.0),
+            4,
+            false
+        ));
     }
 
     #[test]
