@@ -148,5 +148,35 @@ home="$(fake_home)"
 fake_proton "$home/system-compat/proton-cachyos" fsr4
 check "AMD: a system-wide FSR 4 Proton is found" "$(pick "$home" amd)" "$home/system-compat/proton-cachyos"
 
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3-x86_64" fsr4
+check "AMD: GE-Proton11-3-x86_64 tarball (< 11-16) is also skipped" \
+  "$(pick "$home" amd)" "$experimental"
+
+home="$(fake_home)"
+ge17="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17-x86_64"
+fake_proton "$ge17" fsr4
+fake_proton "$home/system-compat/proton-cachyos-slr" fsr4
+check "AMD: GE-Proton11-17-x86_64 is preferred over lowercase proton-cachyos-slr" \
+  "$(pick "$home" amd)" "$ge17"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+cachy="$home/system-compat/proton-cachyos-slr"
+fake_proton "$cachy" fsr4
+printf '1792530497 cachyos-11.0-20261015-slr\n' >"$cachy/version"
+check "AMD: older proton-cachyos-slr (20261015) is skipped during auto-selection" \
+  "$(pick "$home" amd)" "$experimental"
+check "AMD: ... but explicit PROTONPATH to older proton-cachyos-slr is kept" \
+  "$(pick "$home" amd "$cachy")" "$cachy"
+
+home="$(fake_home)"
+cachy_new="$home/system-compat/proton-cachyos-slr"
+fake_proton "$cachy_new" fsr4
+printf '1796600000 cachyos-11.0-20261206-slr\n' >"$cachy_new/version"
+check "AMD: newer proton-cachyos-slr (>= 20261120) is accepted when no GE-Proton exists" \
+  "$(pick "$home" amd)" "$cachy_new"
+
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [[ "$failures" -eq 0 ]]

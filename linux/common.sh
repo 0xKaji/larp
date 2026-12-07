@@ -123,14 +123,27 @@ larp_proton_has_fsr4() {
 larp_find_fsr4_proton() {
   local root cand
   local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
-  local name minor
-  while IFS=$'\t' read -r name cand; do
+  local tier name minor ver cachy_date
+  while IFS=$'\t' read -r tier name cand; do
     # GE-Proton 11 before 11-16 crashes RADV once host ray tracing starts
     # (11-3 seen): not picked by itself (PROTONPATH can still name one).
-    if [[ "$name" =~ ^GE-Proton11-([0-9]+)$ ]]; then
+    # Match both GE-Proton11-3 and official tarball names like GE-Proton11-3-x86_64.
+    if [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
       minor="${BASH_REMATCH[1]}"
       if ((10#$minor < 16)); then
         continue
+      fi
+    fi
+    # Older proton-cachyos 11.0 builds (e.g. 20261015) bundle pre-fix
+    # vkd3d-proton and abort on RADV frame 1: skip during auto-selection
+    # (PROTONPATH can still select them explicitly).
+    if [[ "$name" == proton-cachyos* ]] && [[ -f "$cand/version" ]]; then
+      ver="$(<"$cand/version")"
+      if [[ "$ver" =~ cachyos-11\.0-([0-9]{8})(-|$) ]]; then
+        cachy_date="${BASH_REMATCH[1]}"
+        if ((10#$cachy_date < 20261120)); then
+          continue
+        fi
       fi
     fi
     if larp_proton_has_fsr4 "$cand"; then
@@ -144,8 +157,17 @@ larp_find_fsr4_proton() {
       done
       [[ -d "$system" ]] && compgen -G "$system/*" 2>/dev/null
     } | while IFS= read -r cand; do
-      printf '%s\t%s\n' "${cand##*/}" "$cand"
-    done | sort -t$'\t' -k1,1Vr
+      name="${cand##*/}"
+      # Prefer GE-Proton over lowercase system compatibility tools (e.g.
+      # proton-cachyos-slr), which would otherwise outrank uppercase "GE-*"
+      # under reverse ASCII version sort regardless of build recency.
+      if [[ "$name" == GE-Proton* ]]; then
+        tier=2
+      else
+        tier=1
+      fi
+      printf '%s\t%s\t%s\n' "$tier" "$name" "$cand"
+    done | sort -t$'\t' -k1,1nr -k2,2Vr
   )
   return 1
 }
