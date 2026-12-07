@@ -139,6 +139,7 @@ fn valid_container(name: &str) -> bool {
 }
 
 /// A committed version of a container.
+#[derive(Debug)]
 struct Version {
     dir: PathBuf,
     /// Includes occupied newer numbers whose version could not be read.
@@ -666,12 +667,21 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
         // Open with no sharing, as a scanner or a backup tool may hold it.
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b")));
         let _held = held.unwrap();
-        let _ = migrate(&root, "slot", &old);
+        assert!(migrate(&root, "slot", &old).is_none());
+        migrate_root(&root);
+        assert!(old.is_dir());
+        assert!(!container_dir(&root, "slot").exists());
     }
-    let found = containers(&root);
+    migrate_root(&root);
+    let old_still_exists = old.exists();
+    let found = {
+        let _saves = saves_read();
+        container_versions(&root)
+    };
     let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
     let blobs = read(&c, None);
     let _ = std::fs::remove_dir_all(&root);
+    assert!(!old_still_exists, "successful later open migration removes old folder");
     let blobs = blobs.expect("the container is there");
     let names: Vec<&str> = blobs.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["a", "b"]);
