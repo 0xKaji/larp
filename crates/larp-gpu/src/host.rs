@@ -142,121 +142,382 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// Count of objects currently stored in [`RETIRED`] and [`RETIRED_RELEASE`],
+/// updated under their mutexes so [`retired_waiting`] can return `0` lock-free
+/// when truly idle.
+static RETIRED_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static RUN_OWN_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static SUBMIT_IN_PROGRESS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static SUBMIT_NEXT_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Packed pre-[`STARTED`] registration and idle retire-gate state:
+/// - bits `0..40` (`& REG_TOKEN_MASK`): monotonic submit registration token issued atomically
+///   with the active pre-[`STARTED`] submitter count increment on [`enter_submit_guard`] entry;
+/// - bits `40..52` (`& REG_COUNT_MASK`, `>> REG_SHIFT`): count of [`Host::submit`],
+///   [`Host::execute_own`], and [`Host::run_own`] calls currently between
+///   [`enter_submit_guard`] entry and post-stamp completion;
+/// - bits `52..64` (`& RETIRE_GATE_MASK`, `>> RETIRE_GATE_SHIFT`): re-entrant idle retire-gate
+///   depth held across inline `drop(object)` in [`retire`] and [`retire_release`] (re-entrant so
+///   completion drops such as `rt::Remake::drop` that recursively call [`retire`] stay lock-free
+///   without self-deadlocking while keeping new submitters blocked until the outermost idle drop
+///   finishes).
+static REGISTERING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const REG_SHIFT: u32 = 40;
+const REG_ONE: u64 = 1u64 << REG_SHIFT;
+const REG_TOKEN_MASK: u64 = (1u64 << REG_SHIFT) - 1;
+const REG_COUNT_MAX: u64 = (1u64 << 12) - 1;
+const REG_COUNT_MASK: u64 = REG_COUNT_MAX << REG_SHIFT;
+const RETIRE_GATE_SHIFT: u32 = 52;
+const RETIRE_GATE_ONE: u64 = 1u64 << RETIRE_GATE_SHIFT;
+const RETIRE_GATE_MAX: u64 = (1u64 << 12) - 1;
+const RETIRE_GATE_MASK: u64 = RETIRE_GATE_MAX << RETIRE_GATE_SHIFT;
+const _: () = {
+    assert!((REG_TOKEN_MASK & REG_COUNT_MASK) == 0);
+    assert!((REG_TOKEN_MASK & RETIRE_GATE_MASK) == 0);
+    assert!((REG_COUNT_MASK & RETIRE_GATE_MASK) == 0);
+    assert!((REG_TOKEN_MASK | REG_COUNT_MASK | RETIRE_GATE_MASK) == u64::MAX);
+};
 
-struct ActiveGuard(&'static std::sync::atomic::AtomicUsize);
+#[inline]
+const fn reg_count(raw: u64) -> u64 {
+    (raw & REG_COUNT_MASK) >> REG_SHIFT
+}
+
+#[inline]
+const fn retire_gate_count(raw: u64) -> u64 {
+    (raw & RETIRE_GATE_MASK) >> RETIRE_GATE_SHIFT
+}
+
+#[cfg(test)]
+#[inline]
+fn registering_count() -> usize {
+    reg_count(REGISTERING.load(Ordering::SeqCst)) as usize
+}
+
+#[cfg(test)]
+#[inline]
+fn retire_gate_depth() -> usize {
+    retire_gate_count(REGISTERING.load(Ordering::SeqCst)) as usize
+}
+
+/// Panic-safe RAII guard holding one unit of [`RETIRE_GATE_ONE`] in [`REGISTERING`]
+/// until the inline idle `drop(object)` has finished.
+struct IdleRetireGateGuard;
+
+impl Drop for IdleRetireGateGuard {
+    fn drop(&mut self) {
+        REGISTERING.fetch_sub(RETIRE_GATE_ONE, Ordering::SeqCst);
+    }
+}
+
+/// Lock-free idle retire gate acquisition.
+///
+/// Soundness under the `SeqCst` total order:
+/// - `compare_exchange` increments `retire_gate_count` only when `reg_count == 0` (and below
+///   [`RETIRE_GATE_MAX`]).
+/// - Any submitter that exited `reg_count` earlier released [`DisarmRegisteringOnDrop`] strictly
+///   after advancing [`STARTED`] in [`ActiveGuard::advance_started`], completing
+///   [`ActiveGuard::finish_run_own`], or aborting in [`ActiveGuard::drop`] under [`SUBMIT_WINDOW`]
+///   without submitting, so its [`STARTED`] update (or `run_own` deferral stamp) is visible to
+///   the post-CAS `STARTED <= FINISHED` check.
+/// - While `retire_gate_count > 0`, no new submitter can pass [`enter_submit_guard`]'s gate CAS,
+///   so [`STARTED`] cannot advance and no new submission can begin using host resources until
+///   [`IdleRetireGateGuard`] drops strictly after `drop(object)` completes.
+#[inline]
+fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
+    if STARTED.load(Ordering::SeqCst) > FINISHED.load(Ordering::SeqCst) {
+        return None;
+    }
+    let guard = loop {
+        let cur = REGISTERING.load(Ordering::SeqCst);
+        if reg_count(cur) != 0 || retire_gate_count(cur) >= RETIRE_GATE_MAX {
+            return None;
+        }
+        #[cfg(test)]
+        run_retire_after_zero_reg_hook();
+        if REGISTERING
+            .compare_exchange(cur, cur + RETIRE_GATE_ONE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break IdleRetireGateGuard;
+        }
+        std::hint::spin_loop();
+    };
+    if STARTED.load(Ordering::SeqCst) <= FINISHED.load(Ordering::SeqCst) {
+        Some(guard)
+    } else {
+        drop(guard);
+        None
+    }
+}
+
+struct SubmitWindow {
+    active: Vec<u64>,
+    retired_contiguous: u64,
+    retired_out_of_order: Vec<u64>,
+    pending_retired: Vec<(u64, Retired)>,
+    pending_release: Vec<ReleaseEntry>,
+    /// Minimum stamp (`STARTED + 1`) established by an overlapping
+    /// [`ActiveGuard::finish_run_own`] while other pre-[`STARTED`] guards kept
+    /// items queued in `SUBMIT_WINDOW`.
+    pending_floor: u64,
+}
+
+impl SubmitWindow {
+    const fn new() -> Self {
+        Self {
+            active: Vec::new(),
+            retired_contiguous: 0,
+            retired_out_of_order: Vec::new(),
+            pending_retired: Vec::new(),
+            pending_release: Vec::new(),
+            pending_floor: 0,
+        }
+    }
+
+    fn complete_token(&mut self, token: u64) {
+        if let Some(pos) = self.active.iter().position(|&t| t == token) {
+            self.active.swap_remove(pos);
+        }
+        if token == self.retired_contiguous + 1 {
+            self.retired_contiguous = token;
+            while let Some(pos) = self
+                .retired_out_of_order
+                .iter()
+                .position(|&t| t == self.retired_contiguous + 1)
+            {
+                self.retired_out_of_order.swap_remove(pos);
+                self.retired_contiguous += 1;
+            }
+        } else if token > self.retired_contiguous + 1 {
+            self.retired_out_of_order.push(token);
+        }
+    }
+
+    fn drain_ready(&mut self) -> (Vec<Retired>, Vec<ReleaseEntry>) {
+        let settled = self.retired_contiguous;
+        let ready_retired = if self.pending_retired.is_empty() {
+            Vec::new()
+        } else {
+            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_retired)
+                .into_iter()
+                .partition(|(need, _)| *need <= settled);
+            self.pending_retired = keep;
+            ready.into_iter().map(|(_, obj)| obj).collect()
+        };
+        let ready_release = if self.pending_release.is_empty() {
+            Vec::new()
+        } else {
+            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_release)
+                .into_iter()
+                .partition(|(need, ..)| *need <= settled);
+            self.pending_release = keep;
+            ready
+        };
+        (ready_retired, ready_release)
+    }
+
+    fn clear_pending_floor_if_idle(&mut self) {
+        if self.active.is_empty()
+            && self.pending_retired.is_empty()
+            && self.pending_release.is_empty()
+        {
+            self.pending_floor = 0;
+        }
+    }
+}
+
+static SUBMIT_WINDOW: Mutex<SubmitWindow> = Mutex::new(SubmitWindow::new());
+
+struct DisarmRegisteringOnDrop;
+
+impl Drop for DisarmRegisteringOnDrop {
+    fn drop(&mut self) {
+        REGISTERING.fetch_sub(REG_ONE, Ordering::SeqCst);
+    }
+}
+
+struct ActiveGuard {
+    token: Option<u64>,
+}
 
 impl ActiveGuard {
-    fn enter(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Self(counter)
+    fn advance_started(mut self) -> u64 {
+        let token = self.token.take().expect("active submit guard already consumed");
+        let _disarm = DisarmRegisteringOnDrop;
+        let (number, stamp, ready_retired, ready_release) = {
+            let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+            win.complete_token(token);
+            let stamp = number.max(win.pending_floor);
+            let (ready_retired, ready_release) = win.drain_ready();
+            win.clear_pending_floor_if_idle();
+            (number, stamp, ready_retired, ready_release)
+        };
+        stamp_ready_retirements(stamp, ready_retired, ready_release);
+        number
+    }
+
+    fn finish_run_own(mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let _disarm = DisarmRegisteringOnDrop;
+        let (stamp, ready_retired, ready_release) = {
+            let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            win.complete_token(token);
+            let stamp = win.pending_floor.max(STARTED.load(Ordering::SeqCst) + 1);
+            win.pending_floor = stamp;
+            let (ready_retired, ready_release) = win.drain_ready();
+            win.clear_pending_floor_if_idle();
+            (stamp, ready_retired, ready_release)
+        };
+        stamp_ready_retirements(stamp, ready_retired, ready_release);
     }
 }
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let _disarm = DisarmRegisteringOnDrop;
+        let (stamp, ready_retired, ready_release) = {
+            let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            win.complete_token(token);
+            let stamp = STARTED.load(Ordering::SeqCst).max(win.pending_floor);
+            let (ready_retired, ready_release) = win.drain_ready();
+            win.clear_pending_floor_if_idle();
+            (stamp, ready_retired, ready_release)
+        };
+        if ready_retired.is_empty() && ready_release.is_empty() {
+            return;
+        }
+        if stamp <= FINISHED.load(Ordering::SeqCst) {
+            drop((ready_retired, ready_release));
+        } else {
+            stamp_ready_retirements(stamp, ready_retired, ready_release);
+        }
     }
 }
 
-struct PreAdvanceGuard;
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardHookStage {
+    BlockedOnRetireGate,
+    BeforeLock,
+    AfterLock,
+    AfterActivePush,
+}
 
-impl PreAdvanceGuard {
-    fn enter(next_stamp: u64) -> Self {
-        SUBMIT_NEXT_STAMP.store(next_stamp, Ordering::SeqCst);
-        Self
+#[cfg(test)]
+thread_local! {
+    static ENTER_SUBMIT_GUARD_HOOK: std::cell::Cell<Option<(GuardHookStage, Box<dyn FnOnce()>)>> =
+        const { std::cell::Cell::new(None) };
+    static RETIRE_ENTRY_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    static RETIRE_AFTER_ZERO_REG_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn run_enter_submit_guard_hook(stage: GuardHookStage) {
+    ENTER_SUBMIT_GUARD_HOOK.with(|slot| {
+        if let Some((wanted, hook)) = slot.take() {
+            if wanted == stage {
+                hook();
+            } else {
+                slot.set(Some((wanted, hook)));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+fn run_retire_entry_hook() {
+    if let Some(hook) = RETIRE_ENTRY_HOOK.with(|slot| slot.take()) {
+        hook();
     }
 }
 
-impl Drop for PreAdvanceGuard {
-    fn drop(&mut self) {
-        SUBMIT_NEXT_STAMP.store(0, Ordering::SeqCst);
+#[cfg(test)]
+fn run_retire_after_zero_reg_hook() {
+    if let Some(hook) = RETIRE_AFTER_ZERO_REG_HOOK.with(|slot| slot.take()) {
+        hook();
     }
 }
 
-fn retirement_stamp_from(active: bool, started: u64, finished: u64) -> Option<u64> {
-    if !active && started <= finished {
-        None
-    } else if active && started <= finished {
-        Some(started + 1)
-    } else {
-        Some(started)
-    }
-}
-
-/// Computes the quarantine fence stamp (and current `STARTED` count) for
-/// retiring host objects while GPU submissions or `run_own` work may still
-/// touch them.
-///
-/// Loading the active guards, `STARTED`, and `FINISHED` separately without a
-/// global lock is sound because `ActiveGuard::enter` and `PreAdvanceGuard::enter`
-/// use `SeqCst` before `Host::submit` (right after `sweep()`) or `Host::run_own`
-/// touches descriptors, inspects lists, or queues GPU commands:
-/// - In `Host::submit`, `sweep()` runs before `ActiveGuard::enter(&SUBMIT_IN_PROGRESS)`
-///   so unreferenced idle drops (idle shadow windows and staged descriptors)
-///   still drop immediately when `started <= finished`, while any in-flight
-///   work (`started > finished`) still defers them via `Some(started)`.
-/// - Any `retire` / `retire_release` that observes `active == false` and
-///   `started <= finished` linearizes before `ActiveGuard::enter`, i.e., before
-///   `Host::submit` (post-`sweep`) or `Host::run_own` inspects descriptors/lists
-///   or submits GPU work, so an immediate drop is safe.
-/// - Any `retire` / `retire_release` after `ActiveGuard::enter` /
-///   `PreAdvanceGuard::enter` sees the active guard and receives
-///   `Some(started + 1)` even before `STARTED` advances (and even if an earlier
-///   `late` flight has `started > finished`).
-///
-/// Lock and completion invariant for `started + 1`:
-/// - `Host::submit` holds `self.submitted` continuously across `sweep()`,
-///   `ActiveGuard::enter(&SUBMIT_IN_PROGRESS)`, `STARTED.fetch_add(1)`
-///   (`this_submission = started + 1`), `ExecuteCommandLists`, and `Signal`
-///   (`fences[queue]`, or `fences[GRAPHICS]` for synchronous `!late`
-///   submissions). Its completion is buried either synchronously at the end of
-///   `Host::submit` (`FINISHED.store` + `bury`, after waiting on
-///   `fences[GRAPHICS]`) or, for `late` flights, when `relay_worker` lands
-///   the flight (`FINISHED.store` + `bury`).
-/// - `Host::run_own` acquires `self.submitted` *before* entering
-///   `ActiveGuard::enter(&RUN_OWN_ACTIVE)`, executes on `queues[GRAPHICS]`,
-///   signals `dlssfg`'s fence, signals `self.fences[GRAPHICS]` via
-///   `self.signal` (recording that mark in `self.run_own_fence`), and calls
-///   `card_sent` before dropping `_active` and then `_submitted`. Because
-///   `_active` drops before `_submitted`, `Host::run_own` cannot enter
-///   `RUN_OWN_ACTIVE` while a `Host::submit` holds `self.submitted` ahead of
-///   it, and the next `Host::submit` claiming `started + 1` cannot advance
-///   `STARTED` or queue work ahead of `run_own`'s list:
-///   - If that submission runs on `queues[GRAPHICS]` (sync `!late` or `late`),
-///     `fences[GRAPHICS]` completes behind `run_own`'s list by FIFO order.
-///   - If it is a `late` `COMPUTE` submission, `Sent`/`Flight` captures
-///     `after_graphics = self.run_own_fence`, and `flight_wait` /
-///     `next_landable` prevent `relay_worker` from landing the flight (and
-///     advancing `FINISHED` / calling `bury(started + 1)`) until
-///     `fences[GRAPHICS]` has also reached `after_graphics`.
-///   Objects stamped `started + 1` during `RUN_OWN_ACTIVE > 0` (including when
-///   a prior `late` flight still has `started > finished`) therefore remain
-///   quarantined until `run_own`'s graphics work and `started + 1` have both
-///   completed.
-fn retirement_stamp_state() -> (Option<u64>, u64) {
-    let run_own = RUN_OWN_ACTIVE.load(Ordering::SeqCst) > 0;
-    let submit = SUBMIT_IN_PROGRESS.load(Ordering::SeqCst) > 0;
-    let pre_stamp = SUBMIT_NEXT_STAMP.load(Ordering::SeqCst);
-    let started = STARTED.load(Ordering::SeqCst);
-    let finished = FINISHED.load(Ordering::SeqCst);
-    let stamp = if run_own {
-        Some(started + 1)
-    } else if pre_stamp != 0 {
-        Some(pre_stamp.max(started))
-    } else {
-        retirement_stamp_from(submit, started, finished)
+fn enter_submit_guard() -> ActiveGuard {
+    let mut spins = 0u32;
+    let token = loop {
+        let cur = REGISTERING.load(Ordering::SeqCst);
+        if retire_gate_count(cur) != 0 || reg_count(cur) >= REG_COUNT_MAX {
+            #[cfg(test)]
+            if retire_gate_count(cur) != 0 {
+                run_enter_submit_guard_hook(GuardHookStage::BlockedOnRetireGate);
+            }
+            if spins < 64 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            continue;
+        }
+        assert!((cur & REG_TOKEN_MASK) < REG_TOKEN_MASK, "REGISTERING token overflow");
+        if REGISTERING
+            .compare_exchange(cur, cur + REG_ONE + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break (cur & REG_TOKEN_MASK) + 1;
+        }
+        std::hint::spin_loop();
     };
-    (stamp, started)
+    let guard = ActiveGuard { token: Some(token) };
+    #[cfg(test)]
+    run_enter_submit_guard_hook(GuardHookStage::BeforeLock);
+    let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    run_enter_submit_guard_hook(GuardHookStage::AfterLock);
+    win.active.push(token);
+    #[cfg(test)]
+    run_enter_submit_guard_hook(GuardHookStage::AfterActivePush);
+    drop(win);
+    guard
 }
 
-fn pending_retirement_stamp() -> Option<u64> {
-    retirement_stamp_state().0
+fn stamp_ready_retirements(
+    stamp: u64,
+    ready_retired: Vec<Retired>,
+    ready_release: Vec<ReleaseEntry>,
+) {
+    if !ready_retired.is_empty() {
+        let drop_now = {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            if stamp <= FINISHED.load(Ordering::SeqCst) {
+                ready_retired
+            } else {
+                let count = ready_retired.len();
+                retired.extend(ready_retired.into_iter().map(|obj| (stamp, obj)));
+                RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
+                Vec::new()
+            }
+        };
+        drop(drop_now);
+    }
+    if !ready_release.is_empty() {
+        let drop_now = {
+            let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+            if stamp <= FINISHED.load(Ordering::SeqCst) {
+                ready_release
+            } else {
+                let count = ready_release.len();
+                retired.extend(ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)));
+                RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
+                Vec::new()
+            }
+        };
+        drop(drop_now);
+    }
 }
 
 /// Host submissions started so far, and the number up to which they have
@@ -264,14 +525,6 @@ fn pending_retirement_stamp() -> Option<u64> {
 /// still run once the second has reached it.
 pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
-}
-
-/// Safe quarantine fence value for deferring GPU-visible frees even while a
-/// `Host::submit` or `Host::run_own` is active before `STARTED` advances.
-#[cfg(test)]
-pub(crate) fn safe_stamp() -> u64 {
-    let (stamp, started) = retirement_stamp_state();
-    stamp.unwrap_or(started)
 }
 
 /// A list of ours sent ahead of a submission, open, and the lease of the
@@ -985,6 +1238,12 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether [`Host::sweep`] should run [`sweep`] before a submission starts.
+#[inline]
+fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
+    !behind || now > last_swept + SWEEP_SETTLE_MS
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -1300,16 +1559,43 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let Some(stamp) = pending_retirement_stamp() else {
+    #[cfg(test)]
+    run_retire_entry_hook();
+    if let Some(_gate) = try_enter_idle_retire_gate() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
+    }
+    let started = {
+        let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
+        if last_token > win.retired_contiguous {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            win.pending_retired.push((last_token, Retired(Box::new(object))));
+            return;
+        }
+        STARTED.load(Ordering::SeqCst)
     };
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((stamp, Retired(Box::new(object))));
+    if started <= FINISHED.load(Ordering::SeqCst) {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    let drop_now = {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if started <= FINISHED.load(Ordering::SeqCst) {
+            Some(object)
+        } else {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            retired.push((started, Retired(Box::new(object))));
+            RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    };
+    if let Some(object) = drop_now {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+    }
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
@@ -1323,16 +1609,43 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let Some(stamp) = pending_retirement_stamp() else {
+    #[cfg(test)]
+    run_retire_entry_hook();
+    if let Some(_gate) = try_enter_idle_retire_gate() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
+    }
+    let started = {
+        let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
+        if last_token > win.retired_contiguous {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            win.pending_release.push((last_token, bytes, Box::new(object)));
+            return;
+        }
+        STARTED.load(Ordering::SeqCst)
     };
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((stamp, bytes, Box::new(object)));
+    if started <= FINISHED.load(Ordering::SeqCst) {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    let drop_now = {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        if started <= FINISHED.load(Ordering::SeqCst) {
+            Some(object)
+        } else {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            retired.push((started, bytes, Box::new(object)));
+            RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    };
+    if let Some(object) = drop_now {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+    }
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -1378,6 +1691,9 @@ fn bury(finished: u64) {
                 .into_iter()
                 .partition(|(at, _)| *at <= finished);
             *retired = keep;
+            if !done.is_empty() {
+                RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+            }
             done
         }
     };
@@ -1391,6 +1707,9 @@ fn bury(finished: u64) {
             .into_iter()
             .partition(|(at, ..)| *at <= finished);
         *retired = keep;
+        if !done.is_empty() {
+            RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+        }
         done
     };
     if release_done.is_empty() {
@@ -1454,10 +1773,35 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the memory line (`crate::shadow::memory_line`): the objects that
-/// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
+/// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`],
+/// and any pre-[`STARTED`] [`SUBMIT_WINDOW`] items).
+///
+/// Lock-free when truly idle: masking [`REGISTERING`] to active submitter
+/// count plus monotonic token (`ACTIVE_OR_TOKEN_MASK`) ignores concurrent idle
+/// retire-gate depth; if `reg_count == 0` both before and after observing
+/// `RETIRED_QUEUED == 0` with identical registration token, no submitter was
+/// active or entered anywhere in that interval, so `SUBMIT_WINDOW` and
+/// in-transit batches were empty at the instant `RETIRED_QUEUED == 0` was read.
 pub(crate) fn retired_waiting() -> usize {
+    const ACTIVE_OR_TOKEN_MASK: u64 = REG_COUNT_MASK | REG_TOKEN_MASK;
+    let reg = REGISTERING.load(Ordering::SeqCst) & ACTIVE_OR_TOKEN_MASK;
+    if reg_count(reg) == 0
+        && RETIRED_QUEUED.load(Ordering::SeqCst) == 0
+        && (REGISTERING.load(Ordering::SeqCst) & ACTIVE_OR_TOKEN_MASK) == reg
+    {
+        return 0;
+    }
+    let pending = if reg_count(reg) == 0
+        && (REGISTERING.load(Ordering::SeqCst) & ACTIVE_OR_TOKEN_MASK) == reg
+    {
+        0
+    } else {
+        let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        win.pending_retired.len() + win.pending_release.len()
+    };
     let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
+    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    retired + release + pending
 }
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -9267,7 +9611,7 @@ impl Host {
             }
         }
         if last > 0 {
-            FINISHED.store(last, Ordering::Release);
+            FINISHED.store(last, Ordering::SeqCst);
             presents_landed(last);
         }
         self.log_messages();
@@ -10003,87 +10347,117 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     ///
-    /// Serialized against `Host::submit` via `self.submitted`: acquires
-    /// `self.submitted` before entering `RUN_OWN_ACTIVE`, and holds it across
-    /// `ExecuteCommandLists`, `Signal(fence, value)`, `self.signal` on
-    /// `fences[GRAPHICS]` (recorded in `self.run_own_fence`), and `card_sent`
-    /// (dropping `_active` before releasing `self.submitted`) so `Host::submit`
+    /// Enters [`enter_submit_guard`] before locking `self.submitted` (matching
+    /// [`Host::submit`] and [`Host::execute_own`] lock order), and holds
+    /// `self.submitted` across `ExecuteCommandLists`, `Signal(fence, value)`,
+    /// `self.signal` on `fences[GRAPHICS]` (recorded in `self.run_own_fence`),
+    /// `card_sent`, and [`ActiveGuard::finish_run_own`] so `Host::submit`
     /// cannot advance `STARTED` ahead of this list and `late` `COMPUTE`
     /// flights cannot land and `bury(started + 1)` before `fences[GRAPHICS]`
     /// completes this mark.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         let cmd: ID3D12CommandList = list.cast()?;
+        let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let _active = ActiveGuard::enter(&RUN_OWN_ACTIVE);
         // SAFETY: a closed list, our queue and the caller's fence, serialized
-        // against `Host::submit` by `self.submitted`.
+        // against `Host::submit` and `Host::execute_own` by `self.submitted`.
         let signalled = unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd)]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)
         };
-        let mark = self.signal(&mut submitted, crate::queues::GRAPHICS)?;
-        self.run_own_fence.store(mark, Ordering::Release);
+        let mark = self.signal(&mut submitted, crate::queues::GRAPHICS);
+        if let Ok(m) = &mark {
+            self.run_own_fence.store(*m, Ordering::Release);
+        }
         self.card_sent(crate::queues::GRAPHICS);
+        active.finish_run_own();
+        mark?;
         signalled
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
-    /// others. The caller keeps the list and does not reset it before the
-    /// submission whose number comes back has finished ([`FINISHED`]); 0 if
-    /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    /// others. `textures` are the title textures the copy or plane draws
+    /// read (and bracket if needed), so any active compute flight touching
+    /// them finishes before the present copy runs. The caller keeps the
+    /// list and does not reset it before the submission whose number comes
+    /// back has finished ([`FINISHED`]).
+    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
-            return 0;
+        let active = enter_submit_guard();
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let was_working = working(true);
+        submitting(1, 1);
+        self.sweep(&mut submitted, true);
+        let number = active.advance_started();
+        crate::queues::submitted(crate::queues::GRAPHICS);
+        self.object_send(number);
+        let from = submitted[crate::queues::GRAPHICS];
+        let mut touch = Touch { from, ..Touch::default() };
+        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
+            for key in textures {
+                touch.textures.insert(key, TexUse { write: false, bracket: true });
+            }
+            self.graphics_lists(&touch, 0);
+        }
+        let fence = crate::submitzones::host(|| {
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+        });
+        self.card_sent(crate::queues::GRAPHICS);
+        let fence = match fence {
+            Ok(fence) => fence,
+            Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
-        let number = sent.number;
+        let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
+        let sent_at = crate::cardzones::sent_at();
+        submitting(0, 0);
+        working(was_working);
         {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
-            *flying += 1;
-            items.push(Late::Run(Flight {
+            line.lists += 1;
+            line.line.push(Late::Run(Flight {
                 number,
-                queue: sent.queue,
-                fence: sent.fence,
-                after_graphics: sent.after_graphics,
+                queue: crate::queues::GRAPHICS,
+                fence,
+                after_graphics: 0,
                 lists: Vec::new(),
                 order: Vec::new(),
-                card: sent.card,
-                back: sent.back,
-                closed: sent.closed,
-                backs: sent.backs,
-                touch: sent.touch,
-                layers: sent.layers,
-                sent_at: sent.sent_at,
+                card: None,
+                back: Vec::new(),
+                closed: Vec::new(),
+                backs: Vec::new(),
+                touch: Some(FlightTouch::Ready(Box::new(touch))),
+                layers,
+                sent_at,
             }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
         number
+    }
+
+    /// Runs [`sweep`] under the submission lock (`_submitted`) before a
+    /// submission counts as started: immediately when no flights are in the
+    /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
+    fn sweep(&self, _submitted: &mut [u64; 2], late: bool) {
+        tick();
+        let behind = late && flying();
+        // Before this submission counts as started: what the sweep lets go
+        // of is named by no list, and nothing runs now (behind flights the
+        // sweep waits for a submission that finds none in the air: there is
+        // one at every present).
+        // When flights stay in the air beyond `SWEEP_SETTLE_MS`, run sweep
+        // without draining the GPU pipeline: stage::sweep and shadow::let_go_idle
+        // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
+        // retirement (`retire_release`).
+        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms();
+        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        }
     }
 
     /// Waits until the thread that lands flights ([`relay_worker`]) has
@@ -10115,6 +10489,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -10161,33 +10536,7 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
-        tick();
-        let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // Run sweep without draining the GPU pipeline: stage::sweep and
-            // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
-            // refcounts, and deferred retirement (`retire_release`).
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        }
-        // Enter the active-submit guard right after `sweep()` so unreferenced
-        // idle sweeps (shadow windows, staged descriptors) still drop immediately
-        // when `started <= finished`, while protecting descriptor/slot work,
-        // list inspection, and GPU submission before `STARTED.fetch_add(1)`
-        // (with no early return between guard entry and `STARTED` advancing).
-        // `self.submitted` remains held from `STARTED.fetch_add(1)` through
-        // `ExecuteCommandLists` and `Signal` so graphics queue order matches
-        // submission numbering against `Host::run_own`.
-        let _active = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
-        let _pre_advance = PreAdvanceGuard::enter(STARTED.load(Ordering::SeqCst) + 1);
+        self.sweep(&mut submitted, late);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -10195,8 +10544,7 @@ impl Host {
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
-        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-        drop(_pre_advance);
+        let this_submission = active.advance_started();
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -10740,7 +11088,7 @@ impl Host {
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
-        FINISHED.store(this_submission, Ordering::Release);
+        FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -14906,6 +15254,1148 @@ mod meter_tests {
     }
 }
 
+/// Computes the swap-chain back buffer's end-of-present transitions around
+/// `overlay::record`: `(to_overlay, to_present)`, where `to_overlay` moves
+/// `back` into `COPY_DEST` only when `overlay_shown` is true, and
+/// `to_present` returns `back` to `PRESENT` from `COPY_DEST` (when the
+/// overlay ran) or directly from `state` (otherwise).
+fn present_back_end_transitions(
+    state: D3D12_RESOURCE_STATES,
+    overlay_shown: bool,
+) -> (
+    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+) {
+    if overlay_shown {
+        let to_overlay =
+            (state != D3D12_RESOURCE_STATE_COPY_DEST).then_some((state, D3D12_RESOURCE_STATE_COPY_DEST));
+        // `overlay::record` expects `back` in `COPY_DEST` and leaves it there.
+        let to_present = Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
+        (to_overlay, to_present)
+    } else {
+        let to_present =
+            (state != D3D12_RESOURCE_STATE_PRESENT).then_some((state, D3D12_RESOURCE_STATE_PRESENT));
+        (None, to_present)
+    }
+}
+
+#[cfg(test)]
+mod present_back_transitions_tests {
+    use super::*;
+
+    fn post_frame_back_state(whole: bool, drawn: bool, capture: bool) -> D3D12_RESOURCE_STATES {
+        let mut state = D3D12_RESOURCE_STATE_PRESENT;
+        if whole {
+            state = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+        if drawn {
+            state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
+        if capture && drawn {
+            state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        }
+        state
+    }
+
+    #[test]
+    fn skips_copy_dest_bounce_when_overlay_is_hidden() {
+        for whole in [false, true] {
+            for drawn in [false, true] {
+                for capture in [false, true] {
+                    let state = post_frame_back_state(whole, drawn, capture);
+
+                    let hidden = present_back_end_transitions(state, false);
+                    assert_eq!(hidden.0, None, "whole={whole} drawn={drawn} capture={capture}");
+                    match (whole, drawn, capture) {
+                        (_, true, true) => {
+                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)));
+                        }
+                        (_, true, false) => {
+                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)));
+                        }
+                        (true, false, _) => {
+                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
+                        }
+                        (false, false, _) => {
+                            assert_eq!(hidden.1, None);
+                        }
+                    }
+
+                    let shown = present_back_end_transitions(state, true);
+                    match (whole, drawn, capture) {
+                        (true, false, _) => assert_eq!(shown.0, None),
+                        _ => assert_eq!(shown.0, Some((state, D3D12_RESOURCE_STATE_COPY_DEST))),
+                    }
+                    assert_eq!(shown.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn present_touch_orders_compute_writes_to_presented_textures() {
+        let mut present = Touch { from: 4, ..Touch::default() };
+        present.textures.insert(0x1000, TexUse { write: false, bracket: true });
+        present.textures.insert(0x2000, TexUse { write: false, bracket: true });
+
+        let mut compute_writes_shown = Touch::default();
+        compute_writes_shown.textures.insert(0x1000, TexUse { write: true, bracket: false });
+        let shared = meet(&present, &compute_writes_shown);
+        assert!(shared.order);
+        assert!(shared.textures);
+
+        let mut compute_writes_other = Touch::default();
+        compute_writes_other.textures.insert(0x3000, TexUse { write: true, bracket: false });
+        let disjoint = meet(&present, &compute_writes_other);
+        assert!(!disjoint.order);
+        assert!(!disjoint.textures);
+    }
+}
+
+#[cfg(test)]
+mod execute_own_retirement_tests {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    pub(super) struct StateGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        started: u64,
+        finished: u64,
+        registering: u64,
+        retired_contiguous: u64,
+    }
+
+    impl StateGuard {
+        fn clear_thread_hooks() {
+            ENTER_SUBMIT_GUARD_HOOK.with(|slot| {
+                let _ = slot.take();
+            });
+            RETIRE_ENTRY_HOOK.with(|slot| {
+                let _ = slot.take();
+            });
+            RETIRE_AFTER_ZERO_REG_HOOK.with(|slot| {
+                let _ = slot.take();
+            });
+        }
+
+        pub(super) fn enter(started: u64, finished: u64) -> Self {
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Self::clear_thread_hooks();
+            let prev_started = STARTED.swap(started, Ordering::SeqCst);
+            let prev_finished = FINISHED.swap(finished, Ordering::SeqCst);
+            let prev_registering = REGISTERING.swap(0, Ordering::SeqCst);
+            let retired_contiguous = {
+                let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = win.retired_contiguous;
+                win.retired_contiguous = 0;
+                win.retired_out_of_order.clear();
+                win.active.clear();
+                win.pending_retired.clear();
+                win.pending_release.clear();
+                win.pending_floor = 0;
+                prev
+            };
+            {
+                let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+                retired.clear();
+                release.clear();
+                RETIRED_QUEUED.store(0, Ordering::SeqCst);
+            }
+            Self {
+                _lock: lock,
+                started: prev_started,
+                finished: prev_finished,
+                registering: prev_registering,
+                retired_contiguous,
+            }
+        }
+    }
+
+    impl Drop for StateGuard {
+        fn drop(&mut self) {
+            Self::clear_thread_hooks();
+            {
+                let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+                retired.clear();
+                release.clear();
+                RETIRED_QUEUED.store(0, Ordering::SeqCst);
+            }
+            {
+                let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                win.active.clear();
+                win.retired_out_of_order.clear();
+                win.pending_retired.clear();
+                win.pending_release.clear();
+                win.pending_floor = 0;
+                win.retired_contiguous = self.retired_contiguous;
+            }
+            REGISTERING.store(self.registering, Ordering::SeqCst);
+            STARTED.store(self.started, Ordering::SeqCst);
+            FINISHED.store(self.finished, Ordering::SeqCst);
+        }
+    }
+
+    struct FlagOnDrop(Arc<AtomicBool>);
+    impl Drop for FlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn wait_for_flag(flag: &AtomicBool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !flag.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    #[test]
+    fn execute_own_active_guard_defers_retire_until_submission_finishes() {
+        let _state = StateGuard::enter(10, 10);
+
+        // Idle: immediate drop when no submit/execute_own is active and STARTED <= FINISHED.
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+        let idle = Arc::new(AtomicBool::new(false));
+        retire(FlagOnDrop(idle.clone()));
+        assert!(idle.load(Ordering::SeqCst));
+
+        // Simulate `execute_own` active before `STARTED` advances (`started == finished == 10`).
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_release = Arc::new(AtomicBool::new(false));
+        let guard = enter_submit_guard();
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 1);
+
+        retire(FlagOnDrop(retired.clone()));
+        retire_release(64, FlagOnDrop(retired_release.clone()));
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+
+        // Advancing `STARTED` to 11 drains pending items and stamps them 11.
+        assert_eq!(guard.advance_started(), 11);
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+
+        // `bury(10)` must keep items stamped for submission 11; `bury(11)` drops them.
+        bury(10);
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+
+        FINISHED.store(11, Ordering::SeqCst);
+        bury(11);
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(wait_for_flag(&retired_release));
+
+        // Unwind inside guarded scope releases pending items without stranding when idle.
+        let unwound = Arc::new(AtomicBool::new(false));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = enter_submit_guard();
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 1);
+            retire(FlagOnDrop(unwound.clone()));
+            panic!("simulated unwind before STARTED");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+        assert!(unwound.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn execute_own_active_guard_concurrent_retire_in_pre_started_window() {
+        let _state = StateGuard::enter(20, 20);
+        let entered_window = Arc::new(Barrier::new(2));
+        let retired_queued = Arc::new(Barrier::new(2));
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_release = Arc::new(AtomicBool::new(false));
+
+        let submitter = {
+            let entered_window = Arc::clone(&entered_window);
+            let retired_queued = Arc::clone(&retired_queued);
+            std::thread::spawn(move || {
+                let guard = enter_submit_guard();
+                entered_window.wait();
+                retired_queued.wait();
+                assert_eq!(guard.advance_started(), 21);
+            })
+        };
+
+        entered_window.wait();
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 1);
+        retire(FlagOnDrop(retired.clone()));
+        retire_release(128, FlagOnDrop(retired_release.clone()));
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+        retired_queued.wait();
+        submitter.join().unwrap();
+
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+        assert_eq!(STARTED.load(Ordering::SeqCst), 21);
+
+        bury(20);
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+
+        FINISHED.store(21, Ordering::SeqCst);
+        bury(21);
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(wait_for_flag(&retired_release));
+    }
+
+    #[test]
+    fn execute_own_active_guard_covers_multiple_concurrent_submitters_and_barging() {
+        let _state = StateGuard::enter(30, 30);
+        let both_entered = Arc::new(Barrier::new(3));
+        let release_t1 = Arc::new(Barrier::new(2));
+        let release_t2 = Arc::new(Barrier::new(2));
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_release = Arc::new(AtomicBool::new(false));
+
+        let t1 = {
+            let both_entered = Arc::clone(&both_entered);
+            let release_t1 = Arc::clone(&release_t1);
+            std::thread::spawn(move || {
+                let g1 = enter_submit_guard();
+                both_entered.wait();
+                release_t1.wait();
+                assert_eq!(g1.advance_started(), 32);
+            })
+        };
+        let t2 = {
+            let both_entered = Arc::clone(&both_entered);
+            let release_t2 = Arc::clone(&release_t2);
+            std::thread::spawn(move || {
+                let g2 = enter_submit_guard();
+                both_entered.wait();
+                release_t2.wait();
+                assert_eq!(g2.advance_started(), 33);
+            })
+        };
+
+        both_entered.wait();
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 2);
+        retire(FlagOnDrop(retired.clone()));
+        retire_release(128, FlagOnDrop(retired_release.clone()));
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+
+        // Third submitter enters AFTER retire and barges ahead to claim submission 31 first.
+        let barger = enter_submit_guard();
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 3);
+        assert_eq!(barger.advance_started(), 31);
+        FINISHED.store(31, Ordering::SeqCst);
+        bury(31);
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+
+        // T1 advances to 32 while T2 is still pre-STARTED; objects remain protected through 32.
+        release_t1.wait();
+        t1.join().unwrap();
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 1);
+        FINISHED.store(32, Ordering::SeqCst);
+        bury(32);
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+
+        // T2 finally claims 33; pending items stamp at 33 and survive until 33 completes.
+        release_t2.wait();
+        t2.join().unwrap();
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+        assert_eq!(STARTED.load(Ordering::SeqCst), 33);
+        bury(32);
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+
+        FINISHED.store(33, Ordering::SeqCst);
+        bury(33);
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(wait_for_flag(&retired_release));
+    }
+
+    #[test]
+    fn execute_own_retire_synchronizes_with_mid_registration_guard_entry() {
+        fn check_mid_registration_window(
+            base: u64,
+            stage: GuardHookStage,
+            do_retire: impl FnOnce(FlagOnDrop),
+        ) {
+            let _state = StateGuard::enter(base, base);
+            let guard_paused = Arc::new(Barrier::new(2));
+            let retire_entered = Arc::new(Barrier::new(2));
+            let guard_ready = Arc::new(Barrier::new(2));
+            let before_advance = Arc::new(Barrier::new(2));
+            let dropped = Arc::new(AtomicBool::new(false));
+
+            let submitter = {
+                let guard_paused = Arc::clone(&guard_paused);
+                let retire_entered = Arc::clone(&retire_entered);
+                let guard_ready = Arc::clone(&guard_ready);
+                let before_advance = Arc::clone(&before_advance);
+                std::thread::spawn(move || {
+                    ENTER_SUBMIT_GUARD_HOOK.with(|slot| {
+                        slot.set(Some((
+                            stage,
+                            Box::new(move || {
+                                assert_eq!(registering_count(), 1);
+                                if stage == GuardHookStage::BeforeLock {
+                                    assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+                                }
+                                guard_paused.wait();
+                                retire_entered.wait();
+                                for _ in 0..64 {
+                                    std::thread::yield_now();
+                                }
+                            }),
+                        )));
+                    });
+                    let guard = enter_submit_guard();
+                    guard_ready.wait();
+                    before_advance.wait();
+                    assert_eq!(guard.advance_started(), base + 1);
+                })
+            };
+
+            guard_paused.wait();
+            assert!(try_enter_idle_retire_gate().is_none());
+            RETIRE_ENTRY_HOOK.with(|slot| {
+                slot.set(Some(Box::new(move || {
+                    assert!(try_enter_idle_retire_gate().is_none());
+                    retire_entered.wait();
+                })));
+            });
+
+            do_retire(FlagOnDrop(Arc::clone(&dropped)));
+            assert!(!dropped.load(Ordering::SeqCst));
+            guard_ready.wait();
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 1);
+            assert_eq!(retired_waiting(), 1);
+
+            before_advance.wait();
+            submitter.join().unwrap();
+
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+            assert_eq!(STARTED.load(Ordering::SeqCst), base + 1);
+            bury(base);
+            assert!(!dropped.load(Ordering::SeqCst));
+
+            FINISHED.store(base + 1, Ordering::SeqCst);
+            bury(base + 1);
+            assert!(wait_for_flag(&dropped));
+            assert_eq!(retired_waiting(), 0);
+        }
+
+        for (i, stage) in [
+            GuardHookStage::BeforeLock,
+            GuardHookStage::AfterLock,
+            GuardHookStage::AfterActivePush,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = 40 + (i as u64) * 20;
+            check_mid_registration_window(base, stage, retire);
+            check_mid_registration_window(base + 10, stage, |item| retire_release(128, item));
+        }
+    }
+
+    #[test]
+    fn idle_fast_path_is_genuinely_lock_free_when_mutexes_are_held() {
+        let _state = StateGuard::enter(120, 120);
+        {
+            let gate = try_enter_idle_retire_gate();
+            assert!(gate.is_some());
+            assert_eq!(retire_gate_depth(), 1);
+        }
+        assert_eq!(retire_gate_depth(), 0);
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+
+        let all_locked = Arc::new(Barrier::new(2));
+        let release_all_locks = Arc::new(Barrier::new(2));
+
+        let holder = {
+            let all_locked = Arc::clone(&all_locked);
+            let release_all_locks = Arc::clone(&release_all_locks);
+            std::thread::spawn(move || {
+                let win = SUBMIT_WINDOW.lock().unwrap();
+                let retired = RETIRED.lock().unwrap();
+                let release = RETIRED_RELEASE.lock().unwrap();
+                all_locked.wait();
+                release_all_locks.wait();
+                drop((release, retired, win));
+            })
+        };
+
+        all_locked.wait();
+
+        // `retire`, `retire_release`, and `retired_waiting` must all complete
+        // without locking `SUBMIT_WINDOW`, `RETIRED`, or `RETIRED_RELEASE` when
+        // truly idle (all three mutexes are currently held by `holder`).
+        let dropped_retired = Arc::new(AtomicBool::new(false));
+        let dropped_release = Arc::new(AtomicBool::new(false));
+        retire(FlagOnDrop(Arc::clone(&dropped_retired)));
+        retire_release(64, FlagOnDrop(Arc::clone(&dropped_release)));
+        assert!(dropped_retired.load(Ordering::SeqCst));
+        assert!(dropped_release.load(Ordering::SeqCst));
+        assert_eq!(retire_gate_depth(), 0);
+        assert_eq!(retired_waiting(), 0);
+        {
+            // Holding an idle retire gate must not cause `retired_waiting()` to
+            // fall back to locking `SUBMIT_WINDOW` / `RETIRED` / `RETIRED_RELEASE`.
+            let _gate = try_enter_idle_retire_gate().expect("idle gate should enter");
+            assert_eq!(retire_gate_depth(), 1);
+            assert_eq!(retired_waiting(), 0);
+        }
+        assert_eq!(retire_gate_depth(), 0);
+
+        release_all_locks.wait();
+        holder.join().unwrap();
+
+        // When an item IS queued in `RETIRED` (not truly idle) while no submitter
+        // is registering, `retired_waiting` must NOT falsely return `0` and must
+        // still avoid locking `SUBMIT_WINDOW`.
+        STARTED.store(121, Ordering::SeqCst);
+        let queued = Arc::new(AtomicBool::new(false));
+        retire(FlagOnDrop(Arc::clone(&queued)));
+        assert!(!queued.load(Ordering::SeqCst));
+
+        let win_locked = Arc::new(Barrier::new(2));
+        let release_win = Arc::new(Barrier::new(2));
+        let win_holder = {
+            let win_locked = Arc::clone(&win_locked);
+            let release_win = Arc::clone(&release_win);
+            std::thread::spawn(move || {
+                let _win = SUBMIT_WINDOW.lock().unwrap();
+                win_locked.wait();
+                release_win.wait();
+            })
+        };
+        win_locked.wait();
+        assert_eq!(retired_waiting(), 1);
+        release_win.wait();
+        win_holder.join().unwrap();
+
+        FINISHED.store(121, Ordering::SeqCst);
+        bury(121);
+        assert!(queued.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+    }
+
+    #[test]
+    fn concurrent_submit_registration_and_retire_stress_never_drops_early() {
+        const MAX_RETIRES: usize = 6000;
+
+        struct DropClearsAlive {
+            idx: usize,
+            alive: Arc<Vec<AtomicBool>>,
+        }
+        impl Drop for DropClearsAlive {
+            fn drop(&mut self) {
+                self.alive[self.idx].store(false, Ordering::SeqCst);
+            }
+        }
+
+        let _state = StateGuard::enter(200, 200);
+        let premature = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(
+            (0..=MAX_RETIRES)
+                .map(|_| AtomicBool::new(true))
+                .collect::<Vec<_>>(),
+        );
+        let current_slot = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(4));
+        let done = Arc::new(AtomicBool::new(false));
+        let completions = Arc::new(Mutex::new((200u64, BTreeSet::<u64>::new())));
+
+        let mut handles = Vec::new();
+        for s in 0..2usize {
+            let start = Arc::clone(&start);
+            let alive = Arc::clone(&alive);
+            let current_slot = Arc::clone(&current_slot);
+            let premature = Arc::clone(&premature);
+            let completions = Arc::clone(&completions);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                for step in 0..1200u32 {
+                    let early_observed = Arc::new(AtomicUsize::new(MAX_RETIRES));
+                    let mode = (step as usize + s) & 3;
+                    if mode == 1 || mode == 2 {
+                        let stage = if mode == 1 {
+                            GuardHookStage::BeforeLock
+                        } else {
+                            GuardHookStage::AfterLock
+                        };
+                        let current_slot = Arc::clone(&current_slot);
+                        let early_observed = Arc::clone(&early_observed);
+                        ENTER_SUBMIT_GUARD_HOOK.with(|slot| {
+                            slot.set(Some((
+                                stage,
+                                Box::new(move || {
+                                    early_observed
+                                        .store(current_slot.load(Ordering::SeqCst), Ordering::SeqCst);
+                                    std::thread::yield_now();
+                                }),
+                            )));
+                        });
+                    }
+
+                    let guard = enter_submit_guard();
+                    let early_idx = early_observed.load(Ordering::SeqCst);
+                    let pre_started_idx = current_slot.load(Ordering::SeqCst);
+                    if !alive[early_idx].load(Ordering::SeqCst)
+                        || !alive[pre_started_idx].load(Ordering::SeqCst)
+                    {
+                        premature.store(true, Ordering::SeqCst);
+                    }
+                    if step & 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                    if !alive[early_idx].load(Ordering::SeqCst)
+                        || !alive[pre_started_idx].load(Ordering::SeqCst)
+                    {
+                        premature.store(true, Ordering::SeqCst);
+                    }
+
+                    let number = guard.advance_started();
+                    if step & 3 == 0 {
+                        std::thread::yield_now();
+                    }
+
+                    {
+                        let mut comp = completions.lock().unwrap();
+                        // `number` has not been marked completed yet, so `FINISHED < number`
+                        // holds strictly here; neither `early_idx` nor `pre_started_idx`
+                        // may have been dropped yet.
+                        assert!(FINISHED.load(Ordering::SeqCst) < number);
+                        if !alive[early_idx].load(Ordering::SeqCst)
+                            || !alive[pre_started_idx].load(Ordering::SeqCst)
+                        {
+                            premature.store(true, Ordering::SeqCst);
+                        }
+                        let (settled, pending_set) = &mut *comp;
+                        pending_set.insert(number);
+                        loop {
+                            let next = *settled + 1;
+                            if !pending_set.remove(&next) {
+                                break;
+                            }
+                            *settled = next;
+                            FINISHED.store(next, Ordering::SeqCst);
+                            bury(next);
+                        }
+                    }
+
+                    // Periodically pause briefly when caught up so `try_enter_idle_retire_gate`
+                    // and `retired_waiting` exercise the idle lock-free path under contention.
+                    if step & 15 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        for r in 0..2usize {
+            let start = Arc::clone(&start);
+            let done = Arc::clone(&done);
+            let alive = Arc::clone(&alive);
+            let current_slot = Arc::clone(&current_slot);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let mut iter = 0u64;
+                loop {
+                    let claimed =
+                        current_slot.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                            if cur < MAX_RETIRES && (!done.load(Ordering::Relaxed) || cur < 400) {
+                                Some(cur + 1)
+                            } else {
+                                None
+                            }
+                        });
+                    let Ok(idx) = claimed else {
+                        if done.load(Ordering::Relaxed) || current_slot.load(Ordering::Relaxed) >= MAX_RETIRES {
+                            break;
+                        }
+                        std::thread::yield_now();
+                        continue;
+                    };
+                    let item = DropClearsAlive {
+                        idx,
+                        alive: Arc::clone(&alive),
+                    };
+                    if (iter + r as u64) & 1 == 0 {
+                        retire(item);
+                    } else {
+                        retire_release(32, item);
+                    }
+                    if iter & 15 == 0 {
+                        let _ = retired_waiting();
+                    }
+                    iter += 1;
+                }
+            }));
+        }
+
+        for h in handles.drain(..2) {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_started = STARTED.load(Ordering::SeqCst);
+        FINISHED.store(final_started, Ordering::SeqCst);
+        bury(final_started);
+
+        let retired_total = current_slot.load(Ordering::SeqCst);
+        assert!(retired_total >= 400);
+        for flag in alive.iter().take(retired_total) {
+            assert!(wait_for_cleared(flag), "retired object remained stranded after final bury");
+        }
+        assert!(alive[MAX_RETIRES].load(Ordering::SeqCst));
+
+        assert!(
+            !premature.load(Ordering::SeqCst),
+            "retired object dropped before concurrent submission finished"
+        );
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+        assert_eq!(registering_count(), 0);
+        assert_eq!(retire_gate_depth(), 0);
+        assert_eq!(retired_waiting(), 0);
+    }
+
+    #[test]
+    fn retire_defers_when_submitter_enters_after_zero_registering_observation() {
+        fn check_after_zero_reg_race(
+            base: u64,
+            do_retire: impl FnOnce(FlagOnDrop) + Send + 'static,
+        ) {
+            let _state = StateGuard::enter(base, base);
+            let zero_reg_observed = Arc::new(Barrier::new(2));
+            let submitter_registered = Arc::new(Barrier::new(2));
+            let before_advance = Arc::new(Barrier::new(2));
+            let dropped = Arc::new(AtomicBool::new(false));
+
+            let retirer = {
+                let zero_reg_observed = Arc::clone(&zero_reg_observed);
+                let submitter_registered = Arc::clone(&submitter_registered);
+                let dropped = Arc::clone(&dropped);
+                std::thread::spawn(move || {
+                    RETIRE_AFTER_ZERO_REG_HOOK.with(|slot| {
+                        slot.set(Some(Box::new(move || {
+                            assert_eq!(registering_count(), 0);
+                            assert_eq!(retire_gate_depth(), 0);
+                            zero_reg_observed.wait();
+                            submitter_registered.wait();
+                        })));
+                    });
+                    do_retire(FlagOnDrop(dropped));
+                })
+            };
+
+            // Pause retiring thread strictly after observing `reg_count == 0` and before its CAS.
+            zero_reg_observed.wait();
+
+            let submitter = {
+                let submitter_registered = Arc::clone(&submitter_registered);
+                let before_advance = Arc::clone(&before_advance);
+                std::thread::spawn(move || {
+                    let guard = enter_submit_guard();
+                    assert_eq!(registering_count(), 1);
+                    assert_eq!(retire_gate_depth(), 0);
+                    submitter_registered.wait();
+                    before_advance.wait();
+                    assert_eq!(guard.advance_started(), base + 1);
+                })
+            };
+
+            // Retirer resumes, loses its gate CAS against the new submitter, and defers.
+            retirer.join().unwrap();
+            assert!(!dropped.load(Ordering::SeqCst));
+            assert_eq!(retire_gate_depth(), 0);
+            assert_eq!(registering_count(), 1);
+            assert_eq!(STARTED.load(Ordering::SeqCst), base);
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 1);
+            assert_eq!(retired_waiting(), 1);
+
+            before_advance.wait();
+            submitter.join().unwrap();
+
+            assert_eq!(STARTED.load(Ordering::SeqCst), base + 1);
+            assert_eq!(registering_count(), 0);
+            assert_eq!(retire_gate_depth(), 0);
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+
+            bury(base);
+            assert!(!dropped.load(Ordering::SeqCst));
+            assert_eq!(retired_waiting(), 1);
+
+            FINISHED.store(base + 1, Ordering::SeqCst);
+            bury(base + 1);
+            assert!(wait_for_flag(&dropped));
+            assert_eq!(retired_waiting(), 0);
+        }
+
+        check_after_zero_reg_race(300, retire);
+        check_after_zero_reg_race(310, |item| retire_release(128, item));
+
+        // Also cover the case where the racing submitter completes `advance_started()`
+        // (`reg_count` returns to 0 while `STARTED > FINISHED`) before the paused
+        // retirer retries its gate CAS: the post-CAS `STARTED <= FINISHED` check must
+        // roll back `IdleRetireGateGuard` and defer until `FINISHED` catches up.
+        fn check_after_zero_reg_completed_submit_race(
+            base: u64,
+            do_retire: impl FnOnce(FlagOnDrop) + Send + 'static,
+        ) {
+            let _state = StateGuard::enter(base, base);
+            let zero_reg_observed = Arc::new(Barrier::new(2));
+            let submit_started = Arc::new(Barrier::new(2));
+            let dropped = Arc::new(AtomicBool::new(false));
+
+            let retirer = {
+                let zero_reg_observed = Arc::clone(&zero_reg_observed);
+                let submit_started = Arc::clone(&submit_started);
+                let dropped = Arc::clone(&dropped);
+                std::thread::spawn(move || {
+                    RETIRE_AFTER_ZERO_REG_HOOK.with(|slot| {
+                        slot.set(Some(Box::new(move || {
+                            assert_eq!(registering_count(), 0);
+                            assert_eq!(retire_gate_depth(), 0);
+                            zero_reg_observed.wait();
+                            submit_started.wait();
+                        })));
+                    });
+                    do_retire(FlagOnDrop(dropped));
+                })
+            };
+
+            zero_reg_observed.wait();
+
+            let guard = enter_submit_guard();
+            assert_eq!(guard.advance_started(), base + 1);
+            assert_eq!(registering_count(), 0);
+            assert_eq!(FINISHED.load(Ordering::SeqCst), base);
+
+            submit_started.wait();
+            retirer.join().unwrap();
+
+            assert!(!dropped.load(Ordering::SeqCst));
+            assert_eq!(retire_gate_depth(), 0);
+            assert_eq!(registering_count(), 0);
+            assert_eq!(retired_waiting(), 1);
+
+            bury(base);
+            assert!(!dropped.load(Ordering::SeqCst));
+
+            FINISHED.store(base + 1, Ordering::SeqCst);
+            bury(base + 1);
+            assert!(wait_for_flag(&dropped));
+            assert_eq!(retired_waiting(), 0);
+        }
+
+        check_after_zero_reg_completed_submit_race(312, retire);
+        check_after_zero_reg_completed_submit_race(316, |item| retire_release(128, item));
+    }
+
+    #[test]
+    fn submitter_honors_retire_gate_until_idle_drop_completes() {
+        struct PauseInDrop {
+            in_drop: Arc<Barrier>,
+            release_drop: Arc<Barrier>,
+            drop_done: Arc<AtomicBool>,
+        }
+
+        impl Drop for PauseInDrop {
+            fn drop(&mut self) {
+                assert_eq!(retire_gate_depth(), 1);
+                self.in_drop.wait();
+                self.release_drop.wait();
+                self.drop_done.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn check_gate_blocks_submitter(
+            base: u64,
+            do_retire: impl FnOnce(PauseInDrop) + Send + 'static,
+        ) {
+            let _state = StateGuard::enter(base, base);
+            let in_drop = Arc::new(Barrier::new(2));
+            let release_drop = Arc::new(Barrier::new(2));
+            let blocked_on_gate = Arc::new(AtomicBool::new(false));
+            let drop_done = Arc::new(AtomicBool::new(false));
+            let submit_entered = Arc::new(AtomicBool::new(false));
+
+            let retirer = {
+                let in_drop = Arc::clone(&in_drop);
+                let release_drop = Arc::clone(&release_drop);
+                let drop_done = Arc::clone(&drop_done);
+                std::thread::spawn(move || {
+                    do_retire(PauseInDrop {
+                        in_drop,
+                        release_drop,
+                        drop_done,
+                    });
+                })
+            };
+
+            in_drop.wait();
+            assert_eq!(retire_gate_depth(), 1);
+            assert!(!drop_done.load(Ordering::SeqCst));
+
+            let submitter = {
+                let blocked_on_gate = Arc::clone(&blocked_on_gate);
+                let drop_done = Arc::clone(&drop_done);
+                let submit_entered = Arc::clone(&submit_entered);
+                std::thread::spawn(move || {
+                    ENTER_SUBMIT_GUARD_HOOK.with(|slot| {
+                        slot.set(Some((
+                            GuardHookStage::BlockedOnRetireGate,
+                            Box::new(move || {
+                                blocked_on_gate.store(true, Ordering::SeqCst);
+                            }),
+                        )));
+                    });
+                    let guard = enter_submit_guard();
+                    let saw_drop_done = drop_done.load(Ordering::SeqCst);
+                    submit_entered.store(true, Ordering::SeqCst);
+                    assert!(
+                        saw_drop_done,
+                        "enter_submit_guard returned before idle drop completed"
+                    );
+                    assert_eq!(retire_gate_depth(), 0);
+                    assert_eq!(guard.advance_started(), base + 1);
+                })
+            };
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !blocked_on_gate.load(Ordering::SeqCst)
+                && !submit_entered.load(Ordering::SeqCst)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for submitter to reach retire gate"
+                );
+                std::thread::yield_now();
+            }
+            for _ in 0..128 {
+                std::thread::yield_now();
+            }
+            let saw_blocked = blocked_on_gate.load(Ordering::SeqCst);
+            let entered_early = submit_entered.load(Ordering::SeqCst);
+            let drop_finished_early = drop_done.load(Ordering::SeqCst);
+            let mid_reg_count = registering_count();
+            let mid_gate_depth = retire_gate_depth();
+
+            release_drop.wait();
+            retirer.join().unwrap();
+            submitter.join().unwrap();
+
+            assert!(saw_blocked, "submitter did not observe active retire gate");
+            assert!(!entered_early, "submitter entered while retire gate was held");
+            assert!(!drop_finished_early);
+            assert_eq!(mid_reg_count, 0);
+            assert_eq!(mid_gate_depth, 1);
+
+            assert!(drop_done.load(Ordering::SeqCst));
+            assert!(submit_entered.load(Ordering::SeqCst));
+            assert_eq!(STARTED.load(Ordering::SeqCst), base + 1);
+            assert_eq!(registering_count(), 0);
+            assert_eq!(retire_gate_depth(), 0);
+
+            FINISHED.store(base + 1, Ordering::SeqCst);
+            bury(base + 1);
+            assert_eq!(retired_waiting(), 0);
+        }
+
+        check_gate_blocks_submitter(320, retire);
+        check_gate_blocks_submitter(330, |item| retire_release(128, item));
+    }
+
+    #[test]
+    fn reentrant_idle_retire_inside_drop_does_not_deadlock() {
+        struct Leaf {
+            expected_depth: usize,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for Leaf {
+            fn drop(&mut self) {
+                assert_eq!(retire_gate_depth(), self.expected_depth);
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct InnerRetiresLeaf {
+            inner_dropped: Arc<AtomicBool>,
+            leaf_dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for InnerRetiresLeaf {
+            fn drop(&mut self) {
+                assert_eq!(retire_gate_depth(), 2);
+                retire(Leaf {
+                    expected_depth: 3,
+                    dropped: Arc::clone(&self.leaf_dropped),
+                });
+                assert!(self.leaf_dropped.load(Ordering::SeqCst));
+                assert_eq!(retire_gate_depth(), 2);
+                self.inner_dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct OuterRetiresInner {
+            outer_dropped: Arc<AtomicBool>,
+            inner_dropped: Arc<AtomicBool>,
+            leaf_dropped: Arc<AtomicBool>,
+            release_leaf_dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for OuterRetiresInner {
+            fn drop(&mut self) {
+                assert_eq!(retire_gate_depth(), 1);
+                retire(InnerRetiresLeaf {
+                    inner_dropped: Arc::clone(&self.inner_dropped),
+                    leaf_dropped: Arc::clone(&self.leaf_dropped),
+                });
+                assert!(self.inner_dropped.load(Ordering::SeqCst));
+                assert_eq!(retire_gate_depth(), 1);
+
+                retire_release(
+                    64,
+                    Leaf {
+                        expected_depth: 2,
+                        dropped: Arc::clone(&self.release_leaf_dropped),
+                    },
+                );
+                assert!(self.release_leaf_dropped.load(Ordering::SeqCst));
+                assert_eq!(retire_gate_depth(), 1);
+                self.outer_dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let _state = StateGuard::enter(340, 340);
+        let all_locked = Arc::new(Barrier::new(2));
+        let release_all_locks = Arc::new(Barrier::new(2));
+        let holder = {
+            let all_locked = Arc::clone(&all_locked);
+            let release_all_locks = Arc::clone(&release_all_locks);
+            std::thread::spawn(move || {
+                let win = SUBMIT_WINDOW.lock().unwrap();
+                let retired = RETIRED.lock().unwrap();
+                let release = RETIRED_RELEASE.lock().unwrap();
+                all_locked.wait();
+                release_all_locks.wait();
+                drop((release, retired, win));
+            })
+        };
+        all_locked.wait();
+
+        let outer_dropped = Arc::new(AtomicBool::new(false));
+        let inner_dropped = Arc::new(AtomicBool::new(false));
+        let leaf_dropped = Arc::new(AtomicBool::new(false));
+        let release_leaf_dropped = Arc::new(AtomicBool::new(false));
+
+        retire(OuterRetiresInner {
+            outer_dropped: Arc::clone(&outer_dropped),
+            inner_dropped: Arc::clone(&inner_dropped),
+            leaf_dropped: Arc::clone(&leaf_dropped),
+            release_leaf_dropped: Arc::clone(&release_leaf_dropped),
+        });
+
+        assert!(outer_dropped.load(Ordering::SeqCst));
+        assert!(inner_dropped.load(Ordering::SeqCst));
+        assert!(leaf_dropped.load(Ordering::SeqCst));
+        assert!(release_leaf_dropped.load(Ordering::SeqCst));
+        assert_eq!(retire_gate_depth(), 0);
+        assert_eq!(registering_count(), 0);
+        assert_eq!(retired_waiting(), 0);
+
+        release_all_locks.wait();
+        holder.join().unwrap();
+
+        // Panic inside an idle `Drop::drop` must still unwind `IdleRetireGateGuard`
+        // so `retire_gate_depth` returns to 0 and subsequent submitters do not hang.
+        struct PanicInDrop;
+        impl Drop for PanicInDrop {
+            fn drop(&mut self) {
+                assert_eq!(retire_gate_depth(), 1);
+                panic!("simulated panic in idle drop");
+            }
+        }
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retire(PanicInDrop);
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(retire_gate_depth(), 0);
+
+        let guard = enter_submit_guard();
+        assert_eq!(guard.advance_started(), 341);
+        FINISHED.store(341, Ordering::SeqCst);
+        bury(341);
+        assert_eq!(retire_gate_depth(), 0);
+        assert_eq!(registering_count(), 0);
+    }
+
+    fn wait_for_cleared(flag: &AtomicBool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while flag.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    #[test]
+    fn execute_own_texture_chain_and_sweep_cadence() {
+        let shown_key = 0x1000usize;
+        let empty_over: [usize; 0] = [];
+        let single: Vec<usize> = std::iter::once(shown_key)
+            .chain(empty_over.iter().copied())
+            .collect();
+        assert_eq!(single, vec![0x1000]);
+
+        let multi_over = [0x2000usize, 0x3000usize];
+        let chained: Vec<usize> = std::iter::once(shown_key)
+            .chain(multi_over.iter().copied())
+            .collect();
+        assert_eq!(chained, vec![0x1000, 0x2000, 0x3000]);
+
+        // Present-only or drained frames (`behind == false`) always sweep;
+        // frames behind active flights sweep only after `SWEEP_SETTLE_MS`.
+        assert!(should_sweep_before_submit(false, 100, 100));
+        assert!(!should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS, 100));
+        assert!(should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS + 1, 100));
+    }
+
+    #[test]
+    fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
+        let _state = StateGuard::enter(80, 80);
+        let dropped_retired = Arc::new(AtomicBool::new(false));
+        let dropped_release = Arc::new(AtomicBool::new(false));
+
+        // Simulate `FINISHED` having already caught up to (and buried) `stamp`
+        // before a preempted thread reaches `stamp_ready_retirements`.
+        stamp_ready_retirements(
+            80,
+            vec![Retired(Box::new(FlagOnDrop(Arc::clone(&dropped_retired))))],
+            vec![(0, 64, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
+        );
+
+        assert!(dropped_retired.load(Ordering::SeqCst));
+        assert!(dropped_release.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+    }
+}
+
 impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
@@ -15113,24 +16603,31 @@ impl Host {
                     }
                 })
                 .flatten();
-            if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+            let overlay_shown = crate::overlay::shown();
+            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
+            if let Some((before, after)) = to_overlay {
+                debug_assert_eq!(before, state);
+                list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             // The layer's panel over the frame, if one shows.
             let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            if let Some((before, after)) = to_present {
+                list.ResourceBarrier(&[transition(&back, before, after)]);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
+                        .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
+                    let flown = self.execute_own(copy, textures);
                     p.ahead[i].1 = flown;
                     flown
                 }
@@ -16651,54 +18148,13 @@ pub(crate) mod wait_test_support;
 
 #[cfg(test)]
 mod safe_stamp_tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
 
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
 
+    use super::execute_own_retirement_tests::StateGuard;
     use super::*;
-
-    static LOCK: Mutex<()> = Mutex::new(());
-
-    struct StateGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        started: u64,
-        finished: u64,
-        run_own: usize,
-        submit: usize,
-        pre_stamp: u64,
-    }
-
-    impl StateGuard {
-        fn enter(started: u64, finished: u64) -> Self {
-            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_started = STARTED.swap(started, Ordering::SeqCst);
-            let prev_finished = FINISHED.swap(finished, Ordering::SeqCst);
-            let prev_run_own = RUN_OWN_ACTIVE.swap(0, Ordering::SeqCst);
-            let prev_submit = SUBMIT_IN_PROGRESS.swap(0, Ordering::SeqCst);
-            let prev_pre_stamp = SUBMIT_NEXT_STAMP.swap(0, Ordering::SeqCst);
-            Self {
-                _lock: lock,
-                started: prev_started,
-                finished: prev_finished,
-                run_own: prev_run_own,
-                submit: prev_submit,
-                pre_stamp: prev_pre_stamp,
-            }
-        }
-    }
-
-    impl Drop for StateGuard {
-        fn drop(&mut self) {
-            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            RUN_OWN_ACTIVE.store(self.run_own, Ordering::SeqCst);
-            SUBMIT_IN_PROGRESS.store(self.submit, Ordering::SeqCst);
-            SUBMIT_NEXT_STAMP.store(self.pre_stamp, Ordering::SeqCst);
-            STARTED.store(self.started, Ordering::SeqCst);
-            FINISHED.store(self.finished, Ordering::SeqCst);
-        }
-    }
 
     struct FlagOnDrop(Arc<AtomicBool>);
     impl Drop for FlagOnDrop {
@@ -16754,196 +18210,257 @@ mod safe_stamp_tests {
     }
 
     #[test]
-    fn retirement_stamp_from_handles_idle_active_and_inflight_cases() {
-        assert_eq!(retirement_stamp_from(false, 10, 10), None);
-        assert_eq!(retirement_stamp_from(false, 10, 12), None);
-        assert_eq!(retirement_stamp_from(true, 10, 10), Some(11));
-        assert_eq!(retirement_stamp_from(true, 10, 12), Some(11));
-        assert_eq!(retirement_stamp_from(false, 11, 10), Some(11));
-        assert_eq!(retirement_stamp_from(true, 11, 10), Some(11));
-    }
-
-    #[test]
-    fn active_submit_and_run_own_guards_defer_retire_past_finished_fence() {
+    fn finish_run_own_defers_retire_past_finished_and_clears_pending_floor() {
         let _state = StateGuard::enter(10, 10);
 
-        // Idle: immediate drop, safe_stamp equals started.
-        assert_eq!(pending_retirement_stamp(), None);
-        assert_eq!(safe_stamp(), 10);
+        // Idle: immediate drop when no guard is active and STARTED <= FINISHED.
+        assert_eq!(registering_count(), 0);
+        assert!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).active.is_empty());
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).pending_floor, 0);
         let dropped_idle = Arc::new(AtomicBool::new(false));
-        retire(FlagOnDrop(dropped_idle.clone()));
+        retire(FlagOnDrop(Arc::clone(&dropped_idle)));
         assert!(dropped_idle.load(Ordering::SeqCst));
 
-        // Active submit guard defers drop to started + 1 even while started <= finished.
+        // Active `run_own` guard defers `retire` and `retire_release` until `finish_run_own`
+        // stamps them `STARTED + 1` (11) without advancing `STARTED`.
         let deferred = Arc::new(AtomicBool::new(false));
-        {
-            let _submit = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
-            assert_eq!(pending_retirement_stamp(), Some(11));
-            assert_eq!(safe_stamp(), 11);
-            retire(FlagOnDrop(deferred.clone()));
-            assert!(!deferred.load(Ordering::SeqCst));
-        }
-        assert_eq!(SUBMIT_IN_PROGRESS.load(Ordering::SeqCst), 0);
+        let deferred_release = Arc::new(AtomicBool::new(false));
+        let own = enter_submit_guard();
+        assert_eq!(registering_count(), 1);
+        retire(FlagOnDrop(Arc::clone(&deferred)));
+        retire_release(64, FlagOnDrop(Arc::clone(&deferred_release)));
+        assert!(!deferred.load(Ordering::SeqCst));
+        assert!(!deferred_release.load(Ordering::SeqCst));
 
-        // Active run_own guard behaves identically.
-        let deferred_own = Arc::new(AtomicBool::new(false));
+        own.finish_run_own();
+        assert_eq!(registering_count(), 0);
+        assert_eq!(STARTED.load(Ordering::SeqCst), 10);
+        assert_eq!(retired_waiting(), 2);
         {
-            let _own = ActiveGuard::enter(&RUN_OWN_ACTIVE);
-            assert_eq!(pending_retirement_stamp(), Some(11));
-            assert_eq!(safe_stamp(), 11);
-            retire(FlagOnDrop(deferred_own.clone()));
-            assert!(!deferred_own.load(Ordering::SeqCst));
+            let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(win.active.is_empty());
+            assert!(win.pending_retired.is_empty());
+            assert!(win.pending_release.is_empty());
+            assert_eq!(win.pending_floor, 0);
         }
-        assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 0);
-        assert_eq!(pending_retirement_stamp(), None);
 
-        // bury(10) must not drop items stamped 11; bury(11) drops them.
+        // `bury(10)` must keep items stamped 11; `bury(11)` drops them.
         bury(10);
         assert!(!deferred.load(Ordering::SeqCst));
-        assert!(!deferred_own.load(Ordering::SeqCst));
+        assert!(!deferred_release.load(Ordering::SeqCst));
+        FINISHED.store(11, Ordering::SeqCst);
         bury(11);
         assert!(deferred.load(Ordering::SeqCst));
-        assert!(deferred_own.load(Ordering::SeqCst));
+        wait_dropped(&deferred_release, "finish_run_own retire_release object");
+        assert_eq!(retired_waiting(), 0);
 
-        // In-flight submission (started > finished) stamps with started directly.
+        // When a prior submission is already in flight (`STARTED = 12 > FINISHED = 11`),
+        // `finish_run_own` stamps retirements at `STARTED + 1` (13) so landing 12 does not
+        // drop them prematurely.
         STARTED.store(12, Ordering::SeqCst);
         FINISHED.store(11, Ordering::SeqCst);
-        assert_eq!(pending_retirement_stamp(), Some(12));
-        assert_eq!(safe_stamp(), 12);
-        {
-            let _submit = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
-            assert_eq!(pending_retirement_stamp(), Some(12));
-            assert_eq!(safe_stamp(), 12);
-        }
+        let behind_inflight = Arc::new(AtomicBool::new(false));
+        let own = enter_submit_guard();
+        retire(FlagOnDrop(Arc::clone(&behind_inflight)));
+        own.finish_run_own();
+        assert_eq!(STARTED.load(Ordering::SeqCst), 12);
+        FINISHED.store(12, Ordering::SeqCst);
+        bury(12);
+        assert!(!behind_inflight.load(Ordering::SeqCst));
+        FINISHED.store(13, Ordering::SeqCst);
+        bury(13);
+        assert!(behind_inflight.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
     }
 
     #[test]
-    fn guard_drops_on_unwind_and_early_return_and_defers_before_final_exit() {
-        let _state = StateGuard::enter(20, 20);
+    fn run_own_and_concurrent_aborting_guard_drop_preserve_pending_floor() {
+        let _state = StateGuard::enter(50, 50);
 
-        // Unwind via panic inside an active guard must restore the counter and keep
-        // any object retired before the unwind quarantined until `started + 1`.
-        let unwound_retired = Arc::new(AtomicBool::new(false));
-        let unwound_flag = unwound_retired.clone();
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _submit = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
-            assert_eq!(pending_retirement_stamp(), Some(21));
-            retire(FlagOnDrop(unwound_flag));
-            panic!("simulated submit unwind");
-        }));
-        assert!(res.is_err());
-        assert_eq!(SUBMIT_IN_PROGRESS.load(Ordering::SeqCst), 0);
-        assert!(!unwound_retired.load(Ordering::SeqCst));
+        // Overlap `run_own` (token 1) with a concurrent `submit` guard (token 2) that later
+        // aborts without calling `advance_started()`. Items retired while both are active stay
+        // queued in `SUBMIT_WINDOW` past `finish_run_own()` and must NOT be dropped when the
+        // concurrent guard's `Drop` sees `STARTED (50) <= FINISHED (50)`.
+        let retired_on_drop = Arc::new(AtomicBool::new(false));
+        let release_on_drop = Arc::new(AtomicBool::new(false));
+        let own_guard = enter_submit_guard();
+        let aborting_guard = enter_submit_guard();
+        retire(FlagOnDrop(Arc::clone(&retired_on_drop)));
+        retire_release(64, FlagOnDrop(Arc::clone(&release_on_drop)));
+        assert!(!retired_on_drop.load(Ordering::SeqCst));
+        assert!(!release_on_drop.load(Ordering::SeqCst));
 
-        // Early Result::Err return (matching `run_own`'s `?` failure paths) drops the guard.
-        let early_retired = Arc::new(AtomicBool::new(false));
-        let early_err = || -> Result<(), ()> {
-            let _own = ActiveGuard::enter(&RUN_OWN_ACTIVE);
-            retire(FlagOnDrop(early_retired.clone()));
-            Err(())
-        };
-        assert!(early_err().is_err());
-        assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 0);
-        assert!(!early_retired.load(Ordering::SeqCst));
-
-        // Overlapping submit + run_own guards, plus a retirement recorded right
-        // before the final guard exits.
-        let last_instant_retired = Arc::new(AtomicBool::new(false));
-        let outer = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
+        own_guard.finish_run_own();
+        assert_eq!(registering_count(), 1);
         {
-            let _inner = ActiveGuard::enter(&RUN_OWN_ACTIVE);
-            assert_eq!(pending_retirement_stamp(), Some(21));
+            let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(win.active.len(), 1);
+            assert_eq!(win.pending_retired.len(), 1);
+            assert_eq!(win.pending_release.len(), 1);
+            assert_eq!(win.pending_floor, 51);
         }
-        assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 0);
-        assert_eq!(SUBMIT_IN_PROGRESS.load(Ordering::SeqCst), 1);
-        assert_eq!(pending_retirement_stamp(), Some(21));
+        assert!(!retired_on_drop.load(Ordering::SeqCst));
+        assert!(!release_on_drop.load(Ordering::SeqCst));
 
-        // Retire immediately before the final guard exits.
-        retire(FlagOnDrop(last_instant_retired.clone()));
-        assert!(!last_instant_retired.load(Ordering::SeqCst));
-        drop(outer);
-        assert_eq!(SUBMIT_IN_PROGRESS.load(Ordering::SeqCst), 0);
-        assert_eq!(pending_retirement_stamp(), None);
+        // Aborting the remaining guard drains the items and clamps `stamp` with `pending_floor`
+        // (`50.max(51) == 51`), then resets `pending_floor` to `0` once `SUBMIT_WINDOW` is idle.
+        drop(aborting_guard);
+        assert_eq!(registering_count(), 0);
+        {
+            let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(win.active.is_empty());
+            assert!(win.pending_retired.is_empty());
+            assert!(win.pending_release.is_empty());
+            assert_eq!(win.pending_floor, 0);
+        }
+        assert_eq!(STARTED.load(Ordering::SeqCst), 50);
+        assert!(!retired_on_drop.load(Ordering::SeqCst));
+        assert!(!release_on_drop.load(Ordering::SeqCst));
 
-        // None of the three objects may drop before submission 21 completes.
-        bury(20);
-        assert!(!unwound_retired.load(Ordering::SeqCst));
-        assert!(!early_retired.load(Ordering::SeqCst));
-        assert!(!last_instant_retired.load(Ordering::SeqCst));
+        bury(50);
+        assert!(!retired_on_drop.load(Ordering::SeqCst));
+        assert!(!release_on_drop.load(Ordering::SeqCst));
+        STARTED.store(51, Ordering::SeqCst);
+        FINISHED.store(51, Ordering::SeqCst);
+        bury(51);
+        assert!(retired_on_drop.load(Ordering::SeqCst));
+        wait_dropped(&release_on_drop, "pending_floor retire_release object");
+        assert_eq!(retired_waiting(), 0);
 
-        STARTED.store(21, Ordering::SeqCst);
-        FINISHED.store(21, Ordering::SeqCst);
-        bury(21);
-        assert!(unwound_retired.load(Ordering::SeqCst));
-        assert!(early_retired.load(Ordering::SeqCst));
-        assert!(last_instant_retired.load(Ordering::SeqCst));
+        // Same `pending_floor` preservation when the concurrent guard unwinds via panic.
+        let retired_on_unwind = Arc::new(AtomicBool::new(false));
+        let own_guard = enter_submit_guard();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _unwinding_guard = enter_submit_guard();
+            retire(FlagOnDrop(Arc::clone(&retired_on_unwind)));
+            own_guard.finish_run_own();
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).pending_floor, 52);
+            panic!("simulated submit unwind after overlapping finish_run_own");
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(registering_count(), 0);
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).pending_floor, 0);
+        assert!(!retired_on_unwind.load(Ordering::SeqCst));
+        STARTED.store(52, Ordering::SeqCst);
+        FINISHED.store(52, Ordering::SeqCst);
+        bury(52);
+        assert!(retired_on_unwind.load(Ordering::SeqCst));
+
+        // Once `pending_floor == 0`, an aborting guard while `STARTED <= FINISHED` still drops
+        // immediately (`stamp <= FINISHED` preserved from #1448).
+        let abort_idle = Arc::new(AtomicBool::new(false));
+        {
+            let _idle_abort = enter_submit_guard();
+            retire(FlagOnDrop(Arc::clone(&abort_idle)));
+            assert!(!abort_idle.load(Ordering::SeqCst));
+        }
+        assert!(abort_idle.load(Ordering::SeqCst));
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).pending_floor, 0);
+
+        // `advance_started()` also clears `pending_floor` once `SUBMIT_WINDOW` becomes idle while
+        // returning its exact `STARTED` increment.
+        let advanced_item = Arc::new(AtomicBool::new(false));
+        let own_guard = enter_submit_guard();
+        let submit_guard = enter_submit_guard();
+        retire(FlagOnDrop(Arc::clone(&advanced_item)));
+        own_guard.finish_run_own();
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).pending_floor, 53);
+        assert_eq!(submit_guard.advance_started(), 53);
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).pending_floor, 0);
+        assert!(!advanced_item.load(Ordering::SeqCst));
+        FINISHED.store(53, Ordering::SeqCst);
+        bury(53);
+        assert!(advanced_item.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
     }
 
     #[test]
     fn concurrent_submit_and_run_own_guards_interleave_with_retirements() {
-        use std::sync::Barrier;
-        use std::sync::atomic::AtomicUsize;
-
         let _state = StateGuard::enter(100, 100);
 
-        // Part 1: Deterministic barrier-synchronized overlap of `pending_retirement_stamp()`
-        // and `retire`/`retire_release` with `SUBMIT_IN_PROGRESS` (before `STARTED` advances)
-        // and `RUN_OWN_ACTIVE`, verifying queued objects survive `bury(started)` and drop at
-        // `bury(started + 1)`.
+        // Part 1: Deterministic barrier-synchronized overlap of `enter_submit_guard()`,
+        // `advance_started()`, and `finish_run_own()` with `retire` / `retire_release`, testing
+        // both `finish_run_own`-before-`advance_started` (`pending_floor` carry-over to `base + 1`)
+        // and `advance_started`-before-`finish_run_own` (post-`STARTED` `run_own` stamping `base + 2`).
         for round in 0..32u64 {
-            let base = 100 + round;
+            let base = 100 + round * 2;
             STARTED.store(base, Ordering::SeqCst);
             FINISHED.store(base, Ordering::SeqCst);
 
             let entered = Arc::new(Barrier::new(3));
             let retired_ready = Arc::new(Barrier::new(3));
+            let phase_handoff = Arc::new(Barrier::new(2));
             let dropped_retire = Arc::new(AtomicBool::new(false));
             let dropped_release = Arc::new(AtomicBool::new(false));
+            let own_first = round.is_multiple_of(2);
 
             std::thread::scope(|s| {
                 let entered_s = &entered;
                 let retired_s = &retired_ready;
+                let handoff_s = &phase_handoff;
                 s.spawn(move || {
-                    let _submit = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
+                    let submit = enter_submit_guard();
                     entered_s.wait();
                     retired_s.wait();
-                    let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+                    if own_first {
+                        handoff_s.wait();
+                    }
+                    let this_submission = submit.advance_started();
                     assert_eq!(this_submission, base + 1);
-                    drop(_submit);
-                    FINISHED.store(this_submission, Ordering::Release);
+                    FINISHED.store(this_submission, Ordering::SeqCst);
                     bury(this_submission);
+                    if !own_first {
+                        handoff_s.wait();
+                    }
                 });
 
                 let entered_o = &entered;
                 let retired_o = &retired_ready;
+                let handoff_o = &phase_handoff;
                 s.spawn(move || {
-                    let _own = ActiveGuard::enter(&RUN_OWN_ACTIVE);
+                    let own = enter_submit_guard();
                     entered_o.wait();
                     retired_o.wait();
+                    if !own_first {
+                        handoff_o.wait();
+                    }
+                    own.finish_run_own();
+                    if own_first {
+                        handoff_o.wait();
+                    }
                 });
 
                 entered.wait();
-                let stamp = pending_retirement_stamp();
-                assert_eq!(stamp, Some(base + 1));
-                retire(FlagOnDrop(dropped_retire.clone()));
-                retire_release(64, FlagOnDrop(dropped_release.clone()));
-                // Neither object may drop while active guards hold before `STARTED` advances.
+                assert_eq!(registering_count(), 2);
+                retire(FlagOnDrop(Arc::clone(&dropped_retire)));
+                retire_release(64, FlagOnDrop(Arc::clone(&dropped_release)));
+                // Neither object may drop while guards remain active before `STARTED` advances.
                 bury(base);
                 assert!(!dropped_retire.load(Ordering::SeqCst));
                 assert!(!dropped_release.load(Ordering::SeqCst));
                 retired_ready.wait();
             });
 
-            assert_eq!(SUBMIT_IN_PROGRESS.load(Ordering::SeqCst), 0);
-            assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 0);
-            assert!(dropped_retire.load(Ordering::SeqCst));
-            // `retire_release` may be dropped asynchronously by `larp-reaper`.
-            wait_dropped(&dropped_release, "retire_release object");
+            assert_eq!(registering_count(), 0);
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).pending_floor, 0);
+            if own_first {
+                assert!(dropped_retire.load(Ordering::SeqCst));
+                wait_dropped(&dropped_release, "retire_release object");
+            } else {
+                assert!(!dropped_retire.load(Ordering::SeqCst));
+                assert!(!dropped_release.load(Ordering::SeqCst));
+                STARTED.store(base + 2, Ordering::SeqCst);
+                FINISHED.store(base + 2, Ordering::SeqCst);
+                bury(base + 2);
+                assert!(dropped_retire.load(Ordering::SeqCst));
+                wait_dropped(&dropped_release, "post-submit run_own retire_release object");
+            }
+            assert_eq!(retired_waiting(), 0);
         }
 
-        // Part 2: Free-running multithreaded stress overlapping `SUBMIT_IN_PROGRESS`,
-        // `RUN_OWN_ACTIVE`, `pending_retirement_stamp()`, `retire()`, and `bury()`
-        // without missed drops or stranded counters.
+        // Part 2: Free-running multithreaded stress overlapping `advance_started()`,
+        // `finish_run_own()`, occasional abort-drop unwinds, `retire()`, and `bury()`
+        // without missed drops or stranded window/gate state.
         STARTED.store(500, Ordering::SeqCst);
         FINISHED.store(500, Ordering::SeqCst);
         let total_retired = Arc::new(AtomicUsize::new(0));
@@ -16958,21 +18475,18 @@ mod safe_stamp_tests {
         }
 
         std::thread::scope(|s| {
-            // Submit simulator: guard -> brief window before STARTED advances -> advance -> bury.
             let stop_sub = &stop;
             s.spawn(move || {
                 for _ in 0..400 {
-                    let _submit = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
+                    let submit = enter_submit_guard();
                     std::thread::yield_now();
-                    let next = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-                    drop(_submit);
-                    FINISHED.store(next, Ordering::Release);
+                    let next = submit.advance_started();
+                    FINISHED.store(next, Ordering::SeqCst);
                     bury(next);
                 }
                 stop_sub.store(true, Ordering::Release);
             });
 
-            // `run_own` simulator: overlapping entry/exit including occasional catch_unwind.
             let stop_own = &stop;
             s.spawn(move || {
                 let mut i = 0u32;
@@ -16980,42 +18494,44 @@ mod safe_stamp_tests {
                     i += 1;
                     if i % 37 == 0 {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _own = ActiveGuard::enter(&RUN_OWN_ACTIVE);
+                            let _own = enter_submit_guard();
                             panic!("run_own unwind");
                         }));
                     } else {
-                        let _own = ActiveGuard::enter(&RUN_OWN_ACTIVE);
+                        let own = enter_submit_guard();
                         std::thread::yield_now();
+                        own.finish_run_own();
                     }
                 }
             });
 
-            // Two retiring observer threads calling `pending_retirement_stamp()` and `retire()`.
             for _ in 0..2 {
                 let stop_r = &stop;
                 let total_retired = &total_retired;
                 let total_dropped = &total_dropped;
                 s.spawn(move || {
                     while !stop_r.load(Ordering::Acquire) {
-                        let finished_before = FINISHED.load(Ordering::SeqCst);
-                        if let Some(s_val) = pending_retirement_stamp() {
-                            assert!(s_val >= finished_before, "stamp {s_val} < prior finished {finished_before}");
-                        }
                         total_retired.fetch_add(1, Ordering::SeqCst);
-                        retire(CountOnDrop(total_dropped.clone()));
+                        retire(CountOnDrop(Arc::clone(total_dropped)));
                     }
                 });
             }
         });
 
-        assert_eq!(SUBMIT_IN_PROGRESS.load(Ordering::SeqCst), 0);
-        assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 0);
-        // Drain any item stamped `started + 1` by the final `run_own` window via the next submit.
-        let final_sub = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-        FINISHED.store(final_sub, Ordering::Release);
+        assert_eq!(registering_count(), 0);
+        {
+            let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(win.active.is_empty());
+            assert!(win.pending_retired.is_empty());
+            assert!(win.pending_release.is_empty());
+            assert_eq!(win.pending_floor, 0);
+        }
+        // Drain any item stamped `started + 1` by the final `finish_run_own` via the next submit.
+        let final_sub = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+        FINISHED.store(final_sub, Ordering::SeqCst);
         bury(final_sub);
         assert_eq!(total_dropped.load(Ordering::SeqCst), total_retired.load(Ordering::SeqCst));
-        assert!(RETIRED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert_eq!(retired_waiting(), 0);
     }
 
     #[test]
@@ -17024,52 +18540,46 @@ mod safe_stamp_tests {
 
         // Idle pre-guard `sweep()` window (`started <= finished`, no active guard):
         // unreferenced `retire` and `retire_release` drops happen immediately.
-        assert_eq!(pending_retirement_stamp(), None);
-        assert_eq!(safe_stamp(), 30);
+        assert_eq!(registering_count(), 0);
         let pre_guard_retire = Arc::new(AtomicBool::new(false));
         let pre_guard_release = Arc::new(AtomicBool::new(false));
-        retire(FlagOnDrop(pre_guard_retire.clone()));
-        retire_release(64, FlagOnDrop(pre_guard_release.clone()));
+        retire(FlagOnDrop(Arc::clone(&pre_guard_retire)));
+        retire_release(64, FlagOnDrop(Arc::clone(&pre_guard_release)));
         assert!(pre_guard_retire.load(Ordering::SeqCst));
         assert!(pre_guard_release.load(Ordering::SeqCst));
 
-        // Once `ActiveGuard::enter(&SUBMIT_IN_PROGRESS)` runs right after `sweep()`,
-        // retirements before `STARTED` advances must defer to `started + 1`.
+        // Once `enter_submit_guard()` runs right after `sweep()`, retirements before
+        // `STARTED` advances must defer to `started + 1`.
         let guarded_retire = Arc::new(AtomicBool::new(false));
         let guarded_release = Arc::new(AtomicBool::new(false));
-        {
-            let _submit = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
-            assert_eq!(pending_retirement_stamp(), Some(31));
-            assert_eq!(safe_stamp(), 31);
-            retire(FlagOnDrop(guarded_retire.clone()));
-            retire_release(64, FlagOnDrop(guarded_release.clone()));
-            assert!(!guarded_retire.load(Ordering::SeqCst));
-            assert!(!guarded_release.load(Ordering::SeqCst));
+        let submit = enter_submit_guard();
+        assert_eq!(registering_count(), 1);
+        retire(FlagOnDrop(Arc::clone(&guarded_retire)));
+        retire_release(64, FlagOnDrop(Arc::clone(&guarded_release)));
+        assert!(!guarded_retire.load(Ordering::SeqCst));
+        assert!(!guarded_release.load(Ordering::SeqCst));
 
-            bury(30);
-            assert!(!guarded_retire.load(Ordering::SeqCst));
-            assert!(!guarded_release.load(Ordering::SeqCst));
+        bury(30);
+        assert!(!guarded_retire.load(Ordering::SeqCst));
+        assert!(!guarded_release.load(Ordering::SeqCst));
 
-            let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-            assert_eq!(this_submission, 31);
-        }
-        FINISHED.store(31, Ordering::Release);
+        assert_eq!(submit.advance_started(), 31);
+        FINISHED.store(31, Ordering::SeqCst);
         bury(31);
         assert!(guarded_retire.load(Ordering::SeqCst));
         wait_dropped(&guarded_release, "guarded retire_release object");
 
         // Pre-guard `sweep()` while `behind` (`started > finished`) must still defer
-        // to `started` even before `ActiveGuard::enter`.
+        // to `started` even before `enter_submit_guard`.
         STARTED.store(32, Ordering::SeqCst);
         FINISHED.store(31, Ordering::SeqCst);
-        assert_eq!(SUBMIT_IN_PROGRESS.load(Ordering::SeqCst), 0);
-        assert_eq!(pending_retirement_stamp(), Some(32));
+        assert_eq!(registering_count(), 0);
         let inflight_sweep_release = Arc::new(AtomicBool::new(false));
-        retire_release(64, FlagOnDrop(inflight_sweep_release.clone()));
+        retire_release(64, FlagOnDrop(Arc::clone(&inflight_sweep_release)));
         assert!(!inflight_sweep_release.load(Ordering::SeqCst));
         bury(31);
         assert!(!inflight_sweep_release.load(Ordering::SeqCst));
-        FINISHED.store(32, Ordering::Release);
+        FINISHED.store(32, Ordering::SeqCst);
         bury(32);
         wait_dropped(&inflight_sweep_release, "in-flight sweep retire_release object");
     }
@@ -17078,7 +18588,7 @@ mod safe_stamp_tests {
         use std::ffi::c_void;
         use std::mem::{ManuallyDrop, offset_of, size_of};
         use std::ops::Deref;
-        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
         use std::sync::{Arc, Condvar, Mutex};
         use std::time::{Duration, Instant};
 
@@ -17092,15 +18602,15 @@ mod safe_stamp_tests {
         pub(super) enum QueueOp {
             Execute {
                 lists: Vec<usize>,
-                run_own_active: usize,
-                submit_in_progress: usize,
+                guard_active: bool,
+                started: u64,
                 submitted_locked: bool,
             },
             Signal {
                 fence: usize,
                 value: u64,
-                run_own_active: usize,
-                submit_in_progress: usize,
+                guard_active: bool,
+                started: u64,
                 submitted_locked: bool,
             },
         }
@@ -17166,6 +18676,7 @@ mod safe_stamp_tests {
             submitted_ptr: usize,
             pause: Option<Arc<ExecutePause>>,
             defer_signal: bool,
+            fail_signal_fence: Option<usize>,
         }
 
         impl QueueState {
@@ -17368,8 +18879,8 @@ mod safe_stamp_tests {
                 let submitted_locked = s.is_submitted_locked();
                 s.ops.push(QueueOp::Execute {
                     lists: lists.clone(),
-                    run_own_active: RUN_OWN_ACTIVE.load(Ordering::SeqCst),
-                    submit_in_progress: SUBMIT_IN_PROGRESS.load(Ordering::SeqCst),
+                    guard_active: registering_count() > 0,
+                    started: STARTED.load(Ordering::SeqCst),
                     submitted_locked,
                 });
                 s.pause
@@ -17388,18 +18899,25 @@ mod safe_stamp_tests {
         ) -> HRESULT {
             // SAFETY: `this` is a live `MockQueue`.
             let obj = unsafe { &*this.cast::<MockQueue>() };
-            let (known, defer) = {
+            let (known, defer, fail_this) = {
                 let mut s = obj.state.lock().unwrap_or_else(|e| e.into_inner());
                 let submitted_locked = s.is_submitted_locked();
                 s.ops.push(QueueOp::Signal {
                     fence: fence as usize,
                     value,
-                    run_own_active: RUN_OWN_ACTIVE.load(Ordering::SeqCst),
-                    submit_in_progress: SUBMIT_IN_PROGRESS.load(Ordering::SeqCst),
+                    guard_active: registering_count() > 0,
+                    started: STARTED.load(Ordering::SeqCst),
                     submitted_locked,
                 });
-                (s.fences.contains(&(fence as usize)), s.defer_signal)
+                (
+                    s.fences.contains(&(fence as usize)),
+                    s.defer_signal,
+                    s.fail_signal_fence == Some(fence as usize),
+                )
             };
+            if fail_this {
+                return E_FAIL;
+            }
             if known && !defer && !fence.is_null() {
                 // SAFETY: registered in `s.fences`, so `fence` points to a live `MockFence`.
                 unsafe { &*fence.cast::<MockFence>() }.complete_to(value);
@@ -17604,6 +19122,7 @@ mod safe_stamp_tests {
                     submitted_ptr: 0,
                     pause: None,
                     defer_signal: false,
+                    fail_signal_fence: None,
                 }));
                 let compute_state = Arc::new(Mutex::new(QueueState {
                     ops: Vec::new(),
@@ -17611,6 +19130,7 @@ mod safe_stamp_tests {
                     submitted_ptr: 0,
                     pause: None,
                     defer_signal: false,
+                    fail_signal_fence: None,
                 }));
                 let aux_state = Arc::new(Mutex::new(QueueState {
                     ops: Vec::new(),
@@ -17618,6 +19138,7 @@ mod safe_stamp_tests {
                     submitted_ptr: 0,
                     pause: None,
                     defer_signal: false,
+                    fail_signal_fence: None,
                 }));
                 let device = new_mock_device();
                 let graphics_queue = new_mock_queue(Arc::clone(&graphics_state));
@@ -17638,7 +19159,7 @@ mod safe_stamp_tests {
                     signalled: [const { AtomicU64::new(0) }; 2],
                     waited: Mutex::new([0; 2]),
                     ordered: [const { AtomicU64::new(0) }; 2],
-                    sends_made: AtomicBool::new(false),
+                    sends_made: std::sync::atomic::AtomicBool::new(false),
                     sends_at: AtomicU64::new(0),
                     run_own_fence: AtomicU64::new(0),
                     copy_queue,
@@ -17683,6 +19204,13 @@ mod safe_stamp_tests {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .defer_signal = defer;
+            }
+
+            pub(super) fn set_fail_signal_fence(&self, fence: Option<usize>) {
+                self.graphics_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .fail_signal_fence = fence;
             }
 
             pub(super) fn take_ops(&self) -> Vec<QueueOp> {
@@ -17766,11 +19294,10 @@ mod safe_stamp_tests {
 
             // Wait until `run_own` is inside `ExecuteCommandLists` before `Signal`.
             pause.wait_entered();
-            assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 1);
-            assert_eq!(pending_retirement_stamp(), Some(11));
-            assert_eq!(safe_stamp(), 11);
+            assert_eq!(registering_count(), 1);
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).active.len(), 1);
 
-            retire(FlagOnDrop(deferred.clone()));
+            retire(FlagOnDrop(Arc::clone(&deferred)));
             assert!(!deferred.load(Ordering::SeqCst));
 
             let host_ref = &*host;
@@ -17781,8 +19308,13 @@ mod safe_stamp_tests {
                 host_ref.execute(&[&dummy_list]);
             });
 
-            // Wait until `submit` thread is running and give it a chance to hit `submitted.lock()`.
-            while !submit_dispatched.load(Ordering::SeqCst) {
+            // Wait until `submit` enters `enter_submit_guard()` and blocks on `self.submitted`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !submit_dispatched.load(Ordering::SeqCst) || registering_count() < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for submit thread to block on submitted lock"
+                );
                 std::thread::yield_now();
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -17808,12 +19340,16 @@ mod safe_stamp_tests {
             submit_handle.join().expect("submit thread");
         });
 
-        assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 0);
-        assert_eq!(SUBMIT_IN_PROGRESS.load(Ordering::SeqCst), 0);
-        assert_eq!(SUBMIT_NEXT_STAMP.load(Ordering::SeqCst), 0);
+        assert_eq!(registering_count(), 0);
+        {
+            let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(win.active.is_empty());
+            assert_eq!(win.pending_floor, 0);
+        }
         assert_eq!(STARTED.load(Ordering::SeqCst), 11);
         assert_eq!(FINISHED.load(Ordering::SeqCst), 11);
         assert!(deferred.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
         assert_eq!(unsafe { own_fence.GetCompletedValue() }, 1);
         assert_eq!(host.run_own_fence.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -17825,29 +19361,29 @@ mod safe_stamp_tests {
             vec![
                 mock_host::QueueOp::Execute {
                     lists: vec![own_list_ptr],
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 10,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: own_fence_ptr,
                     value: 1,
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 10,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: host_graphics_fence,
                     value: 1,
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 10,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: host_graphics_fence,
                     value: 2,
-                    run_own_active: 0,
-                    submit_in_progress: 1,
+                    guard_active: false,
+                    started: 11,
                     submitted_locked: true,
                 },
             ]
@@ -17866,10 +19402,11 @@ mod safe_stamp_tests {
         let own_list_ptr = own_list.as_raw() as usize;
         let own_fence_ptr = own_fence.as_raw() as usize;
 
-        // Part A: when `Host::submit` already holds `self.submitted` (e.g. pre-`STARTED`
-        // preparation), a concurrent `Host::run_own` must block on `self.submitted` before
-        // entering `RUN_OWN_ACTIVE` or queueing commands.
+        // Part A: `Host::run_own` enters `enter_submit_guard()` before locking `self.submitted`
+        // (matching `Host::submit` / `Host::execute_own` lock order), then blocks on
+        // `self.submitted` before queueing commands while still protecting concurrent `retire()`.
         let held = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let blocked_retire = Arc::new(AtomicBool::new(false));
         std::thread::scope(|s| {
             let started_thread = Arc::new(AtomicBool::new(false));
             let started_flag = Arc::clone(&started_thread);
@@ -17880,11 +19417,17 @@ mod safe_stamp_tests {
                 started_flag.store(true, Ordering::SeqCst);
                 host_ref.run_own(own_list_ref, own_fence_ref, 2)
             });
-            while !started_thread.load(Ordering::SeqCst) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !started_thread.load(Ordering::SeqCst) || registering_count() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for run_own to enter submit guard"
+                );
                 std::thread::yield_now();
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
-            assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 0);
+            assert_eq!(registering_count(), 1);
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).active.len(), 1);
             assert!(
                 host.graphics_state
                     .lock()
@@ -17892,9 +19435,15 @@ mod safe_stamp_tests {
                     .ops
                     .is_empty()
             );
+            assert_eq!(host.run_own_fence.load(Ordering::SeqCst), 0);
+            retire(FlagOnDrop(Arc::clone(&blocked_retire)));
+            assert!(!blocked_retire.load(Ordering::SeqCst));
             drop(held);
             handle.join().expect("run_own thread").expect("run_own succeeds");
         });
+        assert_eq!(registering_count(), 0);
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).pending_floor, 0);
+        assert!(!blocked_retire.load(Ordering::SeqCst));
         assert_eq!(unsafe { own_fence.GetCompletedValue() }, 2);
         assert_eq!(host.run_own_fence.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -17902,22 +19451,22 @@ mod safe_stamp_tests {
             vec![
                 mock_host::QueueOp::Execute {
                     lists: vec![own_list_ptr],
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 20,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: own_fence_ptr,
                     value: 2,
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 20,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: host_graphics_fence,
                     value: 1,
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 20,
                     submitted_locked: true,
                 },
             ]
@@ -17926,11 +19475,12 @@ mod safe_stamp_tests {
         // Part B: when an earlier `late` flight (`started == 21 > finished == 20`) is in
         // flight and released `self.submitted`, `Host::run_own` executes behind flight 21
         // and must stamp retirements with `started + 1` (22) so `bury(21)` on flight 21's
-        // completion does not drop them prematurely.
+        // completion drops `blocked_retire` (stamped 21) without dropping `deferred_behind_late`.
         let (late_submitted, sent) = host
             .submit(&[&dummy_list], true, false, crate::queues::GRAPHICS, [0; 2])
             .expect("late submit");
         assert_eq!(sent.number, 21);
+        assert_eq!(sent.after_graphics, 0);
         assert_eq!(STARTED.load(Ordering::SeqCst), 21);
         assert_eq!(FINISHED.load(Ordering::SeqCst), 20);
         drop(late_submitted);
@@ -17945,13 +19495,13 @@ mod safe_stamp_tests {
             let handle = s.spawn(move || host_ref.run_own(own_list_ref, own_fence_ref, 3));
 
             pause.wait_entered();
-            assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 1);
-            assert_eq!(pending_retirement_stamp(), Some(22));
-            retire(FlagOnDrop(deferred_behind_late.clone()));
+            assert_eq!(registering_count(), 1);
+            retire(FlagOnDrop(Arc::clone(&deferred_behind_late)));
 
             // Simulate `relay_worker` landing flight 21 while `run_own` is active behind it.
-            FINISHED.store(21, Ordering::Release);
+            FINISHED.store(21, Ordering::SeqCst);
             bury(21);
+            assert!(blocked_retire.load(Ordering::SeqCst));
             assert!(
                 !deferred_behind_late.load(Ordering::SeqCst),
                 "bury(21) must not drop object retired during run_own behind flight 21"
@@ -17961,12 +19511,14 @@ mod safe_stamp_tests {
             handle.join().expect("run_own thread").expect("run_own succeeds");
         });
         host.set_pause(None);
+        bury(21);
         assert!(!deferred_behind_late.load(Ordering::SeqCst));
 
         host.execute(&[&dummy_list]);
         assert_eq!(STARTED.load(Ordering::SeqCst), 22);
         assert_eq!(FINISHED.load(Ordering::SeqCst), 22);
         assert!(deferred_behind_late.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
         assert_eq!(host.run_own_fence.load(Ordering::SeqCst), 3);
         assert_eq!(
             host.take_ops(),
@@ -17974,35 +19526,35 @@ mod safe_stamp_tests {
                 mock_host::QueueOp::Signal {
                     fence: host_graphics_fence,
                     value: 2,
-                    run_own_active: 0,
-                    submit_in_progress: 1,
+                    guard_active: false,
+                    started: 21,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Execute {
                     lists: vec![own_list_ptr],
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 21,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: own_fence_ptr,
                     value: 3,
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 21,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: host_graphics_fence,
                     value: 3,
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 21,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: host_graphics_fence,
                     value: 4,
-                    run_own_active: 0,
-                    submit_in_progress: 1,
+                    guard_active: false,
+                    started: 22,
                     submitted_locked: true,
                 },
             ]
@@ -18011,22 +19563,65 @@ mod safe_stamp_tests {
     }
 
     #[test]
-    fn pre_advance_guard_defers_past_prior_inflight_late_stamp() {
-        let _state = StateGuard::enter(40, 39);
-        let _submit = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
-        let pre = PreAdvanceGuard::enter(41);
-        assert_eq!(pending_retirement_stamp(), Some(41));
-        let deferred = Arc::new(AtomicBool::new(false));
-        retire(FlagOnDrop(deferred.clone()));
-        bury(40);
-        assert!(!deferred.load(Ordering::SeqCst));
-        let next = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-        assert_eq!(next, 41);
-        drop(pre);
-        assert_eq!(pending_retirement_stamp(), Some(41));
-        FINISHED.store(41, Ordering::Release);
-        bury(41);
-        assert!(deferred.load(Ordering::SeqCst));
+    fn run_own_signal_failure_still_commits_finish_run_own_retirement() {
+        fn check_signal_failure(base: u64, fail_host_graphics_fence: bool) {
+            let _state = StateGuard::enter(base, base);
+            let host = mock_host::MockHostGuard::new();
+            let own_list = mock_host::new_mock_graphics_list();
+            let own_fence = mock_host::new_mock_fence(Some(&host.graphics_state));
+            let host_graphics_fence = host.fences[crate::queues::GRAPHICS].as_raw() as usize;
+            let own_list_ptr = own_list.as_raw() as usize;
+            let own_fence_ptr = own_fence.as_raw() as usize;
+
+            let fail_target = if fail_host_graphics_fence {
+                host_graphics_fence
+            } else {
+                own_fence_ptr
+            };
+            host.set_fail_signal_fence(Some(fail_target));
+
+            let pause = mock_host::ExecutePause::new(own_list_ptr);
+            host.set_pause(Some(Arc::clone(&pause)));
+
+            let deferred = Arc::new(AtomicBool::new(false));
+            let res = std::thread::scope(|s| {
+                let host_ref = &*host;
+                let own_list_ref = &own_list;
+                let own_fence_ref = &own_fence;
+                let handle = s.spawn(move || host_ref.run_own(own_list_ref, own_fence_ref, 1));
+
+                pause.wait_entered();
+                assert_eq!(registering_count(), 1);
+                retire(FlagOnDrop(Arc::clone(&deferred)));
+                assert!(!deferred.load(Ordering::SeqCst));
+
+                pause.allow_proceed();
+                handle.join().expect("run_own thread")
+            });
+            assert!(res.is_err());
+            assert_eq!(registering_count(), 0);
+            {
+                let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                assert!(win.active.is_empty());
+                assert_eq!(win.pending_floor, 0);
+            }
+            assert_eq!(STARTED.load(Ordering::SeqCst), base);
+            assert!(
+                !deferred.load(Ordering::SeqCst),
+                "finish_run_own must commit deferral when Signal fails after ExecuteCommandLists"
+            );
+            bury(base);
+            assert!(!deferred.load(Ordering::SeqCst));
+
+            FINISHED.store(base + 1, Ordering::SeqCst);
+            bury(base + 1);
+            assert!(deferred.load(Ordering::SeqCst));
+            assert_eq!(retired_waiting(), 0);
+            host.assert_no_unexpected_calls();
+        }
+
+        check_signal_failure(60, false);
+        check_signal_failure(70, true);
     }
 
     #[test]
@@ -18056,15 +19651,18 @@ mod safe_stamp_tests {
             let handle = s.spawn(move || host_ref.run_own(own_list_ref, own_fence_ref, 1));
 
             pause.wait_entered();
-            assert_eq!(RUN_OWN_ACTIVE.load(Ordering::SeqCst), 1);
-            assert_eq!(pending_retirement_stamp(), Some(31));
-            retire(FlagOnDrop(deferred.clone()));
+            assert_eq!(registering_count(), 1);
+            assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).active.len(), 1);
+            retire(FlagOnDrop(Arc::clone(&deferred)));
             assert!(!deferred.load(Ordering::SeqCst));
 
             pause.allow_proceed();
             handle.join().expect("run_own thread").expect("run_own succeeds");
         });
         host.set_pause(None);
+        assert_eq!(registering_count(), 0);
+        assert_eq!(SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).pending_floor, 0);
+        assert_eq!(retired_waiting(), 1);
         assert_eq!(
             unsafe { host.fences[crate::queues::GRAPHICS].GetCompletedValue() },
             0
@@ -18087,23 +19685,25 @@ mod safe_stamp_tests {
             unsafe { host.fences[crate::queues::COMPUTE].GetCompletedValue() },
             1
         );
-        {
-            line().line.push(Late::Run(Flight {
-                number: sent.number,
-                queue: sent.queue,
-                fence: sent.fence,
-                after_graphics: sent.after_graphics,
-                lists: Vec::new(),
-                order: Vec::new(),
-                card: sent.card,
-                back: sent.back,
-                closed: sent.closed,
-                backs: sent.backs,
-                touch: sent.touch,
-                layers: sent.layers,
-                sent_at: sent.sent_at,
-            }));
-        }
+        let flight = Flight {
+            number: sent.number,
+            queue: sent.queue,
+            fence: sent.fence,
+            after_graphics: sent.after_graphics,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: sent.card,
+            back: sent.back,
+            closed: sent.closed,
+            backs: sent.backs,
+            touch: sent.touch,
+            layers: sent.layers,
+            sent_at: sent.sent_at,
+        };
+        assert_eq!(flight_wait(&flight, [0, 0]), (crate::queues::COMPUTE, 1));
+        assert_eq!(flight_wait(&flight, [0, 1]), (crate::queues::GRAPHICS, 1));
+        assert_eq!(flight_wait(&flight, [1, 1]), (crate::queues::COMPUTE, 1));
+        line().line.push(Late::Run(flight));
         drop(compute_submitted);
 
         // Before `COMPUTE` finishes (`[0, 0]`), `next_landable` waits on `(COMPUTE, 1)`. Once
@@ -18160,27 +19760,28 @@ mod safe_stamp_tests {
         assert_eq!(STARTED.load(Ordering::SeqCst), 31);
         assert_eq!(FINISHED.load(Ordering::SeqCst), 31);
         assert!(deferred.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
         assert_eq!(
             host.take_ops(),
             vec![
                 mock_host::QueueOp::Execute {
                     lists: vec![own_list_ptr],
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 30,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: own_fence_ptr,
                     value: 1,
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 30,
                     submitted_locked: true,
                 },
                 mock_host::QueueOp::Signal {
                     fence: host_graphics_fence,
                     value: 1,
-                    run_own_active: 1,
-                    submit_in_progress: 0,
+                    guard_active: true,
+                    started: 30,
                     submitted_locked: true,
                 },
             ]
@@ -18190,8 +19791,8 @@ mod safe_stamp_tests {
             vec![mock_host::QueueOp::Signal {
                 fence: host_compute_fence,
                 value: 1,
-                run_own_active: 0,
-                submit_in_progress: 1,
+                guard_active: false,
+                started: 31,
                 submitted_locked: true,
             }]
         );
