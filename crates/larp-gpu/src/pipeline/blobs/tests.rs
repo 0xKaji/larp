@@ -318,28 +318,26 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
 fn disk_index_scans_valid_blobs_ignores_short_and_tracks_writes() {
     let scratch = Scratch::new();
     let dir = scratch.0.join("blobs-index-test");
-    let valid_a = "ab".to_owned() + &"0123456789abcdef0123456789abcd";
-    let valid_b = "cd".to_owned() + &"fedcba9876543210fedcba98765432";
-    let short_name = "ef".to_owned() + &"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let valid_a = "ab0123456789abcdef0123456789abcd";
+    let valid_b = "cdfedcba9876543210fedcba98765432";
+    let short_name = "efaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     assert_eq!(valid_a.len(), 32);
     assert_eq!(valid_b.len(), 32);
     assert_eq!(short_name.len(), 32);
 
     // Valid blob >= HEADER+1 on disk before scan.
-    write(&dir, &valid_a, BLOB_A, false);
+    write(&dir, valid_a, BLOB_A, false);
     // Truncated / short file (<= HEADER) must be ignored by the scan.
-    let short_path = path_of(&dir, &short_name);
-    fs::create_dir_all(short_path.parent().unwrap()).unwrap();
-    fs::write(&short_path, vec![0u8; HEADER]).unwrap();
+    write_raw(&dir, short_name, &[0u8; HEADER]);
 
     let index = Arc::new(DiskIndex::scan(&dir));
-    assert!(index.contains(&parse_hex_key(&valid_a).unwrap()));
-    assert!(!index.contains(&parse_hex_key(&short_name).unwrap()));
-    assert!(!index.contains(&parse_hex_key(&valid_b).unwrap()));
+    assert!(index.contains(&parse_hex_key(valid_a).unwrap()));
+    assert!(!index.contains(&parse_hex_key(short_name).unwrap()));
+    assert!(!index.contains(&parse_hex_key(valid_b).unwrap()));
 
     // Indexed write inserts the key; removal drops it.
-    write_indexed(&dir, Some(&index), &valid_b, BLOB_B, false);
-    let key_b = parse_hex_key(&valid_b).unwrap();
+    write_indexed(&dir, Some(&index), valid_b, BLOB_B, false);
+    let key_b = parse_hex_key(valid_b).unwrap();
     assert!(index.contains(&key_b));
     index.remove(&key_b);
     assert!(!index.contains(&key_b));
@@ -350,20 +348,140 @@ fn disk_index_scans_valid_blobs_ignores_short_and_tracks_writes() {
         index: Some(index),
         pending: Arc::default(),
     };
-    assert!(store.on_disk(&valid_a));
+    assert!(store.on_disk(valid_a));
     let mut called_when_not_warming = false;
     let (_, passed_false) = unless_on_disk(false, || {
-        called_when_not_warming = !store.on_disk(&valid_a) || !WARMING.get().0;
+        called_when_not_warming = !store.on_disk(valid_a) || !WARMING.get().0;
     });
     assert!(!passed_false);
     assert!(called_when_not_warming);
 
     let (_, passed_true) = unless_on_disk(true, || {
-        if WARMING.get().0 && store.on_disk(&valid_a) {
+        if WARMING.get().0 && store.on_disk(valid_a) {
             WARMING.set((true, true));
         }
     });
     assert!(passed_true);
+}
+
+fn write_raw(dir: &Path, name: &str, bytes: &[u8]) {
+    let path = path_of(dir, name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn disk_index_scan_validates_tag_and_declared_payload_length() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("blobs-header-scan-test");
+    let valid_key = "100123456789abcdef0123456789abcd";
+    let bad_tag_key = "110123456789abcdef0123456789abcd";
+    let shorter_decl_key = "120123456789abcdef0123456789abcd";
+    let longer_decl_key = "130123456789abcdef0123456789abcd";
+    let truncated_key = "140123456789abcdef0123456789abcd";
+    let padded_key = "150123456789abcdef0123456789abcd";
+    let zero_decl_key = "160123456789abcdef0123456789abcd";
+    let overflow_decl_key = "170123456789abcdef0123456789abcd";
+
+    // Valid blob is accepted.
+    write(&dir, valid_key, BLOB_A, false);
+    let valid_bytes = [header(BLOB_A).as_slice(), BLOB_A].concat();
+
+    // Bad header tag (valid length and payload) must be rejected.
+    let mut bad_tag = valid_bytes.clone();
+    bad_tag[..8].copy_from_slice(b"BADBLOB1");
+    write_raw(&dir, bad_tag_key, &bad_tag);
+
+    // Declared payload length shorter than actual file payload must be rejected.
+    let mut shorter_decl = valid_bytes.clone();
+    shorter_decl[8..16].copy_from_slice(&((BLOB_A.len() - 1) as u64).to_le_bytes());
+    write_raw(&dir, shorter_decl_key, &shorter_decl);
+
+    // Declared payload length longer than actual file payload must be rejected.
+    let mut longer_decl = valid_bytes.clone();
+    longer_decl[8..16].copy_from_slice(&((BLOB_A.len() + 1) as u64).to_le_bytes());
+    write_raw(&dir, longer_decl_key, &longer_decl);
+
+    // File truncated below declared payload length (still > HEADER) must be rejected.
+    write_raw(&dir, truncated_key, &valid_bytes[..valid_bytes.len() - 1]);
+
+    // File padded beyond declared payload length must be rejected.
+    let mut padded = valid_bytes;
+    padded.push(0xAA);
+    write_raw(&dir, padded_key, &padded);
+
+    // Zero declared payload length with > HEADER file bytes must be rejected.
+    let mut zero_decl = [0u8; HEADER + 1];
+    zero_decl[..8].copy_from_slice(TAG);
+    write_raw(&dir, zero_decl_key, &zero_decl);
+
+    // Overflowing declared payload length (u64::MAX) must be rejected cleanly.
+    let mut overflow_decl = [0u8; HEADER + BLOB_A.len()];
+    overflow_decl[..8].copy_from_slice(TAG);
+    overflow_decl[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    overflow_decl[HEADER..].copy_from_slice(BLOB_A);
+    write_raw(&dir, overflow_decl_key, &overflow_decl);
+
+    let index = Arc::new(DiskIndex::scan(&dir));
+    let store = Store {
+        entries: Some(dir),
+        index: Some(index.clone()),
+        pending: Arc::default(),
+    };
+
+    assert!(index.contains(&parse_hex_key(valid_key).unwrap()));
+    assert!(store.on_disk(valid_key));
+
+    for rejected in [
+        bad_tag_key,
+        shorter_decl_key,
+        longer_decl_key,
+        truncated_key,
+        padded_key,
+        zero_decl_key,
+        overflow_decl_key,
+    ] {
+        assert!(
+            !index.contains(&parse_hex_key(rejected).unwrap()),
+            "expected DiskIndex::scan to reject {rejected}"
+        );
+        assert!(
+            !store.on_disk(rejected),
+            "expected Store::on_disk to reject {rejected}"
+        );
+    }
+}
+
+#[test]
+fn warmup_compiles_and_repairs_blob_with_bad_tag_or_mismatched_length() {
+    let mutators: [fn(&mut Vec<u8>); 3] = [
+        |bytes| bytes[..8].copy_from_slice(b"BADBLOB1"),
+        |bytes| bytes[8..16].copy_from_slice(&((BLOB_A.len() - 1) as u64).to_le_bytes()),
+        |bytes| bytes[8..16].copy_from_slice(&((BLOB_A.len() + 1) as u64).to_le_bytes()),
+    ];
+    for mutate in mutators {
+        let scratch = Scratch::new();
+        let driver = Driver::default();
+        let initial = disk(&scratch.0, A);
+        let entries_dir = initial.entries.clone().unwrap();
+        drop(initial);
+
+        let mut bogus = [header(BLOB_A).as_slice(), BLOB_A].concat();
+        mutate(&mut bogus);
+        write_raw(&entries_dir, PSO, &bogus);
+
+        let store = disk(&scratch.0, A);
+        assert!(!store.on_disk(PSO));
+        assert!(!driver.request(&store, BLOB_A, true));
+        driver.assert_calls(&[Call::Compiled]);
+        await_persistence(&store, BLOB_A);
+        drop(store);
+
+        let repaired = disk(&scratch.0, A);
+        assert!(repaired.on_disk(PSO));
+        assert!(driver.request(&repaired, BLOB_A, true));
+        driver.assert_calls(&[]);
+    }
 }
 
 /// The only user of [`in_play`] among the tests, so no other test writes

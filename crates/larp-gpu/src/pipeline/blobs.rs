@@ -170,7 +170,9 @@ impl DiskIndex {
                             let fname = entry.file_name();
                             let Some(s) = fname.to_str() else { continue };
                             if let Some(key) = parse_bucket_entry_key(bucket, s)
-                                && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+                                && entry.metadata().is_ok_and(|m| {
+                                    m.is_file() && valid_blob_header(&entry.path(), m.len())
+                                })
                             {
                                 keys.push(key);
                             }
@@ -245,7 +247,8 @@ impl Store {
             return index.contains(&key);
         }
         self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+            let path = path_of(dir, name);
+            std::fs::metadata(&path).is_ok_and(|m| m.is_file() && valid_blob_header(&path, m.len()))
         })
     }
 }
@@ -514,6 +517,32 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+/// Checks that `header` begins with [`TAG`] and declares a non-empty payload
+/// matching `file_len - HEADER`.
+fn header_matches_len(header: &[u8], file_len: u64) -> bool {
+    let Some(payload_len) = file_len.checked_sub(HEADER as u64) else {
+        return false;
+    };
+    payload_len > 0
+        && header.len() >= HEADER
+        && &header[..8] == TAG
+        && u64::from_le_bytes(header[8..16].try_into().unwrap_or_default()) == payload_len
+}
+
+/// Reads the header of `path` and validates [`TAG`] and the declared payload
+/// length against `file_len`.
+fn valid_blob_header(path: &Path, file_len: u64) -> bool {
+    use std::io::Read;
+    if file_len <= HEADER as u64 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; HEADER];
+    file.read_exact(&mut hdr).is_ok() && header_matches_len(&hdr, file_len)
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
@@ -607,9 +636,7 @@ fn read(store: &Store, name: &str) -> Found {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
+            let whole = header_matches_len(&bytes, bytes.len() as u64)
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
             if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
         }
@@ -938,12 +965,14 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
+/// Writes the entry named `name` without updating a [`DiskIndex`] (for tests).
+#[cfg(test)]
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     write_indexed(dir, None, name, blob, replace);
 }
 
+/// Writes the entry named `name` (the writer's thread): to a temporary
+/// name beside it, renamed over it when whole, updating `index` on success.
 fn write_indexed(dir: &Path, index: Option<&DiskIndex>, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
