@@ -2658,7 +2658,7 @@ pub(crate) fn seed_inputs_for_test() -> TestInputsGuard {
         vectors: dummy,
         made_for: [(1920, 1080, 28); 2],
     });
-    let inputs = || Inputs {
+    let inputs = |copies: &Arc<InputCopies>| Inputs {
         copies: copies.clone(),
         render: [1920, 1080],
         vectors_size: [1920, 1080],
@@ -2672,14 +2672,14 @@ pub(crate) fn seed_inputs_for_test() -> TestInputsGuard {
         vectors_at_output: false,
         camera: None,
     };
-    *held(&COPIES) = Some(copies);
     {
         let mut pending = held(&PENDING);
         pending.clear();
-        pending.push((0x1234, inputs()));
+        pending.push((0x1234, inputs(&copies)));
         PENDING_ANY.store(true, Relaxed);
     }
-    *held(&SUBMITTED) = Some(inputs());
+    *held(&SUBMITTED) = Some(inputs(&copies));
+    *held(&COPIES) = Some(copies);
     let identity = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
