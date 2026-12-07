@@ -2143,6 +2143,8 @@ fn create() -> windows::core::Result<Host> {
             crate::slfg::init();
         }
         let native = !on_wine();
+        // Under Wine, vkd3d-proton's dxil-spirv reads the translated code: one return block.
+        larp_shader::emit::set_single_return(!native);
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
