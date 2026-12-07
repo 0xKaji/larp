@@ -365,34 +365,41 @@ fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
     if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
         return s.clone();
     }
-    let made = make_shape(key, first, handle).map(Arc::new);
+    let made = make_shape(key, first, handle, unaligned_blocks()).map(Arc::new);
     SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
     made
 }
 
-/// Returns the coarsest mip level in `0..=held` whose dimensions remain
-/// multiples of `block`, falling back to `0` so block-compressed uploads
-/// without unaligned-block support still start on a valid block boundary.
-fn coarsest_block_aligned_base(width: u32, height: u32, block: u32, held: u32) -> u32 {
-    if held == 0 || block <= 1 {
+/// Picks the host texture's base mip level (`base`) for a placement holding
+/// mips `held..`.
+///
+/// Returns `held` unchanged when `held == 0`, `block <= 1`, `unaligned_ok` is
+/// `true`, or mip `held`'s dimensions are already multiples of `block`.
+/// Otherwise, walks back from `held` toward `0` and returns the coarsest
+/// (largest-index) mip in `0..=held` whose width and height are multiples
+/// of `block`, falling back to `0` only if no aligned mip exists.
+fn choose_base_mip(held: u32, block: u32, unaligned_ok: bool, w: u32, h: u32) -> u32 {
+    if held == 0 || block <= 1 || unaligned_ok {
         return held;
     }
     (0..=held)
         .rev()
         .find(|&m| {
-            let w = width.checked_shr(m).unwrap_or(0).max(1);
-            let h = height.checked_shr(m).unwrap_or(0).max(1);
-            w % block == 0 && h % block == 0
+            let mw = w.checked_shr(m).unwrap_or(0).max(1);
+            let mh = h.checked_shr(m).unwrap_or(0).max(1);
+            mw.is_multiple_of(block) && mh.is_multiple_of(block)
         })
         .unwrap_or(0)
 }
 
 /// The shape of a texture of description `key` whose view shows the levels
-/// from `first` on. A placed texture holds them where the layout puts them
-/// at the start of its memory (else all levels); a mip handle's texture
-/// (`handle`) holds them always, of every slice: its levels come from the
-/// handle's reads and card copies, not from title memory.
-fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
+/// from `first` on, given `unaligned_ok` for whether host block-compressed
+/// textures may start at non-block-aligned dimensions. A placed texture holds
+/// them where the layout puts them at the start of its memory (else all
+/// levels); a mip handle's texture (`handle`) holds them always, of every
+/// slice: its levels come from the handle's reads and card copies, not from
+/// title memory.
+fn make_shape(key: &[u32; 14], first: u32, handle: bool, unaligned_ok: bool) -> Option<Shape> {
     let layout = crate::resource::placed_layout(key)?;
     let mips = layout.desc.mips;
     if layout.desc.swizzle.xor() || mips == 0 {
@@ -401,11 +408,7 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     let shown = first > 0 && first < mips;
     let held = if shown && (layout.bytes_from(first) < layout.size || handle) { first } else { 0 };
     let block = layout.desc.block.max(1);
-    let base = if held > 0 && block > 1 && !unaligned_blocks() {
-        coarsest_block_aligned_base(layout.desc.width, layout.desc.height, block, held)
-    } else {
-        held
-    };
+    let base = choose_base_mip(held, block, unaligned_ok, layout.desc.width, layout.desc.height);
     let size = layout.bytes_from(held);
     let (size, runs) = (size as usize, vec![(0, size)]);
     let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size as u64);
@@ -4932,27 +4935,109 @@ pub mod mips {
 mod tests {
     use super::*;
 
-    #[test]
-    fn coarsest_block_aligned_base_picks_finest_tail_mip_above_block_size() {
-        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 8), 6);
-        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 7), 6);
-        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 6), 6);
-        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 4), 4);
+    fn desc_key_2d(width: u32, height: u32, mips: u16, format: u32) -> [u32; 14] {
+        let mut key = [0u32; 14];
+        key[0] = 3; // TEXTURE_2D
+        key[4] = width;
+        key[6] = height;
+        key[7] = 1 | (u32::from(mips) << 16);
+        key[8] = format;
+        key[9] = 1; // sample_count
+        key
+    }
+
+    fn legacy_base_mip(held: u32, block: u32, unaligned_ok: bool, w: u32, h: u32) -> u32 {
+        let top = |n: u32| n.checked_shr(held).unwrap_or(0).max(1);
+        let unaligned =
+            block > 1 && (!top(w).is_multiple_of(block) || !top(h).is_multiple_of(block));
+        if held > 0 && unaligned && !unaligned_ok { 0 } else { held }
     }
 
     #[test]
-    fn coarsest_block_aligned_base_stops_when_smaller_axis_loses_alignment() {
-        assert_eq!(coarsest_block_aligned_base(256, 16, 4, 4), 2);
-        assert_eq!(coarsest_block_aligned_base(12, 4, 4, 2), 0);
+    fn choose_base_mip_pins_legacy_zero_vs_coarsest_aligned_for_256x256_bc() {
+        assert_eq!(legacy_base_mip(7, 4, false, 256, 256), 0);
+        assert_eq!(choose_base_mip(7, 4, false, 256, 256), 6);
+        assert_eq!(choose_base_mip(8, 4, false, 256, 256), 6);
+        assert_eq!(choose_base_mip(6, 4, false, 256, 256), 6);
+        assert_eq!(choose_base_mip(4, 4, false, 256, 256), 4);
     }
 
     #[test]
-    fn coarsest_block_aligned_base_handles_non_aligned_top_and_trivial_cases() {
-        assert_eq!(coarsest_block_aligned_base(6, 6, 4, 2), 0);
-        assert_eq!(coarsest_block_aligned_base(256, 256, 1, 7), 7);
-        assert_eq!(coarsest_block_aligned_base(256, 256, 0, 7), 7);
-        assert_eq!(coarsest_block_aligned_base(256, 256, 4, 0), 0);
-        assert_eq!(coarsest_block_aligned_base(16, 16, 4, 40), 2);
-        assert_eq!(coarsest_block_aligned_base(6, 6, 4, 40), 0);
+    fn choose_base_mip_stops_when_smaller_axis_loses_alignment() {
+        assert_eq!(choose_base_mip(4, 4, false, 256, 16), 2);
+        assert_eq!(choose_base_mip(2, 4, false, 12, 4), 0);
+    }
+
+    #[test]
+    fn choose_base_mip_handles_edge_cases() {
+        assert_eq!(choose_base_mip(7, 4, true, 256, 256), 7);
+        assert_eq!(choose_base_mip(7, 1, false, 256, 256), 7);
+        assert_eq!(choose_base_mip(7, 0, false, 256, 256), 7);
+        assert_eq!(choose_base_mip(0, 4, false, 256, 256), 0);
+        assert_eq!(choose_base_mip(2, 4, false, 12, 12), 0);
+        assert_eq!(choose_base_mip(1, 4, false, 12, 12), 0);
+        assert_eq!(choose_base_mip(2, 4, false, 6, 6), 0);
+        assert_eq!(choose_base_mip(2, 4, false, 12, 10), 0);
+        assert_eq!(choose_base_mip(40, 4, false, 16, 16), 2);
+        assert_eq!(choose_base_mip(40, 4, false, 6, 6), 0);
+    }
+
+    #[test]
+    fn make_shape_rebases_mip_range_and_byte_size() {
+        const BC7_UNORM: u32 = 98;
+        const RGBA8_UNORM: u32 = 28;
+        let bc_key = desc_key_2d(256, 256, 9, BC7_UNORM);
+
+        let aligned = make_shape(&bc_key, 7, false, false).expect("256x256 BC7 shape");
+        assert_eq!(aligned.levels(), (6, 7));
+        assert_eq!(aligned.levels, 3);
+        assert_eq!(aligned.size, 4096);
+        assert_eq!(aligned.len, 4096);
+        let aligned_host = crate::resource::placed_host_desc(&aligned.desc).unwrap();
+        assert_eq!((aligned_host.Width, aligned_host.Height, aligned_host.MipLevels), (4, 4, 3));
+        assert_eq!(crate::resource::placed_bytes(&aligned.desc), Some(4096));
+
+        let legacy_desc = crate::resource::placed_desc_from(&bc_key, 0, 9);
+        let legacy_host = crate::resource::placed_host_desc(&legacy_desc).unwrap();
+        assert_eq!((legacy_host.Width, legacy_host.Height, legacy_host.MipLevels), (256, 256, 9));
+        assert_eq!(crate::resource::placed_bytes(&legacy_desc), Some(90112));
+
+        let mut view = [0u32; 10];
+        view[1] = 4; // 2D view
+        view[4] = 7;
+        view[5] = 2;
+        view[7] = 7.0f32.to_bits();
+        assert!(from_level(&mut view, aligned.base, aligned.held, aligned.levels));
+        assert_eq!((view[4], view[5]), (1, 2));
+        assert_eq!(f32::from_bits(view[7]), 1.0);
+
+        let unaligned_ok = make_shape(&bc_key, 7, false, true).expect("unaligned_ok shape");
+        assert_eq!(unaligned_ok.levels(), (7, 7));
+        assert_eq!(unaligned_ok.levels, 2);
+        let unaligned_host = crate::resource::placed_host_desc(&unaligned_ok.desc).unwrap();
+        assert_eq!(
+            (unaligned_host.Width, unaligned_host.Height, unaligned_host.MipLevels),
+            (2, 2, 2)
+        );
+        assert_eq!(unaligned_ok.size, 4096);
+
+        let full = make_shape(&bc_key, 0, false, false).expect("held=0 shape");
+        assert_eq!(full.levels(), (0, 0));
+        assert_eq!(full.levels, 9);
+        assert_eq!(full.size, 90112);
+
+        let rgba_key = desc_key_2d(256, 256, 9, RGBA8_UNORM);
+        let rgba = make_shape(&rgba_key, 7, false, false).expect("block=1 shape");
+        assert_eq!(rgba.levels(), (7, 7));
+        assert_eq!(rgba.levels, 2);
+        let rgba_host = crate::resource::placed_host_desc(&rgba.desc).unwrap();
+        assert_eq!((rgba_host.Width, rgba_host.Height, rgba_host.MipLevels), (2, 2, 2));
+
+        let root_12x12 = desc_key_2d(12, 12, 4, BC7_UNORM);
+        let fallback_12 = make_shape(&root_12x12, 2, true, false).expect("12x12 handle shape");
+        assert_eq!(fallback_12.levels(), (0, 2));
+        assert_eq!(fallback_12.levels, 4);
+        let host_12 = crate::resource::placed_host_desc(&fallback_12.desc).unwrap();
+        assert_eq!((host_12.Width, host_12.Height, host_12.MipLevels), (12, 12, 4));
     }
 }
