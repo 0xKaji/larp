@@ -2656,7 +2656,7 @@ mod root_signature_cache_tests {
             &cache,
             run_own_key,
             |e| e.run_own,
-            |_| unreachable!("expected warm hit"),
+            |_| -> Result<Entry, std::convert::Infallible> { unreachable!("expected warm hit") },
         )
         .unwrap();
         assert!(super::super::samplers::take_run_own());
@@ -2674,7 +2674,7 @@ mod root_signature_cache_tests {
             &cache,
             reusable_key,
             |e| e.run_own,
-            |_| unreachable!("expected warm hit"),
+            |_| -> Result<Entry, std::convert::Infallible> { unreachable!("expected warm hit") },
         )
         .unwrap();
         assert!(!super::super::samplers::take_run_own());
