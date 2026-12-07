@@ -116,6 +116,39 @@ larp_proton_has_fsr4() {
     grep -aq 'UpdateFfxApiProviderEx' "$1/files/lib/wine/x86_64-windows/amdxc64.dll" 2>/dev/null
 }
 
+# Whether the Proton directory at $1 is known to crash/abort on AMD RADV during
+# auto-selection (explicit PROTONPATH still overrides).
+larp_proton_radv_skip() {
+  local cand="$1"
+  local name="${cand##*/}"
+  local minor ver cachy_date
+
+  # GE-Proton 11 before 11-16 crashes RADV once host ray tracing starts
+  # (11-3 seen). Match both GE-Proton11-3 and official tarball names like
+  # GE-Proton11-3-x86_64.
+  if [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+    minor="${BASH_REMATCH[1]}"
+    if ((10#$minor < 16)); then
+      return 0
+    fi
+  fi
+
+  # Older proton-cachyos 11.0 builds (e.g. 20261015) bundle pre-fix
+  # vkd3d-proton and abort on RADV frame 1; 20261120 is a conservative cutoff
+  # ahead of late-Nov/Dec builds with updated vkd3d-proton.
+  if [[ "$name" == proton-cachyos* ]] && [[ -f "$cand/version" ]]; then
+    ver="$(<"$cand/version")"
+    if [[ "$ver" =~ cachyos-11\.0-([0-9]{8})(-|$) ]]; then
+      cachy_date="${BASH_REMATCH[1]}"
+      if ((10#$cachy_date < 20261120)); then
+        return 0
+      fi
+    fi
+  fi
+
+  return 1
+}
+
 # The newest Proton under the given Steam roots' compatibilitytools.d, or the
 # system-wide one ($LARP_SYSTEM_COMPAT_TOOLS, /usr/share/steam/compatibilitytools.d),
 # that can run FSR 4; nothing when there is none. Newest by the folder's name
@@ -123,28 +156,10 @@ larp_proton_has_fsr4() {
 larp_find_fsr4_proton() {
   local root cand
   local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
-  local tier name minor ver cachy_date
+  local tier name
   while IFS=$'\t' read -r tier name cand; do
-    # GE-Proton 11 before 11-16 crashes RADV once host ray tracing starts
-    # (11-3 seen): not picked by itself (PROTONPATH can still name one).
-    # Match both GE-Proton11-3 and official tarball names like GE-Proton11-3-x86_64.
-    if [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
-      minor="${BASH_REMATCH[1]}"
-      if ((10#$minor < 16)); then
-        continue
-      fi
-    fi
-    # Older proton-cachyos 11.0 builds (e.g. 20261015) bundle pre-fix
-    # vkd3d-proton and abort on RADV frame 1: skip during auto-selection
-    # (PROTONPATH can still select them explicitly).
-    if [[ "$name" == proton-cachyos* ]] && [[ -f "$cand/version" ]]; then
-      ver="$(<"$cand/version")"
-      if [[ "$ver" =~ cachyos-11\.0-([0-9]{8})(-|$) ]]; then
-        cachy_date="${BASH_REMATCH[1]}"
-        if ((10#$cachy_date < 20261120)); then
-          continue
-        fi
-      fi
+    if larp_proton_radv_skip "$cand"; then
+      continue
     fi
     if larp_proton_has_fsr4 "$cand"; then
       printf '%s\n' "$cand"
@@ -187,16 +202,20 @@ larp_find_proton() {
     "$HOME/.steam/steam"
     "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
   )
+  local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
   # Also discover secondary Steam library folders from libraryfolders.vdf (#720).
   local -a library_roots=()
   local -A seen_roots=()
-  local root vdf lib cand
+  local -a skipped_radv=()
+  local -A seen_skipped=()
+  local root vdf lib cand gpu skip_name
+  gpu="$(larp_detect_gpu)"
 
   # AMD: first a Proton that can turn FSR 3.1 into FSR 4 (PROTON_FSR4_UPGRADE)
   # and offer FSR's ML frame generation (an amdxc64.dll exporting
   # UpdateFfxApiProviderEx): GE-Proton 11, proton-cachyos. Proton
   # Experimental runs FSR 3.1 only.
-  if [[ "$(larp_detect_gpu)" == "amd" ]]; then
+  if [[ "$gpu" == "amd" ]]; then
     cand="$(larp_find_fsr4_proton "${steam_roots[@]}" || true)"
     if [[ -n "$cand" ]]; then
       printf '%s\n' "$cand"
@@ -239,18 +258,47 @@ larp_find_proton() {
 
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
+        if [[ "$gpu" == "amd" ]] && larp_proton_radv_skip "$cand"; then
+          skip_name="${cand##*/}"
+          if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
+            seen_skipped["$skip_name"]=1
+            skipped_radv+=("$skip_name")
+          fi
+          continue
+        fi
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/compatibilitytools.d/GE-Proton*" "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null | sort -r)
+    done < <(
+      (compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr
+      (compgen -G "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null || true) | sort -Vr
+    )
   done
 
-  while IFS= read -r cand; do
-    if [[ -f "$cand/proton" ]]; then
-      printf '%s\n' "$cand"
-      return 0
-    fi
-  done < <(compgen -G "/usr/share/steam/compatibilitytools.d/proton-*" "/usr/share/steam/compatibilitytools.d/GE-Proton*" 2>/dev/null | sort -r)
+  if [[ -d "$system" ]]; then
+    while IFS= read -r cand; do
+      if [[ -f "$cand/proton" ]]; then
+        if [[ "$gpu" == "amd" ]] && larp_proton_radv_skip "$cand"; then
+          skip_name="${cand##*/}"
+          if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
+            seen_skipped["$skip_name"]=1
+            skipped_radv+=("$skip_name")
+          fi
+          continue
+        fi
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    done < <(
+      (compgen -G "$system/GE-Proton*" 2>/dev/null || true) | sort -Vr
+      (compgen -G "$system/proton-*" 2>/dev/null || true) | sort -Vr
+    )
+  fi
+
+  if [[ "${#skipped_radv[@]}" -gt 0 ]]; then
+    printf 'note: skipped known-incompatible Proton on AMD RADV: %s\n' "${skipped_radv[*]}" >&2
+    printf '      install GE-Proton 11-16+ or Proton Experimental, or set PROTONPATH explicitly.\n' >&2
+  fi
 
   return 1
 }
