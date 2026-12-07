@@ -731,6 +731,16 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Clears Streamline's remembered previous view and any pending/submitted
+/// frame inputs. No-op when Streamline is inactive (`!live()`), keeping
+/// native NGX/FSR inputs untouched by construction for all callers.
+fn clear_streamline_history() {
+    if !live() {
+        return;
+    }
+    crate::dlssfg::clear_streamline_history();
+}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
@@ -743,7 +753,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
     if wanted == 0 {
-        crate::dlssfg::clear_streamline_history();
+        clear_streamline_history();
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
@@ -752,7 +762,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        crate::dlssfg::clear_streamline_history();
+        clear_streamline_history();
         switch(functions, state, false, wanted, size);
         return;
     }
@@ -955,7 +965,7 @@ pub(crate) fn resizing() {
     if !live() {
         return;
     }
-    crate::dlssfg::clear_streamline_history();
+    clear_streamline_history();
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
@@ -1060,6 +1070,15 @@ mod tests {
         assert!(!live());
         assert_eq!(crate::dlssfg::input_counts_for_test(), (1, true, true, true, true));
         resizing();
+        assert_eq!(crate::dlssfg::input_counts_for_test(), (1, true, true, true, true));
+    }
+
+    #[test]
+    fn clear_streamline_history_preserves_native_inputs_when_streamline_is_not_live() {
+        let _guard = crate::dlssfg::seed_inputs_for_test();
+        assert!(!live());
+        assert_eq!(crate::dlssfg::input_counts_for_test(), (1, true, true, true, true));
+        clear_streamline_history();
         assert_eq!(crate::dlssfg::input_counts_for_test(), (1, true, true, true, true));
     }
 }

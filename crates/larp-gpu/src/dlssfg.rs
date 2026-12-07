@@ -2590,8 +2590,18 @@ pub(crate) struct ForStreamline {
 static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
 
 /// Clears Streamline's remembered previous view and any pending/submitted
-/// frame inputs.
+/// frame inputs when Streamline is active (`crate::slfg::live()`).
+///
+/// Enforcing the live check here keeps native NGX/FSR frame-generation
+/// inputs untouched if called while Streamline is inactive.
 pub(crate) fn clear_streamline_history() {
+    if !crate::slfg::live() {
+        return;
+    }
+    clear_streamline_history_unconditional();
+}
+
+fn clear_streamline_history_unconditional() {
     *held(&SL_EARLIER) = None;
     forget_inputs();
 }
@@ -2604,7 +2614,7 @@ pub(crate) struct TestInputsGuard {
 #[cfg(test)]
 impl Drop for TestInputsGuard {
     fn drop(&mut self) {
-        clear_streamline_history();
+        clear_streamline_history_unconditional();
     }
 }
 
@@ -2932,8 +2942,8 @@ impl ForStreamline {
 mod streamline_handoff_tests {
     use super::{
         Generator, StreamlineFrameMeta, View, asks_dlss_for, clear_streamline_history,
-        input_counts_for_test, seed_inputs_for_test, set_ngx_clip_matrices, single,
-        streamline_constants, use_clip_matrices_from, wanted_for,
+        clear_streamline_history_unconditional, input_counts_for_test, seed_inputs_for_test,
+        set_ngx_clip_matrices, single, streamline_constants, use_clip_matrices_from, wanted_for,
     };
 
     #[test]
@@ -3123,10 +3133,19 @@ mod streamline_handoff_tests {
     }
 
     #[test]
+    fn clear_streamline_history_preserves_native_inputs_when_streamline_is_not_live() {
+        let _guard = seed_inputs_for_test();
+        assert!(!crate::slfg::live());
+        assert_eq!(input_counts_for_test(), (1, true, true, true, true));
+        clear_streamline_history();
+        assert_eq!(input_counts_for_test(), (1, true, true, true, true));
+    }
+
+    #[test]
     fn clear_streamline_history_clears_sl_earlier_and_inputs() {
         let _guard = seed_inputs_for_test();
         assert_eq!(input_counts_for_test(), (1, true, true, true, true));
-        clear_streamline_history();
+        clear_streamline_history_unconditional();
         assert_eq!(input_counts_for_test(), (0, false, false, false, false));
     }
 }
