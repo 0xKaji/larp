@@ -225,7 +225,12 @@ FSR_DLLS=(
   'amd_fidelityfx_upscaler_dx12.dll aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace'
   'amd_fidelityfx_framegeneration_dx12.dll e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6'
 )
-if [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 ]]; then
+if [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 \
+      && -f "$REPO_ROOT/bin/fsr/amd_fidelityfx_loader_dx12.dll" ]]; then
+  # A release package ships them in bin/fsr, which larp.exe loads by itself.
+  printf 'FidelityFX DLLs (FSR 4): in the package (bin/fsr), nothing to fetch.\n'
+elif [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 ]]; then
+  fsr_ok=1
   for entry in "${FSR_DLLS[@]}"; do
     name="${entry%% *}"
     sum="${entry##* }"
@@ -234,15 +239,19 @@ if [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 ]]; then
       continue
     fi
     printf 'Fetching %s (FidelityFX SDK 2.4.0)...\n' "$name"
-    curl -fsSL --retry 3 "$FSR_BASE/$name" -o "$dest.part"
-    if ! printf '%s  %s\n' "$sum" "$dest.part" | sha256sum -c --status; then
+    # Optional: no network or a changed file leaves FSR off; the setup goes on.
+    if ! curl -fsSL --retry 3 "$FSR_BASE/$name" -o "$dest.part" \
+        || ! printf '%s  %s\n' "$sum" "$dest.part" | sha256sum -c --status; then
       rm -f "$dest.part"
-      printf 'error: %s does not have the expected SHA-256.\n' "$name" >&2
-      exit 1
+      printf 'warning: could not fetch %s (or its SHA-256 differs): FSR 4 stays off. Run setup again later, or pass --skip-fsr.\n' "$name" >&2
+      fsr_ok=0
+      break
     fi
     mv "$dest.part" "$dest"
   done
-  printf 'FidelityFX DLLs (FSR 4) ready in %s.\n' "$LARP_LINUX_FSR_DIR"
+  if [[ "$fsr_ok" -eq 1 ]]; then
+    printf 'FidelityFX DLLs (FSR 4) ready in %s.\n' "$LARP_LINUX_FSR_DIR"
+  fi
 fi
 
 printf 'Setup complete.\n'

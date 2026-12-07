@@ -250,6 +250,10 @@ case "$GPU_VENDOR" in
     if [[ -z "${LARP_FSR_PATH:-}" && -f "$LARP_LINUX_FSR_DIR/amd_fidelityfx_loader_dx12.dll" ]]; then
       LARP_FSR_PATH="$(larp_to_wine_path "$LARP_LINUX_FSR_DIR")"
       export LARP_FSR_PATH
+    elif [[ -z "${LARP_FSR_PATH:-}" && -f "$REPO_ROOT/bin/fsr/amd_fidelityfx_loader_dx12.dll" ]]; then
+      # Release package: the DLLs it ships.
+      LARP_FSR_PATH="$(larp_to_wine_path "$REPO_ROOT/bin/fsr")"
+      export LARP_FSR_PATH
     fi
     if [[ "${LARP_RADV_TRANSFER_QUEUE:-0}" == "1" ]]; then
       case ",${RADV_EXPERIMENTAL:-}," in
