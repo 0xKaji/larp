@@ -1976,8 +1976,6 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
-static HOST: OnceLock<Option<Host>> = OnceLock::new();
-
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
