@@ -378,20 +378,32 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// [`EVERY`] at debug, and at info, in every build, when the card's use
+/// passes its budget: the moment a report from a small card needs it
+/// (which pool holds the memory), and release builds log at info at most.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    if !wanted(passed, tracing::enabled!(tracing::Level::DEBUG), now, WRITTEN.load(Ordering::Relaxed)) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed);
+}
+
+/// Whether [`second`] writes the line (`now` and `written`, the last
+/// line's time, in milliseconds; `written` 0 for none yet): with debug on,
+/// [`EVERY`] after the last; when the card's use has just passed its
+/// budget, at once, but not again within [`EVERY`] of the last line, so
+/// that a use going back and forth over the budget gives a line every
+/// [`EVERY`] at most.
+fn wanted(passed: bool, debug: bool, now: u64, written: u64) -> bool {
+    let due = written == 0 || now >= written + EVERY.as_millis() as u64;
+    (passed || debug) && due
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
@@ -430,7 +442,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let text = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -467,4 +479,42 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    if passed {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EVERY, wanted};
+
+    const E: u64 = EVERY.as_millis() as u64;
+
+    #[test]
+    fn passing_the_budget_is_written_without_debug() {
+        assert!(wanted(true, false, 5_000, 0));
+        assert!(wanted(true, false, 100_000, 100_000 - E));
+    }
+
+    #[test]
+    fn without_debug_or_a_pass_nothing_is_written() {
+        assert!(!wanted(false, false, 100_000, 0));
+        assert!(!wanted(false, false, 100_000, 1));
+    }
+
+    #[test]
+    fn debug_writes_every_interval() {
+        assert!(wanted(false, true, 1_000, 0));
+        assert!(!wanted(false, true, 1_000 + E - 1, 1_000));
+        assert!(wanted(false, true, 1_000 + E, 1_000));
+    }
+
+    #[test]
+    fn a_use_going_back_and_forth_over_the_budget_is_written_once_an_interval() {
+        assert!(wanted(true, false, 10_000, 0));
+        assert!(!wanted(true, false, 12_000, 10_000));
+        assert!(wanted(true, false, 10_000 + E, 10_000));
+    }
 }
