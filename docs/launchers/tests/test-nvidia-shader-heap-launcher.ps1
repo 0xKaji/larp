@@ -5,17 +5,21 @@ $source = [IO.File]::ReadAllText($launcher)
 $lines = Get-Content -LiteralPath $launcher
 
 $required = @(
-    'if not exist "%LARP_ROOT%\bin\larp.exe" (',
-    'fltmc >nul 2>&1',
-    'if errorlevel 1 goto request_admin',
-    'set "NVPROFILE_SCRIPT=%~f0"',
+    'if not exist "%NVPROFILE_EXE%" (',
+    '"%NVPROFILE_EXE%" nv-profile',
+    'if not errorlevel 1 set "CURRENT_IS_OURS=1"',
+    'if not errorlevel 1 set "CURRENT_IS_NONE=1"',
+    'if not defined CURRENT_IS_OURS if not defined CURRENT_IS_NONE (',
+    'echo This helper will not modify another profile or its shared settings.',
+    'choice /c 123 /n /m "Press 1, 2 or 3: "',
+    'choice /c YN /n /m "Continue with reset? [Y/N]: "',
+    'set "NVPROFILE_ARGS=nv-profile --mb %HEAP_MB%"',
+    'set "NVPROFILE_ARGS=nv-profile --remove"',
     '-Verb RunAs -Wait -PassThru -ErrorAction Stop',
-    'set "APPLY_EXIT=%ERRORLEVEL%"',
+    'set "WRITE_EXIT=%ERRORLEVEL%"',
     'set "VERIFY_EXIT=%ERRORLEVEL%"',
-    'echo Apply command exit code: %APPLY_EXIT%',
-    'echo Verification command exit code: %VERIFY_EXIT%',
-    'exit /b %APPLY_EXIT%',
-    'exit /b %VERIFY_EXIT%'
+    'echo NVIDIA profile command exit code: %WRITE_EXIT%',
+    'echo Verification command exit code: %VERIFY_EXIT%'
 )
 
 foreach ($token in $required) {
@@ -24,17 +28,27 @@ foreach ($token in $required) {
     }
 }
 
-$powerShellLine = $lines | Where-Object { $_.StartsWith('powershell.exe ') } | Select-Object -First 1
-if (-not $powerShellLine) {
-    throw 'Launcher does not contain its self-elevation command.'
+$statusIndex = [Array]::IndexOf($lines, '"%NVPROFILE_EXE%" nv-profile')
+$choiceIndex = [Array]::IndexOf($lines, 'choice /c 123 /n /m "Press 1, 2 or 3: "')
+$resetChoiceIndex = [Array]::IndexOf($lines, 'choice /c YN /n /m "Continue with reset? [Y/N]: "')
+$removeIndex = [Array]::IndexOf($lines, 'set "NVPROFILE_ARGS=nv-profile --remove"')
+$elevationIndex = -1
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i].StartsWith('powershell.exe ')) {
+        $elevationIndex = $i
+        break
+    }
+}
+if ($statusIndex -lt 0 -or $choiceIndex -lt 0 -or $resetChoiceIndex -lt 0 -or $removeIndex -lt 0 -or $elevationIndex -lt 0 -or $statusIndex -ge $choiceIndex -or $choiceIndex -ge $elevationIndex -or $resetChoiceIndex -ge $removeIndex -or $removeIndex -ge $elevationIndex) {
+    throw 'Read-only status, user confirmation and reset choice must happen before the UAC write.'
 }
 
 $marker = '-Command "'
+$powerShellLine = $lines[$elevationIndex]
 $commandStart = $powerShellLine.IndexOf($marker, [StringComparison]::Ordinal)
 if ($commandStart -lt 0 -or -not $powerShellLine.EndsWith('"')) {
     throw 'Could not extract the PowerShell self-elevation command.'
 }
-
 $commandStart += $marker.Length
 $powerShellCommand = $powerShellLine.Substring($commandStart, $powerShellLine.Length - $commandStart - 1)
 [void][scriptblock]::Create($powerShellCommand)
@@ -51,17 +65,18 @@ try {
         throw "Missing-runtime guard returned $($missingRuntime.ExitCode), expected 2."
     }
 
-    # Exercise the exact cmd.exe quoting and exit-code handoff used by the UAC relaunch.
-    $child = Join-Path $tempRoot 'child with spaces.cmd'
-    Set-Content -LiteralPath $child -Value '@echo off', 'exit /b 7' -Encoding Ascii
-    $env:NVPROFILE_SCRIPT = $child
-    $childProcess = Start-Process -FilePath $env:ComSpec -ArgumentList @('/d', '/c', ('""' + $env:NVPROFILE_SCRIPT + '""')) -Wait -PassThru -NoNewWindow
-    if ($childProcess.ExitCode -ne 7) {
-        throw "Elevated child exit code was not propagated (got $($childProcess.ExitCode), expected 7)."
+    # Exercise the actual Start-Process argument and exit-code path without triggering UAC.
+    $testCommand = $powerShellCommand.Replace(' -Verb RunAs', '').Replace('exit $p.ExitCode', 'return $p.ExitCode').Replace('exit 1', 'return 1')
+    $env:NVPROFILE_EXE = $env:ComSpec
+    $env:NVPROFILE_ARGS = '/d /c exit 7'
+    $childExit = & ([scriptblock]::Create($testCommand))
+    if ($childExit -ne 7) {
+        throw "Elevated command exit code was not propagated (got $childExit, expected 7)."
     }
 }
 finally {
-    Remove-Item Env:NVPROFILE_SCRIPT -ErrorAction SilentlyContinue
+    Remove-Item Env:NVPROFILE_EXE -ErrorAction SilentlyContinue
+    Remove-Item Env:NVPROFILE_ARGS -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
