@@ -90,7 +90,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
@@ -135,7 +135,7 @@ const UNTESTED_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             (
                 "look.section.cpu_world",
                 &[
-                    "lod_scale",
+                    "object_detail_distance",
                     "small_cull_threshold",
                     "grass_lod",
                     "vehicle_hd_count",
@@ -225,31 +225,31 @@ const UNTESTED_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.tex_streaming",
                 &[
                     "texture_streaming_quality",
-                    "max_tex_upgrades_per_frame",
-                    "manual_mip_bias",
-                    "decoration_resolution_shift",
-                    "ped_max_texture_quality",
-                    "ped_prop_max_texture_quality",
-                    "vehicle_max_texture_quality",
-                    "weapon_max_texture_quality",
+                    "texture_upgrades_a_frame",
+                    "texture_level_bias",
+                    "decoration_texture_shift",
+                    "people_texture_limit",
+                    "people_props_texture_limit",
+                    "vehicle_texture_limit",
+                    "weapon_texture_limit",
                 ],
             ),
             (
                 "look.section.tex_lod",
                 &[
-                    "tex_lod_scale_global",
-                    "tex_lod_scale_mat_high",
-                    "tex_lod_scale_mat_med",
-                    "tex_lod_scale_mat_low",
-                    "tex_lod_scale_buildings",
-                    "tex_lod_scale_objects",
-                    "tex_lod_scale_hd",
-                    "tex_lod_scale_orphan_hd",
-                    "tex_lod_scale_lod",
-                    "tex_lod_scale_slod1",
-                    "tex_lod_scale_slod2",
-                    "tex_lod_scale_slod3",
-                    "tex_lod_scale_slod4",
+                    "texture_distance_all",
+                    "texture_distance_high_mat",
+                    "texture_distance_medium_mat",
+                    "texture_distance_low_mat",
+                    "texture_distance_buildings",
+                    "texture_distance_objects",
+                    "texture_distance_hd_models",
+                    "texture_distance_lone_hd",
+                    "texture_distance_distant",
+                    "texture_distance_far_1",
+                    "texture_distance_far_2",
+                    "texture_distance_far_3",
+                    "texture_distance_far_4",
                 ],
             ),
         ],
@@ -951,7 +951,16 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(o.key, "display_mode" | "graphics_preset") || o.key.starts_with("panel_") {
+            let mut notes = if matches!(
+                o.key,
+                "display_mode"
+                    | "graphics_preset"
+                    | "ds_trigger_strength"
+                    | "ds_lightbar"
+                    | "haptics_gain"
+            ) || o.key.starts_with("panel_")
+                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+            {
                 Vec::new()
             } else {
                 vec![t("look.console.next").to_owned()]
@@ -1930,7 +1939,8 @@ mod tests {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
         assert_eq!(untested_tab("rt_local_shadows"), 1);
         assert_eq!(untested_tab("water_quality"), 3);
-        assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
+        assert_eq!(untested_tab("texture_distance_hd_models"), 2);
+        assert_eq!(untested_tab("object_detail_distance"), 0);
         assert_eq!(untested_tab("lighting_quality"), 0);
     }
 
@@ -1994,12 +2004,12 @@ mod tests {
 
     #[test]
     fn untested_order_follows_cpu_gpu_layout() {
-        assert!(untested_order("lod_scale") < untested_order("global_illumination_quality"));
+        assert!(untested_order("object_detail_distance") < untested_order("global_illumination_quality"));
         assert!(untested_order("global_illumination_quality") < untested_order("bvh_quality"));
         assert!(untested_order("bvh_quality") < untested_order("directional_shadow_quality"));
         assert!(untested_order("directional_shadow_quality") < untested_order("texture_streaming_quality"));
-        assert!(untested_order("texture_streaming_quality") < untested_order("tex_lod_scale_global"));
-        assert!(untested_order("tex_lod_scale_global") < untested_order("water_quality"));
+        assert!(untested_order("texture_streaming_quality") < untested_order("texture_distance_all"));
+        assert!(untested_order("texture_distance_all") < untested_order("water_quality"));
         assert!(untested_order("water_quality") < untested_order("volumetrics_quality"));
         assert_eq!(untested_order("nonexistent_setting"), usize::MAX);
     }
