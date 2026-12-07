@@ -73,6 +73,7 @@ float4 texel(Corner c) : SV_Target {
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
+        // Hardware blend (ONE, INV_SRC_ALPHA) operates on the PQ back buffer, so partial-alpha blending remains in PQ space.
         col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
         col.a = alpha;
         return col;

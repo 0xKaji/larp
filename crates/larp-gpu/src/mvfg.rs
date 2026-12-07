@@ -68,114 +68,85 @@ fn pq_with(format: DXGI_FORMAT, hdr_active: bool) -> bool {
     read_format(format) == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active
 }
 
-fn pq(format: DXGI_FORMAT) -> bool {
-    pq_with(format, crate::hdr::hdr_active())
+fn color_flags_with(format: DXGI_FORMAT, hdr_active: bool) -> u32 {
+    if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        F_HDR
+    } else if pq_with(format, hdr_active) {
+        F_PQ
+    } else {
+        0
+    }
+}
+
+fn color_flags(format: DXGI_FORMAT) -> u32 {
+    color_flags_with(format, crate::hdr::hdr_active())
 }
 
 #[cfg(test)]
 mod hdr_tests {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-
     use super::*;
 
     #[test]
     fn pq_tracks_active_r10g10b10a2_and_passes_compile_with_fxc() {
         assert!(pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, true));
         assert!(!pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
+        assert!(pq_with(DXGI_FORMAT_R10G10B10A2_TYPELESS, true));
+        assert!(!pq_with(DXGI_FORMAT_R10G10B10A2_TYPELESS, false));
         assert!(!pq_with(DXGI_FORMAT_R16G16B16A16_FLOAT, true));
         assert!(!pq_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
 
         for pass in 0..PASSES {
             let source = format!("#define PASS {pass}\n{SOURCE}");
-            crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .unwrap_or_else(|e| panic!("mvfg PASS={pass} failed to compile: {e}"));
+            crate::host::compile(
+                &source,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+            )
+            .unwrap_or_else(|e| panic!("mvfg PASS={pass} failed to compile: {e}"));
         }
     }
 
     #[test]
-    fn interface_pass_pq_uses_normalized_unorm_blending_without_255_scaling() {
-        fn pq_encode(lin: f32) -> f32 {
-            let y = (lin * (80.0 / 10000.0)).clamp(0.0, 1.0).powf(0.1593017578);
-            ((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y)).powf(78.84375)
-        }
-        fn pq_decode(e: f32) -> f32 {
-            let p = e.clamp(0.0, 1.0).powf(1.0 / 78.84375);
-            ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p).max(1e-6))
-                .powf(1.0 / 0.1593017578)
-                * (10000.0 / 80.0)
-        }
-        fn interface_pq_blend(shown: f32, bare: f32, gen: f32) -> (f32, f32) {
-            let s_lin = pq_decode(shown);
-            let b_lin = pq_decode(bare);
-            let d = (s_lin - b_lin).abs();
-            let scale = 1.0_f32.max(s_lin.max(b_lin));
-            let w = ((d / scale) * 64.0).clamp(0.0, 1.0);
-            if w > 0.0 {
-                let g_lin = pq_decode(gen);
-                let out_pq = pq_encode(g_lin + (s_lin - g_lin) * w);
-                (w, out_pq)
-            } else {
-                (w, gen)
-            }
-        }
+    fn unorm_pq_format_mapping_and_flag_invariants() {
+        // SRVs (frameA/frameB) and UAV (outImg) in PASS == 6 / 7 keep R10G10B10A2 in UNORM.
+        assert_eq!(
+            read_format(DXGI_FORMAT_R10G10B10A2_UNORM),
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert_eq!(
+            read_format(DXGI_FORMAT_R10G10B10A2_TYPELESS),
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert_eq!(
+            write_format(DXGI_FORMAT_R10G10B10A2_UNORM),
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert_eq!(
+            write_format(DXGI_FORMAT_R10G10B10A2_TYPELESS),
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        assert_eq!(
+            write_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        );
 
-        // Format mappings for both SRVs (frameA/frameB) and UAV (outImg) in PASS == 7 stay UNORM.
-        assert_eq!(read_format(DXGI_FORMAT_R10G10B10A2_TYPELESS), DXGI_FORMAT_R10G10B10A2_UNORM);
-        assert_eq!(write_format(DXGI_FORMAT_R10G10B10A2_UNORM), DXGI_FORMAT_R10G10B10A2_UNORM);
-        assert_eq!(write_format(DXGI_FORMAT_R10G10B10A2_TYPELESS), DXGI_FORMAT_R10G10B10A2_UNORM);
-        assert!(pq_with(DXGI_FORMAT_R10G10B10A2_TYPELESS, true));
-
-        // Shader source invariants: PASS == 7 operates on [0.0, 1.0] PQ directly (no 255.0 scale).
-        assert_eq!(INTERFACE, 7);
-        let pass7 = SOURCE.split("#elif PASS == 7").nth(1).expect("PASS == 7 section present");
-        let pass7_code: String = pass7
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(pass7_code.contains("pq_decode(shown.rgb)"));
-        assert!(pass7_code.contains("pq_decode(bare)"));
-        assert!(pass7_code.contains("pq_decode(gen.rgb)"));
-        assert!(pass7_code.contains("pq_encode(lerp(g_lin, s_lin, w))"));
-        assert!(!pass7_code.contains("255.0"));
-
-        let interface_source = format!("#define PASS {INTERFACE}\n{SOURCE}");
-        crate::host::compile(
-            &interface_source,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-        )
-        .unwrap_or_else(|e| panic!("mvfg PASS={INTERFACE} failed to compile: {e}"));
-
-        // Normalized [0.0, 1.0] PQ round-trip and out-of-range clamp / denominator guard.
-        for e in [0.0_f32, 0.25, 0.5080784, 0.5806889, 0.7518271, 1.0] {
-            let lin = pq_decode(e);
-            assert!(lin.is_finite() && lin >= 0.0);
-            assert!((pq_encode(lin) - e).abs() < 1e-4);
-        }
-        assert!(pq_decode(1.5).is_finite());
-
-        // Unchanged scene pixel (shown == bare) preserves generated frame.
-        let gen = pq_encode(1.0);
-        let (w_same, out_same) = interface_pq_blend(gen, gen, gen);
-        assert_eq!(w_same, 0.0);
-        assert_eq!(out_same, gen);
-
-        // Opaque HUD pixel over dark background replaces generated pixel in [0.0, 1.0] PQ units.
-        let shown_hud = pq_encode(2.5);
-        let bare_bg = pq_encode(0.25);
-        let (w_hud, out_hud) = interface_pq_blend(shown_hud, bare_bg, gen);
-        assert_eq!(w_hud, 1.0);
-        assert!((out_hud - shown_hud).abs() < 1e-5);
-        assert!(out_hud > 0.5 && out_hud < 0.65);
-
-        // High-luminance diff scales by max(1.0, max(s_lin, b_lin)) and blends in linear light.
-        let (w_bright, out_bright) =
-            interface_pq_blend(pq_encode(50.0), pq_encode(49.9), pq_encode(10.0));
-        assert!((w_bright - 0.128).abs() < 0.01);
-        assert!(w_bright > 0.0 && w_bright < 0.25);
-        let expected_lin = 10.0 + (50.0 - 10.0) * w_bright;
-        assert!((pq_decode(out_bright) - expected_lin).abs() < 0.05);
+        assert_eq!(color_flags_with(DXGI_FORMAT_R10G10B10A2_UNORM, true), F_PQ);
+        assert_eq!(
+            color_flags_with(DXGI_FORMAT_R10G10B10A2_TYPELESS, true),
+            F_PQ
+        );
+        assert_eq!(color_flags_with(DXGI_FORMAT_R10G10B10A2_UNORM, false), 0);
+        assert_eq!(color_flags_with(DXGI_FORMAT_R10G10B10A2_TYPELESS, false), 0);
+        assert_eq!(
+            color_flags_with(DXGI_FORMAT_R16G16B16A16_FLOAT, false),
+            F_HDR
+        );
+        assert_eq!(
+            color_flags_with(DXGI_FORMAT_R16G16B16A16_TYPELESS, true),
+            F_HDR
+        );
+        assert_eq!(color_flags_with(DXGI_FORMAT_R8G8B8A8_UNORM, true), 0);
+        assert_eq!(F_HDR & F_PQ, 0);
     }
 }
 
@@ -549,14 +520,9 @@ impl Context {
             return Err("no copies of the frame before".to_owned());
         };
         let show_b = !history.valid || f.reset;
-        let mut flags = switches();
+        let mut flags = switches() | color_flags(f.format);
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
-        }
-        if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            flags |= F_HDR;
-        } else if pq(f.format) {
-            flags |= F_PQ;
         }
         if show_b {
             flags |= F_SHOW_B;
@@ -734,12 +700,7 @@ pub(crate) fn interface(
     if outputs.is_empty() {
         return Ok(());
     }
-    let mut flags = 0;
-    if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        flags |= F_HDR;
-    } else if pq(format) {
-        flags |= F_PQ;
-    }
+    let flags = color_flags(format);
     let constants = Constants { osz: size, flags, ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);

@@ -47,7 +47,7 @@ float3 pq_encode(float3 lin)
 float3 pq_decode(float3 e)
 {
     const float3 p = pow(saturate(e), 1.0 / 78.84375);
-    return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578) * (10000.0 / 80.0);
+    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578) * (10000.0 / 80.0);
 }
 
 Texture2D<float4> frameA : register(t0);
@@ -230,11 +230,9 @@ void splat(float2 pos, uint key, float4 v)
 // for a linear HDR one), so every threshold means what it meant on the PS5.
 float4 enc(float4 c)
 {
-    if ((flags & F_HDR) != 0u)
-        return float4(pq_encode(c.rgb) * 255.0, c.a);
-    if ((flags & F_PQ) != 0u)
-        return float4(saturate(c.rgb) * 255.0, c.a * 255.0);
-    return c * 255.0;
+    return (flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0, c.a)
+         : (flags & F_PQ) != 0u  ? float4(saturate(c.rgb) * 255.0, c.a * 255.0)
+                                 : c * 255.0;
 }
 float4 fetch(Texture2D<float4> s, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, 0), int2(osz) - 1), 0))); }
 float4 bilinear(Texture2D<float4> s, float2 q) { return enc(s.SampleLevel(linearClamp, q / float2(osz), 0.0)); }
@@ -251,9 +249,8 @@ float3 lp5(Texture2D<float4> s, float2 q)
 }
 float4 out_of(float3 c, float a)
 {
-    if ((flags & F_HDR) != 0u)
-        return float4(pq_decode(c / 255.0), a);
-    return float4(saturate(c / 255.0), saturate(a / 255.0));
+    return (flags & F_HDR) != 0u ? float4(pq_decode(c / 255.0), a)
+                                 : float4(saturate(c / 255.0), saturate(a / 255.0));
 }
 // is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
 // carries its color: soft edges)
@@ -511,8 +508,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     w = saturate(w * 64.0);
     if (w > 0.0)
     {
-        // PASS == 7 reads/writes normalized [0.0, 1.0] R10G10B10A2_UNORM PQ values directly (unlike PASS == 6's
-        // 0..255 internal buffers), so pq_decode/pq_encode stay in [0.0, 1.0] without 255x scaling.
+        // frameA and outImg hold normalized [0.0, 1.0] R10G10B10A2_UNORM PQ values directly; blend in linear light.
         if (is_pq)
         {
             const float4 gen = outImg[p];

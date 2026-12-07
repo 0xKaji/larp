@@ -188,14 +188,29 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
     hdr_with(picture, crate::hdr::hdr_active())
 }
 
-fn transfer_and_luminance(picture: DXGI_FORMAT, hdr_active: bool) -> (u32, [f32; 2]) {
+fn transfer_and_luminance_with(
+    picture: DXGI_FORMAT,
+    hdr_active: bool,
+    display_info: Option<[f32; 3]>,
+) -> (u32, [f32; 2]) {
     if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active {
-        (TRANSFER_PQ, [0.0, 10000.0])
+        (
+            TRANSFER_PQ,
+            display_info.map_or([0.0, 10000.0], |[lo, hi, _]| [lo, hi]),
+        )
     } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
         (TRANSFER_SCRGB, [0.0, 80.0])
     } else {
         (TRANSFER_SRGB, [0.0, 0.0])
     }
+}
+
+fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
+    transfer_and_luminance_with(
+        picture,
+        crate::hdr::hdr_active(),
+        crate::hdr::display_info(),
+    )
 }
 
 /// A frame generation context of the runtime's.
@@ -372,7 +387,7 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let (transfer, luminance) = transfer_and_luminance(f.format, crate::hdr::hdr_active());
+        let (transfer, luminance) = transfer_and_luminance(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -380,7 +395,7 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits; HDR10 PQ uses 0..10000 nits.
+            // scRGB's 1.0 is 80 nits; HDR10 PQ uses display [min, max] nits or 0..10000 fallback.
             transfer,
             luminance,
             rect,
@@ -408,9 +423,26 @@ mod tests {
         assert!(!hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
         assert!(!hdr_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
 
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, true), (TRANSFER_SCRGB, [0.0, 80.0]));
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true), (TRANSFER_PQ, [0.0, 10000.0]));
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, false), (TRANSFER_SRGB, [0.0, 0.0]));
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R8G8B8A8_UNORM, true), (TRANSFER_SRGB, [0.0, 0.0]));
+        let display = Some([0.005, 1000.0, 450.0]);
+        assert_eq!(
+            transfer_and_luminance_with(DXGI_FORMAT_R16G16B16A16_FLOAT, true, display),
+            (TRANSFER_SCRGB, [0.0, 80.0])
+        );
+        assert_eq!(
+            transfer_and_luminance_with(DXGI_FORMAT_R10G10B10A2_UNORM, true, None),
+            (TRANSFER_PQ, [0.0, 10000.0])
+        );
+        assert_eq!(
+            transfer_and_luminance_with(DXGI_FORMAT_R10G10B10A2_UNORM, true, display),
+            (TRANSFER_PQ, [0.005, 1000.0])
+        );
+        assert_eq!(
+            transfer_and_luminance_with(DXGI_FORMAT_R10G10B10A2_UNORM, false, display),
+            (TRANSFER_SRGB, [0.0, 0.0])
+        );
+        assert_eq!(
+            transfer_and_luminance_with(DXGI_FORMAT_R8G8B8A8_UNORM, true, display),
+            (TRANSFER_SRGB, [0.0, 0.0])
+        );
     }
 }
