@@ -1172,6 +1172,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    allocate_physical(flags, count, pages, PhysicalPolicy::for_host(larp_gpu::on_wine()))
+}
+
+fn allocate_physical(
+    flags: u64,
+    count: *mut usize,
+    pages: *mut usize,
+    policy: PhysicalPolicy,
+) -> BOOL {
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -1186,7 +1195,6 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // allocations against the host commit limit upfront. Under Wine/Proton,
     // keep `main`'s `SEC_COMMIT` upfront allocation (a sparse file, free until
     // touched; falling back to `SEC_RESERVE` on failure).
-    let policy = PhysicalPolicy::for_host(crate::host::on_wine());
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1229,7 +1237,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let committed = (0..n.div_ceil(64))
         .map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 }))
         .collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool, policy.reuse_freed_slices));
+    let section = Arc::new(Section(
+        handle,
+        committed,
+        size,
+        Mutex::default(),
+        pool,
+        policy.reuse_freed_slices,
+    ));
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
@@ -2182,8 +2197,8 @@ mod tests {
             let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
             !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
         };
-        assert_eq!(crate::host::on_wine(), expected_wine);
-        assert_eq!(crate::host::on_wine(), expected_wine);
+        assert_eq!(larp_gpu::on_wine(), expected_wine);
+        assert_eq!(larp_gpu::on_wine(), expected_wine);
 
         // Non-reusing Section (Wine path) never reclaims freed slices or allocates reuse bitmaps.
         let make_section = |reuse: bool| {
@@ -2232,65 +2247,93 @@ mod tests {
         assert_eq!(native_section.take_stale(0, 1), vec![0]);
     }
 
-    #[test]
-    fn reused_physical_slice_is_zeroed_before_exposure() {
-        struct Guard {
-            base: usize,
-            len: usize,
-            pages: Vec<usize>,
+    /// Serializes tests that allocate or free physical pages while another
+    /// test asserts exact `PHYSICAL_BYTES` deltas.
+    static PHYSICAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct PhysicalTestGuard {
+        base: usize,
+        len: usize,
+        pages: Vec<usize>,
+    }
+
+    impl PhysicalTestGuard {
+        fn reserve_and_allocate(
+            slot_pages: usize,
+            page_count: usize,
+            policy: Option<PhysicalPolicy>,
+        ) -> (Self, *mut c_void, Vec<usize>) {
+            let len = slot_pages * PAGE;
+            let addr = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                len,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_NOACCESS,
+            );
+            assert!(!addr.is_null(), "XMemVirtualAlloc placeholder reservation failed");
+            let mut guard = Self {
+                base: addr as usize,
+                len,
+                pages: Vec::new(),
+            };
+
+            let mut count = page_count;
+            let mut pages = vec![0usize; page_count];
+            let ok = match policy {
+                Some(policy) => allocate_physical(0, &mut count, pages.as_mut_ptr(), policy),
+                None => XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+            };
+            assert_eq!(ok, 1);
+            assert_eq!(count, page_count);
+            guard.pages = pages.clone();
+            (guard, addr, pages)
         }
 
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                if self.base != 0 {
-                    XMemMapPhysicalPages(
-                        self.base as *mut c_void,
-                        self.len / PAGE,
-                        std::ptr::null(),
-                    );
-                    let mut phys = physical();
-                    join(&mut phys, self.base, self.len);
-                    phys.reservations.remove(&self.base);
-                    phys.placeholders.forget(self.base, self.len);
-                    drop(phys);
-                    // SAFETY: `self.base` was coalesced back to one placeholder reservation.
-                    unsafe { VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE) };
-                }
-                if !self.pages.is_empty() {
-                    XMemFreePhysicalPages(self.pages.len(), self.pages.as_ptr());
-                }
+        fn free_page(&mut self, page: usize) {
+            assert_eq!(XMemFreePhysicalPages(1, &page), 1);
+            self.pages.retain(|&p| p != page);
+        }
+    }
+
+    impl Drop for PhysicalTestGuard {
+        fn drop(&mut self) {
+            if self.base != 0 {
+                XMemMapPhysicalPages(
+                    self.base as *mut c_void,
+                    self.len / PAGE,
+                    std::ptr::null(),
+                );
+                let mut phys = physical();
+                join(&mut phys, self.base, self.len);
+                phys.reservations.remove(&self.base);
+                phys.placeholders.forget(self.base, self.len);
+                drop(phys);
+                // SAFETY: `self.base` was coalesced back to one placeholder reservation.
+                unsafe { VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE) };
+            }
+            if !self.pages.is_empty() {
+                XMemFreePhysicalPages(self.pages.len(), self.pages.as_ptr());
             }
         }
+    }
 
-        let len = 2 * PAGE;
-        let addr = XMemVirtualAlloc(
-            std::ptr::null_mut(),
-            len,
-            MEM_RESERVE | PAGES_64K,
-            0,
-            PAGE_NOACCESS,
-        );
-        assert!(!addr.is_null(), "XMemVirtualAlloc placeholder reservation failed");
+    #[test]
+    fn reused_physical_slice_is_zeroed_before_exposure() {
+        let _lock = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, addr, pages) = PhysicalTestGuard::reserve_and_allocate(2, 4, None);
         let base = addr as usize;
-
-        let mut count = 4usize;
-        let mut pages = [0usize; 4];
-        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
-        assert_eq!(count, 4);
-
-        let mut guard = Guard { base, len, pages: pages.to_vec() };
 
         // 1. Write stale bytes into page 0, unmap it, and free it.
         assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[0]), addr);
         // SAFETY: `[addr, addr + PAGE)` is a mapped `PAGE_READWRITE` page.
         unsafe { std::slice::from_raw_parts_mut(addr.cast::<u8>(), PAGE).fill(0xA5) };
         assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
-        assert_eq!(XMemFreePhysicalPages(1, &pages[0]), 1);
-        guard.pages.retain(|&p| p != pages[0]);
+        guard.free_page(pages[0]);
 
         // 2. Sibling page 1 reuses slice 0 on native Windows and must see zeroed memory, not 0xA5.
         assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[1]), addr);
-        if !crate::host::on_wine() {
+        if !larp_gpu::on_wine() {
             assert_eq!(physical().placed(pages[1]).map(|s| s.index), Some(0));
         }
         // SAFETY: `[addr, addr + PAGE)` is a mapped `PAGE_READWRITE` page.
@@ -2309,8 +2352,7 @@ mod tests {
         // 4. Freeing page 1 while slot 0 stays mapped keeps slice 0 intact and unavailable
         //    for reuse until slot 0 unmaps; page 2 takes slice 1 instead.
         assert_eq!(XMemMapPhysicalPages(slot1, 1, std::ptr::null()), slot1);
-        assert_eq!(XMemFreePhysicalPages(1, &pages[1]), 1);
-        guard.pages.retain(|&p| p != pages[1]);
+        guard.free_page(pages[1]);
         assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[2]), slot1);
         // SAFETY: `[addr, addr + PAGE)` stays readable while mapped after free.
         let still_mapped = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), PAGE) };
@@ -2330,6 +2372,108 @@ mod tests {
         let view1 = unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) };
         assert!(view0.iter().all(|&b| b == 0), "reused slice in joined view leaked stale bytes");
         assert!(view1.iter().all(|&b| b == 0x3C), "live neighbour in joined view was zeroed");
+    }
+
+    #[test]
+    fn a_freed_slice_is_reused_only_once_no_view_shows_it() {
+        let _lock = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, addr, pages) =
+            PhysicalTestGuard::reserve_and_allocate(2, 5, Some(PhysicalPolicy::for_host(false)));
+        let slot1 = (addr as usize + PAGE) as *mut c_void;
+
+        // 1. Map page 0 at both slots (`map` -> `view_added` records two active views on slice 0).
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[0]), addr);
+        assert_eq!(physical().placed(pages[0]).map(|s| s.index), Some(0));
+        // SAFETY: `[addr, addr + PAGE)` is a mapped `PAGE_READWRITE` page.
+        unsafe { std::slice::from_raw_parts_mut(addr.cast::<u8>(), PAGE).fill(0xAA) };
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[0]), slot1);
+
+        // 2. Unmap slot 0 (`unmap` -> `view_removed`) and free page 0 (`XMemFreePhysicalPages` ->
+        //    `give`). While `slot1` still shows slice 0, slice 0 stays pinned and `pages[1]`
+        //    must take slice 1 instead of zeroing or overwriting `slot1`.
+        assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
+        guard.free_page(pages[0]);
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[1]), addr);
+        assert_eq!(physical().placed(pages[1]).map(|s| s.index), Some(1));
+        // SAFETY: `[slot1, slot1 + PAGE)` still maps freed `pages[0]`'s slice untouched.
+        assert!(
+            unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) }
+                .iter()
+                .all(|&b| b == 0xAA)
+        );
+
+        // 3. Unmap the last view (`slot1`): `view_removed` drops the last view count and rewinds
+        //    `next` to 0, so `pages[2]` (with `slot1`'s wanted slice 1 held by `pages[1]`)
+        //    reuses slice 0 and sees zeroed memory.
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, std::ptr::null()), slot1);
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[2]), slot1);
+        assert_eq!(physical().placed(pages[2]).map(|s| s.index), Some(0));
+        // SAFETY: `[slot1, slot1 + PAGE)` is a mapped `PAGE_READWRITE` page.
+        assert!(
+            unsafe { std::slice::from_raw_parts(slot1.cast::<u8>(), PAGE) }
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // 4. Reverse order (`unmap` before `XMemFreePhysicalPages`): unmapping alone leaves
+        //    slice 0 unavailable while `pages[2]` is still held (`pages[3]` takes slice 2), and
+        //    freeing `pages[2]` (`give`) makes slice 0 reusable for `pages[4]`.
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, std::ptr::null()), slot1);
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[3]), slot1);
+        assert_eq!(physical().placed(pages[3]).map(|s| s.index), Some(2));
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, std::ptr::null()), slot1);
+        guard.free_page(pages[2]);
+        assert_eq!(XMemMapPhysicalPages(slot1, 1, &pages[4]), slot1);
+        assert_eq!(physical().placed(pages[4]).map(|s| s.index), Some(0));
+    }
+
+    #[test]
+    fn physical_pages_follow_the_host() {
+        let _lock = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let wine = larp_gpu::on_wine();
+        let expected = PhysicalPolicy::for_host(wine);
+
+        // `XMemAllocatePhysicalPages` must apply the host's `PhysicalPolicy` from `on_wine()`.
+        let (mut guard, addr, pages) = PhysicalTestGuard::reserve_and_allocate(1, 2, None);
+        let section = {
+            let phys = physical();
+            phys.pages[&pages[0]].section.clone()
+        };
+        assert_eq!(section.5, expected.reuse_freed_slices);
+        if expected.reserve_sections {
+            assert_eq!(section.1[0].load(Ordering::Relaxed), 0);
+        }
+
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[0]), addr);
+        assert_eq!(physical().placed(pages[0]).map(|s| s.index), Some(0));
+        assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
+        guard.free_page(pages[0]);
+        assert_eq!(XMemMapPhysicalPages(addr, 1, &pages[1]), addr);
+        assert_eq!(
+            physical().placed(pages[1]).map(|s| s.index),
+            Some(usize::from(wine)),
+        );
+
+        // Exercise the opposite policy explicitly through `allocate_physical` so both host
+        // policies' end-to-end section and reuse wiring are pinned on any host.
+        let (mut other_guard, other_addr, other_pages) =
+            PhysicalTestGuard::reserve_and_allocate(1, 2, Some(PhysicalPolicy::for_host(!wine)));
+        let other_section = {
+            let phys = physical();
+            phys.pages[&other_pages[0]].section.clone()
+        };
+        assert_eq!(other_section.5, wine);
+        if wine {
+            assert_eq!(other_section.1[0].load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(XMemMapPhysicalPages(other_addr, 1, &other_pages[0]), other_addr);
+        assert_eq!(XMemMapPhysicalPages(other_addr, 1, std::ptr::null()), other_addr);
+        other_guard.free_page(other_pages[0]);
+        assert_eq!(XMemMapPhysicalPages(other_addr, 1, &other_pages[1]), other_addr);
+        assert_eq!(
+            physical().placed(other_pages[1]).map(|s| s.index),
+            Some(usize::from(!wine)),
+        );
     }
 
     #[test]
@@ -2675,6 +2819,7 @@ mod tests {
     /// at a time, and a page released twice counts once.
     #[test]
     fn title_memory_counts_physical_pages_while_they_are_held() {
+        let _lock = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = PHYSICAL_BYTES.load(Ordering::Relaxed);
         let mut count = 3usize;
         let mut pages = [0usize; 3];
