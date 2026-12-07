@@ -57,7 +57,7 @@ larp_load_dirs() {
       saved_names+=("$var")
       saved_vals["$var"]="${!var}"
     fi
-  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL)
+  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES)
 
   if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
     local allexport_was=0
@@ -116,6 +116,125 @@ larp_proton_has_fsr4() {
     grep -aq 'UpdateFfxApiProviderEx' "$1/files/lib/wine/x86_64-windows/amdxc64.dll" 2>/dev/null
 }
 
+# Whether a Vulkan ICD manifest file or directory entry selects Mesa RADV.
+larp_icd_entry_is_radv() {
+  local entry="$1"
+  if [[ -d "$entry" ]]; then
+    local f
+    for f in "$entry"/*.json; do
+      [[ -f "$f" ]] || continue
+      if larp_icd_entry_is_radv "$f"; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+  local base="${entry##*/}"
+  base="${base,,}"
+  if [[ "$base" == *radeon_icd* || "$base" == *radv* ]]; then
+    return 0
+  fi
+  [[ -f "$entry" && -r "$entry" ]] && grep -qi 'libvulkan_radeon' "$entry" 2>/dev/null
+}
+
+# Whether an existing Vulkan ICD manifest file is a non-RADV AMD driver
+# (AMDVLK or AMDGPU-PRO).
+larp_icd_manifest_is_non_radv_amd() {
+  local file="$1"
+  if larp_icd_entry_is_radv "$file"; then
+    return 1
+  fi
+  local base="${file##*/}"
+  base="${base,,}"
+  if [[ "$base" == amd_icd*.json || "$base" == amd_pro_icd*.json || "$base" == amdvlk*.json ]]; then
+    return 0
+  fi
+  [[ -f "$file" && -r "$file" ]] && grep -Eqi 'amdvlk|amdgpu-pro' "$file" 2>/dev/null
+}
+
+# Whether the active Linux Vulkan setup targets AMD RADV (rather than NVIDIA,
+# AMDVLK, or AMDGPU-PRO).
+larp_using_radv() {
+  local gpu="${1:-$(larp_detect_gpu)}"
+  [[ "$gpu" == "amd" ]] || return 1
+
+  # Explicit AMD Vulkan ICD selection (e.g. AMD_VULKAN_ICD=AMDVLK or PRO).
+  if [[ -n "${AMD_VULKAN_ICD:-}" ]]; then
+    local icd_choice="${AMD_VULKAN_ICD,,}"
+    if [[ "$icd_choice" != "radv" ]]; then
+      return 1
+    fi
+  fi
+
+  # Explicit Vulkan loader driver list (VK_DRIVER_FILES supersedes
+  # VK_ICD_FILENAMES per the Vulkan loader specification).
+  local driver_files="${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}"
+  if [[ -n "$driver_files" ]]; then
+    local -a entries=()
+    local entry
+    IFS=':' read -r -a entries <<< "$driver_files" || true
+    for entry in "${entries[@]}"; do
+      [[ -n "$entry" ]] || continue
+      if larp_icd_entry_is_radv "$entry"; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+
+  # No explicit driver override: inspect installed Vulkan ICD manifests.
+  # linux/run.sh defaults AMD_VULKAN_ICD to RADV, so RADV is active whenever a
+  # RADV manifest is present; treat the host as non-RADV when AMDVLK or
+  # AMDGPU-PRO manifests exist without any RADV manifest.
+  local -a icd_dirs=()
+  if [[ -n "${LARP_VULKAN_ICD_DIRS+x}" ]]; then
+    if [[ -n "$LARP_VULKAN_ICD_DIRS" ]]; then
+      IFS=':' read -r -a icd_dirs <<< "$LARP_VULKAN_ICD_DIRS" || true
+    fi
+  else
+    icd_dirs=(
+      "${XDG_CONFIG_HOME:-$HOME/.config}/vulkan/icd.d"
+      "/etc/vulkan/icd.d"
+      "${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/icd.d"
+      "/usr/local/share/vulkan/icd.d"
+      "/usr/share/vulkan/icd.d"
+      "/run/opengl-driver/share/vulkan/icd.d"
+      "/opt/amdgpu-pro/etc/vulkan/icd.d"
+    )
+    if [[ -n "${XDG_DATA_DIRS:-}" ]]; then
+      local -a xdg_dirs=()
+      local d
+      IFS=':' read -r -a xdg_dirs <<< "$XDG_DATA_DIRS" || true
+      for d in "${xdg_dirs[@]}"; do
+        [[ -n "$d" ]] && icd_dirs+=("$d/vulkan/icd.d")
+      done
+    fi
+  fi
+
+  local dir manifest has_radv=0 has_other_amd=0
+  for dir in "${icd_dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for manifest in "$dir"/*.json; do
+      [[ -f "$manifest" ]] || continue
+      if larp_icd_entry_is_radv "$manifest"; then
+        has_radv=1
+      elif larp_icd_manifest_is_non_radv_amd "$manifest"; then
+        has_other_amd=1
+      fi
+    done
+  done
+
+  if [[ "$has_radv" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "$has_other_amd" -eq 1 ]]; then
+    return 1
+  fi
+  # No AMD ICD manifests discoverable (e.g. non-standard container/CI): fall
+  # back to RADV since linux/run.sh defaults AMD_VULKAN_ICD=RADV on AMD.
+  return 0
+}
+
 # Whether the Proton directory at $1 is known to crash/abort on AMD RADV during
 # auto-selection (explicit PROTONPATH still overrides).
 larp_proton_radv_skip() {
@@ -157,8 +276,12 @@ larp_find_fsr4_proton() {
   local root cand
   local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
   local tier name
+  local use_radv=0
+  if larp_using_radv amd; then
+    use_radv=1
+  fi
   while IFS=$'\t' read -r tier name cand; do
-    if larp_proton_radv_skip "$cand"; then
+    if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
       continue
     fi
     if larp_proton_has_fsr4 "$cand"; then
@@ -208,8 +331,11 @@ larp_find_proton() {
   local -A seen_roots=()
   local -a skipped_radv=()
   local -A seen_skipped=()
-  local root vdf lib cand gpu skip_name
+  local root vdf lib cand gpu skip_name use_radv=0
   gpu="$(larp_detect_gpu)"
+  if larp_using_radv "$gpu"; then
+    use_radv=1
+  fi
 
   # AMD: first a Proton that can turn FSR 3.1 into FSR 4 (PROTON_FSR4_UPGRADE)
   # and offer FSR's ML frame generation (an amdxc64.dll exporting
@@ -258,7 +384,7 @@ larp_find_proton() {
 
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
-        if [[ "$gpu" == "amd" ]] && larp_proton_radv_skip "$cand"; then
+        if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
           skip_name="${cand##*/}"
           if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
             seen_skipped["$skip_name"]=1
@@ -278,7 +404,7 @@ larp_find_proton() {
   if [[ -d "$system" ]]; then
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
-        if [[ "$gpu" == "amd" ]] && larp_proton_radv_skip "$cand"; then
+        if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
           skip_name="${cand##*/}"
           if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
             seen_skipped["$skip_name"]=1
@@ -313,8 +439,9 @@ larp_detect_gpu() {
       ;;
   esac
 
+  local drm_dir="${LARP_DRM_SYSFS:-/sys/class/drm}"
   local vendor_file vendor has_nvidia=0 has_amd=0
-  for vendor_file in /sys/class/drm/card*/device/vendor; do
+  for vendor_file in "$drm_dir"/card*/device/vendor; do
     [[ -r "$vendor_file" ]] || continue
     vendor="$(<"$vendor_file")"
     vendor="${vendor,,}"
