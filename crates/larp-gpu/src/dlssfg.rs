@@ -1207,12 +1207,14 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
 /// From 4× up (three or more pictures waiting), shifting every pending
 /// deadline can consume the entire gap before the next render. Fit them
 /// between the first generated frame and the original title-frame deadline
-/// instead. 2× and 3× keep the uniform shift.
+/// instead. The title frame never moves later: when the first generated frame
+/// is ready only after its deadline, the generated ones are clamped to it and
+/// `take_due` skips them. 2× and 3× keep the uniform shift.
 fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
     let n = waiting.len() as u32;
     if n >= 3 {
-        let first = start + shift;
         let last = waiting.back().unwrap().0;
+        let first = (start + shift).min(last);
         let span = last.saturating_duration_since(first);
         for (i, (at, _)) in waiting.iter_mut().enumerate() {
             *at = first + span * (i as u32 + 1) / n;
@@ -1265,14 +1267,17 @@ fn four_x_anchor_preserves_the_title_deadline() {
     anchor_deadlines(&mut three_x, start, Duration::from_millis(6));
     assert_eq!(times(&three_x), [at(16), at(26)]);
 
-    // A first frame made after the title's deadline does not panic.
+    // A first frame made after the title's deadline keeps the title at 24 ms;
+    // the late generated frames are clamped to it and skipped.
     let mut late = VecDeque::from([
         (at(8), Shown::Generated(1)),
         (at(16), Shown::Generated(2)),
         (at(24), Shown::Kept),
     ]);
     anchor_deadlines(&mut late, start, Duration::from_millis(30));
-    assert_eq!(times(&late), [at(30), at(30), at(30)]);
+    assert_eq!(times(&late), [at(24), at(24), at(24)]);
+    assert!(take_due(&mut late, at(24)) == Some((Shown::Kept, 2)));
+    assert!(late.is_empty());
 }
 
 #[cfg(test)]
