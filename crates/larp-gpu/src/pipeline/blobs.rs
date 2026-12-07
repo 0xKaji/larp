@@ -297,8 +297,20 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
     }
 }
 
+/// Whether [`Store::new`] builds and scans a startup [`DiskIndex`]: enabled on
+/// native Windows when a scoped directory is used, and disabled under
+/// Wine/Proton (`on_wine`) so Wine keeps `index: None` without scanning.
+fn disk_index_enabled(on_wine: bool, scope: &Scope<'_>) -> bool {
+    !on_wine && matches!(scope, Scope::NativeWindows(Some(_)))
+}
+
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
+        let enable_index = disk_index_enabled(crate::host::on_wine(), &scope);
+        Self::open_with_index(root, scope, retained_cap, enable_index)
+    }
+
+    fn open_with_index(root: &Path, scope: Scope<'_>, retained_cap: u64, enable_index: bool) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -310,7 +322,11 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        let index = entries.as_deref().map(|dir| Arc::new(DiskIndex::scan(dir)));
+        let index = if enable_index {
+            entries.as_deref().map(|dir| Arc::new(DiskIndex::scan(dir)))
+        } else {
+            None
+        };
         Self { entries, index, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
@@ -518,7 +534,7 @@ pub(crate) fn label(text: impl Into<Arc<str>>) {
 
 /// The pipeline this thread is making ([`label`]).
 fn label_now() -> Arc<str> {
-    LABEL.with(|l| Arc::clone(&*l.borrow()))
+    LABEL.with(|l| Arc::clone(&l.borrow()))
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.

@@ -744,3 +744,99 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn warm_manifest_and_disk_index_coordinate_without_scope_leak() {
+    use super::super::manifest::{Mode, Warm, verified, warm_decision};
+
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let store = disk(&scratch.0, A);
+    assert!(!driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&store, BLOB_A);
+    drop(store);
+
+    let bad_tag_key = "110123456789abcdef0123456789abcd";
+    let store = disk(&scratch.0, A);
+    let mut bad_tag = [header(BLOB_A).as_slice(), BLOB_A].concat();
+    bad_tag[..8].copy_from_slice(b"BADBLOB1");
+    write_raw(store.entries.as_deref().unwrap(), bad_tag_key, &bad_tag);
+    drop(store);
+
+    let store = disk(&scratch.0, A);
+    let other_driver = disk(&scratch.0, WindowsIdentity { driver: 20, ..A });
+    assert_eq!(warm_decision(Mode::On, true, true, store.on_disk(PSO)), Warm::Skip);
+    assert_eq!(
+        warm_decision(Mode::On, true, true, other_driver.on_disk(PSO)),
+        Warm::Normal
+    );
+    assert_eq!(
+        warm_decision(Mode::On, true, true, store.on_disk(bad_tag_key)),
+        Warm::Normal
+    );
+
+    assert_eq!(warm_decision(Mode::Verify, true, true, store.on_disk(PSO)), Warm::Verify);
+    label("untouched-by-pass-over");
+    let _ = take_last_name();
+    let (passed, skipped) = unless_on_disk(true, || pass_over_in(Some(&store), PSO));
+    assert!(passed);
+    assert!(skipped);
+    let actual = take_last_name();
+    assert!(verified("0123456789abcdef0123456789abcdef", PSO, actual.as_deref()));
+    assert_eq!(&*label_now(), "untouched-by-pass-over");
+}
+
+#[test]
+fn store_gates_disk_index_behind_non_wine_and_preserves_unindexed_fallback() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let valid_dir = Store::open_with_index(&scratch.0, Scope::NativeWindows(Some(A)), CAP, false)
+        .entries
+        .unwrap();
+    let bad_tag_key = "110123456789abcdef0123456789abcd";
+    write(&valid_dir, PSO, BLOB_A, false);
+    let mut bad_tag = [header(BLOB_A).as_slice(), BLOB_A].concat();
+    bad_tag[..8].copy_from_slice(b"BADBLOB1");
+    write_raw(&valid_dir, bad_tag_key, &bad_tag);
+
+    assert!(disk_index_enabled(false, &Scope::NativeWindows(Some(A))));
+    assert!(!disk_index_enabled(true, &Scope::NativeWindows(Some(A))));
+    assert!(!disk_index_enabled(false, &Scope::NativeWindows(None)));
+    assert!(!disk_index_enabled(true, &Scope::Wine { pix: false, vkd3d: None }));
+    assert!(!disk_index_enabled(false, &Scope::Wine { pix: false, vkd3d: None }));
+
+    // Enabled index path: scans directory into DiskIndex.
+    let indexed = Store::open_with_index(&scratch.0, Scope::NativeWindows(Some(A)), CAP, true);
+    assert!(indexed.index.is_some());
+    assert!(indexed.on_disk(PSO));
+    assert!(!indexed.on_disk(bad_tag_key));
+    assert!(driver.request(&indexed, BLOB_A, true));
+    driver.assert_calls(&[]);
+    assert!(!driver.request(&indexed, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+
+    // Wine-disabled index path: keeps index = None without scanning, while
+    // preserving header-validated on_disk() and read/repair behavior.
+    let unindexed = Store::open_with_index(&scratch.0, Scope::NativeWindows(Some(A)), CAP, false);
+    assert!(unindexed.index.is_none());
+    assert_eq!(unindexed.entries.as_deref(), Some(valid_dir.as_path()));
+    assert!(unindexed.on_disk(PSO));
+    assert!(!unindexed.on_disk(bad_tag_key));
+    assert!(driver.request(&unindexed, BLOB_A, true));
+    driver.assert_calls(&[]);
+    assert!(!driver.request(&unindexed, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+
+    // Wine scopes also keep index = None via Store::new() without scanning.
+    let wine_dir = scratch.0.join("blobs");
+    write(&wine_dir, PSO, BLOB_A, false);
+    let wine_store = Store::new(&scratch.0, Scope::Wine { pix: false, vkd3d: None }, CAP);
+    assert!(wine_store.index.is_none());
+    assert!(wine_store.on_disk(PSO));
+
+    // Incomplete native Windows identity (PR #376) never scans or exposes disk entries.
+    let memory_only = Store::open_with_index(&scratch.0, Scope::NativeWindows(None), CAP, true);
+    assert!(memory_only.entries.is_none());
+    assert!(memory_only.index.is_none());
+}
