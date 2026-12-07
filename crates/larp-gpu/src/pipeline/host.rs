@@ -267,6 +267,9 @@ impl GraphicsState {
         names: Vec<CString>,
         fields: impl IntoIterator<Item = [u32; 6]>,
     ) {
+        // Invalidate before replacing names/inputs so a cached description
+        // from an earlier layout or default state is never reused.
+        self.described.take();
         self.names = names;
         self.inputs = self
             .names
@@ -1572,6 +1575,38 @@ mod describe_tests {
         let after_null_layout = state.describe().to_owned();
         assert_ne!(after_null_layout, after_unknown);
         assert_eq!(after_null_layout, state.describe_legacy());
+    }
+
+    #[test]
+    fn graphics_state_set_input_layout_invalidates_cached_describe() {
+        let mut state = GraphicsState::default();
+        let initial = state.describe().to_owned();
+        assert_eq!(initial, state.describe_legacy());
+
+        state.set_input_layout(
+            vec![CString::new("POSITION").unwrap()],
+            [[0, 118, 0, 0, 0, 0]],
+        );
+        let after_first = state.describe().to_owned();
+        assert_ne!(after_first, initial);
+        assert_eq!(after_first, state.describe_legacy());
+        assert_eq!(state.describe().as_ptr(), state.describe().as_ptr());
+
+        state.set_input_layout(
+            vec![
+                CString::new("POSITION").unwrap(),
+                CString::new("TEXCOORD").unwrap(),
+            ],
+            [[0, 6, 0, 0, 0, 0], [1, 16, 1, 12, 1, 1]],
+        );
+        let after_second = state.describe().to_owned();
+        assert_ne!(after_second, after_first);
+        assert_eq!(after_second, state.describe_legacy());
+        assert_eq!(state.describe().as_ptr(), state.describe().as_ptr());
+
+        state.set_input_layout(Vec::new(), std::iter::empty());
+        assert_eq!(state.describe(), initial);
+        assert_eq!(state.describe(), state.describe_legacy());
     }
 }
 

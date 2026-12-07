@@ -78,8 +78,8 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
-        let described = graphics.as_deref().map(GraphicsState::describe);
-        Self::new_described(shaders, graphics, described.unwrap_or(""))
+        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Self::with_key(shaders, graphics, key)
     }
 
     pub(crate) fn new_described(
@@ -88,6 +88,14 @@ impl Pending {
         described: &str,
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        Self::with_key(shaders, graphics, key)
+    }
+
+    fn with_key(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        key: String,
+    ) -> Pending {
         Pending {
             shaders,
             graphics,
@@ -292,7 +300,6 @@ pub(crate) fn key_of_described<'a>(
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
     let described = graphics.map(GraphicsState::describe);
     key_of_described(shaders, described.unwrap_or(""))
