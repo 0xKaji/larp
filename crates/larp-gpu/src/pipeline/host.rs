@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -742,14 +742,9 @@ impl HostPipeline {
         };
         let root = cached_root.root.clone();
         let root_blob = &cached_root.blob;
-        // Borrows each stage's `OnceLock`-cached DXIL bytes directly from `Translated`.
-        let code = |i: usize| {
-            stages
-                .get(i)
-                .and_then(|&(s, _, quad)| translation(s, quad))
-                .map(|t| t.host.dxil.as_slice())
-                .unwrap_or_default()
-        };
+        // Borrows each stage's `OnceLock`-cached DXIL bytes directly from `Translated`
+        // (a stage's DXIL runs to hundreds of kilobytes).
+        let code = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
         if compute.is_some() {
             let cs = code(0);
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1070,7 +1065,14 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
+    let cast;
+    let device = match device2(device) {
+        Some(device) => device,
+        None => {
+            cast = device.cast::<ID3D12Device2>()?;
+            &cast
+        }
+    };
     super::blobs::pipeline(
         name,
         kind,
@@ -1093,6 +1095,24 @@ fn stream_pipeline<S>(
             }
         },
     )
+}
+
+/// The host device's `ID3D12Device2`, asked of it once rather than at each
+/// stream pipeline (mesh pipelines and those with the depth bounds test).
+/// Shared between threads: D3D12 devices are free-threaded (as `make`'s
+/// `Pending` relies on), and the binding marks the interface `Send + Sync`.
+struct Device2(ID3D12Device2);
+
+/// The `ID3D12Device2` of `device` if it is the device the first stream
+/// pipeline was made on and has one; `None` for any other (a test's second
+/// device), whose caller asks it afresh. The kept interface holds a
+/// reference on that device, so its address is never reused by another.
+fn device2(device: &ID3D12Device) -> Option<&'static ID3D12Device2> {
+    use windows::core::Interface;
+    static DEVICE2: OnceLock<(usize, Option<Device2>)> = OnceLock::new();
+    let raw = device.as_raw() as usize;
+    let (saved, device2) = DEVICE2.get_or_init(|| (raw, device.cast::<ID3D12Device2>().ok().map(Device2)));
+    if *saved == raw { device2.as_ref().map(|d| &d.0) } else { None }
 }
 
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
@@ -1230,6 +1250,13 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+/// The bytes of a stage's shader code, borrowed from its translation (none
+/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
+/// description at.
+fn code_slice(t: Option<&Translated>) -> &[u8] {
+    t.map_or(&[], |t| &t.host.dxil[..])
 }
 
 /// Builds a `D3D12_SHADER_BYTECODE` descriptor borrowing a DXIL slice.
@@ -1382,6 +1409,10 @@ struct RootSignatureKey {
 pub(crate) struct CachedRootSignature {
     root: ID3D12RootSignature,
     blob: Arc<[u8]>,
+    /// Whether any static sampler received a run-specific place
+    /// (`super::samplers::take_run_own`), so cache hits and coalesced
+    /// waiters still suppress warm-manifest persistence.
+    run_own: bool,
 }
 
 // SAFETY: D3D12 root signatures are immutable and free-threaded; the
@@ -1633,6 +1664,19 @@ fn with_root_signature_descs<R>(
     out
 }
 
+fn get_or_insert_with_run_own<V, E>(
+    cache: &RootSignatureCache<V>,
+    key: RootSignatureKey,
+    is_run_own: impl FnOnce(&V) -> bool,
+    build: impl FnOnce(&RootSignatureKey) -> Result<V, E>,
+) -> Result<Arc<V>, E> {
+    let entry = cache.get_or_insert_with(key, build)?;
+    if is_run_own(&entry) {
+        super::samplers::mark_run_own();
+    }
+    Ok(entry)
+}
+
 /// Returns a cached `(ID3D12RootSignature, serialized blob)` from `cache` for `key`,
 /// creating and inserting it on a miss outside the cache write lock.
 fn cached_root_signature(
@@ -1641,18 +1685,34 @@ fn cached_root_signature(
     key: RootSignatureKey,
     stage_samplers: &[&[larp_shader::emit::StaticSampler]],
 ) -> windows::core::Result<Arc<CachedRootSignature>> {
-    cache.get_or_insert_with(key, |key| {
-        // Where the driver keeps the static samplers (`super::samplers`);
-        // must run before `CreateRootSignature` and appends to the blob key.
-        let mut places = Vec::new();
-        for samplers in stage_samplers {
-            places.extend(super::samplers::places(device, samplers));
-        }
-        let (root, blob) = with_root_signature_descs(key, |params, samplers| {
-            root_signature(device, params, samplers, key.compute, &places)
-        })?;
-        Ok(CachedRootSignature { root, blob })
-    })
+    get_or_insert_with_run_own(
+        cache,
+        key,
+        |entry| entry.run_own,
+        |key| {
+            // Preserve any prior `RUN_OWN` state on this thread while capturing
+            // whether *this* key's static samplers got a run-specific place.
+            let prev_run_own = super::samplers::take_run_own();
+            // Where the driver keeps the static samplers (`super::samplers`);
+            // must run before `CreateRootSignature` and appends to the blob key.
+            let mut places = Vec::new();
+            for samplers in stage_samplers {
+                places.extend(super::samplers::places(device, samplers));
+            }
+            let run_own = super::samplers::take_run_own();
+            if prev_run_own || run_own {
+                super::samplers::mark_run_own();
+            }
+            let (root, blob) = with_root_signature_descs(key, |params, samplers| {
+                root_signature(device, params, samplers, key.compute, &places)
+            })?;
+            Ok(CachedRootSignature {
+                root,
+                blob,
+                run_own,
+            })
+        },
+    )
 }
 
 fn root_signature_flags(compute: bool, directly_indexed: bool) -> D3D12_ROOT_SIGNATURE_FLAGS {
@@ -2240,6 +2300,51 @@ mod root_signature_cache_tests {
     }
 
     #[test]
+    fn borrowed_code_names_blobs_as_copied_code_did() {
+        let vs: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+        let ps: Vec<u8> = (0..777u32).map(|i| (i * 7 % 13) as u8).collect();
+        // The copies the names were made of before: a stage's bytes out of
+        // its description, none for an absent stage.
+        let copied = |code: Option<&[u8]>| -> Vec<u8> {
+            let desc = code.map_or(D3D12_SHADER_BYTECODE::default(), shader_bytecode);
+            if desc.pShaderBytecode.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: points at `code`, alive here.
+            unsafe {
+                std::slice::from_raw_parts(desc.pShaderBytecode.cast::<u8>(), desc.BytecodeLength)
+            }
+            .to_vec()
+        };
+        let root = [9u8, 8, 7];
+        let gs = [5u8; 33];
+        for (kind, code, state) in [
+            ("compute", vec![Some(&vs[..])], ""),
+            ("graphics", vec![Some(&vs[..]), Some(&ps[..])], "state"),
+            ("graphics", vec![Some(&vs[..]), None], "state"),
+            ("mesh triangles", vec![Some(&ps[..]), Some(&vs[..])], "mesh state"),
+        ] {
+            let borrowed: Vec<&[u8]> = code.iter().map(|c| c.unwrap_or(&[])).collect();
+            let copies: Vec<Vec<u8>> = code.iter().map(|&c| copied(c)).collect();
+            let copies: Vec<&[u8]> = copies.iter().map(|c| &c[..]).collect();
+            assert_eq!(
+                super::super::blobs::name(kind, &root, &borrowed, state),
+                super::super::blobs::name(kind, &root, &copies, state),
+                "{kind}"
+            );
+            let mut with_gs = borrowed.clone();
+            with_gs.push(&gs);
+            let mut copies_gs = copies.clone();
+            copies_gs.push(&gs);
+            assert_eq!(
+                super::super::blobs::name(kind, &root, &with_gs, state),
+                super::super::blobs::name(kind, &root, &copies_gs, state),
+            );
+        }
+        assert!(code_slice(None).is_empty());
+    }
+
+    #[test]
     fn shader_bytecode_handles_empty_and_non_empty_slices() {
         let empty = shader_bytecode(&[]);
         assert!(empty.pShaderBytecode.is_null());
@@ -2484,6 +2589,172 @@ mod root_signature_cache_tests {
             })
             .unwrap();
         assert_eq!(*cached, 99);
+    }
+
+    #[test]
+    fn root_signature_cache_propagates_run_own_on_hits_and_coalesced_waits() {
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        #[derive(Clone, Copy)]
+        struct Entry {
+            run_own: bool,
+        }
+
+        let _ = super::super::samplers::take_run_own();
+
+        let cache = RootSignatureCache::<Entry>::default();
+        let run_own_key = RootSignatureKey {
+            compute: false,
+            params: Vec::new(),
+            samplers: Vec::new(),
+        };
+        let reusable_key = RootSignatureKey {
+            compute: true,
+            params: Vec::new(),
+            samplers: Vec::new(),
+        };
+
+        const WORKERS: usize = 8;
+        let start = Barrier::new(WORKERS);
+        let flags: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    let cache = &cache;
+                    let start = &start;
+                    let key = run_own_key.clone();
+                    scope.spawn(move || {
+                        let _ = super::super::samplers::take_run_own();
+                        start.wait();
+                        let _entry = get_or_insert_with_run_own(
+                            cache,
+                            key,
+                            |e| e.run_own,
+                            |_| {
+                                std::thread::sleep(Duration::from_millis(25));
+                                super::super::samplers::mark_run_own();
+                                Ok::<_, std::convert::Infallible>(Entry {
+                                    run_own: super::super::samplers::take_run_own(),
+                                })
+                            },
+                        )
+                        .unwrap();
+                        super::super::samplers::take_run_own()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            flags.into_iter().all(|f| f),
+            "all 8 threads (leader + coalesced waiters) must observe run_own=true"
+        );
+
+        // Warm hit on the same thread also sets `RUN_OWN`.
+        let _ = super::super::samplers::take_run_own();
+        let _ = get_or_insert_with_run_own(
+            &cache,
+            run_own_key,
+            |e| e.run_own,
+            |_| unreachable!("expected warm hit"),
+        )
+        .unwrap();
+        assert!(super::super::samplers::take_run_own());
+
+        // Reusable layout leaves `RUN_OWN` false across miss and warm hit.
+        let _ = get_or_insert_with_run_own(
+            &cache,
+            reusable_key.clone(),
+            |e| e.run_own,
+            |_| Ok::<_, std::convert::Infallible>(Entry { run_own: false }),
+        )
+        .unwrap();
+        assert!(!super::super::samplers::take_run_own());
+        let _ = get_or_insert_with_run_own(
+            &cache,
+            reusable_key,
+            |e| e.run_own,
+            |_| unreachable!("expected warm hit"),
+        )
+        .unwrap();
+        assert!(!super::super::samplers::take_run_own());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 hardware adapter and WARP"]
+    fn root_signatures_and_device2_are_kept_per_device() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+        let device = |adapter: Option<&windows::core::IUnknown>| {
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: a plain device creation.
+            unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }
+                .expect("device");
+            device.expect("device")
+        };
+        let hardware = device(None);
+        // SAFETY: plain DXGI calls.
+        let warp: IDXGIAdapter = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory4>()
+                .expect("factory")
+                .EnumWarpAdapter()
+        }
+        .expect("WARP");
+        let warp = device(Some(&warp.cast().expect("IUnknown")));
+        assert_ne!(hardware.as_raw(), warp.as_raw());
+
+        let key_with = |constants: u32| RootSignatureKey {
+            compute: false,
+            params: vec![RootParamKey::Constants {
+                shader_register: 0,
+                register_space: USER_DATA_SPACE,
+                num_32bit_values: constants,
+                visibility: D3D12_SHADER_VISIBILITY_ALL.0,
+            }],
+            samplers: Vec::new(),
+        };
+        let (four, eight) = (key_with(4), key_with(8));
+        let invalid = key_with(u32::MAX);
+        let hw_cache = RootSignatureCache::default();
+        let warp_cache = RootSignatureCache::default();
+
+        let a = cached_root_signature(&hardware, &hw_cache, four.clone(), &[]).expect("made");
+        let b = cached_root_signature(&hardware, &hw_cache, four.clone(), &[]).expect("kept");
+        assert_eq!(
+            a.root.as_raw(),
+            b.root.as_raw(),
+            "one root signature per device and key"
+        );
+        assert_ne!(
+            a.root.as_raw(),
+            cached_root_signature(&hardware, &hw_cache, eight, &[])
+                .expect("made")
+                .root
+                .as_raw()
+        );
+        let w = cached_root_signature(&warp, &warp_cache, four.clone(), &[]).expect("made on WARP");
+        assert_ne!(
+            a.root.as_raw(),
+            w.root.as_raw(),
+            "another device makes its own"
+        );
+        assert_eq!(
+            w.root.as_raw(),
+            cached_root_signature(&warp, &warp_cache, four, &[])
+                .expect("kept")
+                .root
+                .as_raw()
+        );
+        assert!(cached_root_signature(&hardware, &hw_cache, invalid.clone(), &[]).is_err());
+        assert!(
+            cached_root_signature(&hardware, &hw_cache, invalid, &[]).is_err(),
+            "a failure is not kept"
+        );
+
+        let first = device2(&hardware).expect("ID3D12Device2");
+        assert!(std::ptr::eq(first, device2(&hardware).expect("kept")));
+        assert!(device2(&warp).is_none(), "another device asks afresh");
     }
 }
 
