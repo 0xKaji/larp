@@ -365,6 +365,7 @@ fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
     if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
         return s.clone();
     }
+    // unaligned_ok comes from the host device caps
     let made = make_shape(key, first, handle, unaligned_blocks()).map(Arc::new);
     SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
     made
@@ -4946,7 +4947,7 @@ mod tests {
         key
     }
 
-    fn legacy_base_mip(held: u32, block: u32, unaligned_ok: bool, w: u32, h: u32) -> u32 {
+    fn pre_pr_base_mip(held: u32, block: u32, unaligned_ok: bool, w: u32, h: u32) -> u32 {
         let top = |n: u32| n.checked_shr(held).unwrap_or(0).max(1);
         let unaligned =
             block > 1 && (!top(w).is_multiple_of(block) || !top(h).is_multiple_of(block));
@@ -4955,7 +4956,7 @@ mod tests {
 
     #[test]
     fn choose_base_mip_pins_legacy_zero_vs_coarsest_aligned_for_256x256_bc() {
-        assert_eq!(legacy_base_mip(7, 4, false, 256, 256), 0);
+        assert_eq!(pre_pr_base_mip(7, 4, false, 256, 256), 0);
         assert_eq!(choose_base_mip(7, 4, false, 256, 256), 6);
         assert_eq!(choose_base_mip(8, 4, false, 256, 256), 6);
         assert_eq!(choose_base_mip(6, 4, false, 256, 256), 6);
