@@ -319,13 +319,18 @@ pub(crate) fn probe_view_limit() {
         // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
         let uncapped = std::env::var("LARP_VIEW_HEAP")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
-        let views = if uncapped && fits(UNCAPPED_VIEWS) {
+        // Other vendors keep the larger heap when every replacement has its
+        // variant for it (as before the port).
+        let missing_wide_variants = crate::shader_replace::missing_wide_variants();
+        let wide_ok = missing_wide_variants == 0 && !host.is_amd();
+        let views = if (uncapped || wide_ok) && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
+            missing_wide_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );

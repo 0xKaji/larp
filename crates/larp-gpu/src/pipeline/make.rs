@@ -1988,7 +1988,7 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
-    if asked.is_none() && amd_host() {
+    if asked.is_none() && !crate::host::on_wine() && amd_host() {
         workers = workers.min(8);
         while_held = while_held.min(8);
         tracing::info!(
