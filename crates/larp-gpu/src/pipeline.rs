@@ -1015,6 +1015,7 @@ pub(crate) fn prepare_host() {
 /// (`created::save`).
 pub fn save_pipeline_cache() {
     blobs::end();
+    host::report_root_signatures("the end");
     blobs::save_created();
 }
 
@@ -1022,6 +1023,13 @@ pub fn save_pipeline_cache() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {
     blobs::report();
+}
+
+/// The diagnostics report's line of the host root signature cache
+/// (`host::report_root_signatures`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn root_signatures_report() {
+    host::report_root_signatures("the diagnostics report");
 }
 
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their

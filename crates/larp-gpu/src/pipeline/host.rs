@@ -5,7 +5,7 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
@@ -1406,6 +1406,75 @@ struct RootSignatureKey {
     samplers: Vec<StaticSamplerKey>,
 }
 
+impl RootSignatureKey {
+    fn resident_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.params.capacity() * size_of::<RootParamKey>()
+            + self.samplers.capacity() * size_of::<StaticSamplerKey>()
+    }
+}
+
+/// Maximum number of root signatures retained per [`RootSignatureCache`].
+/// Real titles bind far fewer unique root signature layouts than pipelines, so
+/// 1024 entries covers steady-state play while bounding resident COM objects and
+/// key memory under unbounded shader-variant churn.
+const MAX_ROOT_SIGNATURE_ENTRIES: usize = 1024;
+
+/// Lock-free telemetry snapshot for [`RootSignatureCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RootSignatureCacheMetrics {
+    /// Lookups satisfied from a cached entry without invoking the builder
+    /// (resident hits plus coalesced cold-miss waiters reusing the leader's
+    /// newly inserted entry).
+    pub(crate) hits: u64,
+    /// Cold misses that invoked the root signature builder.
+    pub(crate) misses: u64,
+    /// Resident entries evicted to enforce the cache entry cap.
+    pub(crate) evictions: u64,
+    /// Number of entries currently resident in the cache.
+    pub(crate) resident_entries: usize,
+    /// Struct and heap bytes of keys currently resident in the cache.
+    pub(crate) resident_key_bytes: usize,
+}
+
+#[derive(Default)]
+struct CacheMetrics {
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    evictions: std::sync::atomic::AtomicU64,
+    resident_entries: std::sync::atomic::AtomicUsize,
+    resident_key_bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl CacheMetrics {
+    fn snapshot(&self) -> RootSignatureCacheMetrics {
+        use std::sync::atomic::Ordering::Relaxed;
+        RootSignatureCacheMetrics {
+            hits: self.hits.load(Relaxed),
+            misses: self.misses.load(Relaxed),
+            evictions: self.evictions.load(Relaxed),
+            resident_entries: self.resident_entries.load(Relaxed),
+            resident_key_bytes: self.resident_key_bytes.load(Relaxed),
+        }
+    }
+}
+
+struct RootSignatureEntries<V> {
+    map: HashMap<Arc<RootSignatureKey>, Arc<V>>,
+    order: VecDeque<Arc<RootSignatureKey>>,
+    key_bytes: usize,
+}
+
+impl<V> Default for RootSignatureEntries<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            key_bytes: 0,
+        }
+    }
+}
+
 pub(crate) struct CachedRootSignature {
     root: ID3D12RootSignature,
     blob: Arc<[u8]>,
@@ -1470,51 +1539,118 @@ impl<V> Drop for InFlightGuard<'_, V> {
 
 /// Per-`Host` cache of host D3D12 root signatures and their serialized blobs.
 /// Storing this on `Host` ties all cached `ID3D12RootSignature` COM lifetimes
-/// to `Host` / `ID3D12Device`.
+/// to `Host` / `ID3D12Device`, while [`MAX_ROOT_SIGNATURE_ENTRIES`] bounds
+/// resident entries via deterministic FIFO eviction.
 pub(crate) struct RootSignatureCache<V = CachedRootSignature> {
-    entries: RwLock<HashMap<RootSignatureKey, Arc<V>>>,
-    inflight: Mutex<HashMap<RootSignatureKey, Arc<InFlight>>>,
+    entries: RwLock<RootSignatureEntries<V>>,
+    inflight: Mutex<HashMap<Arc<RootSignatureKey>, Arc<InFlight>>>,
+    metrics: CacheMetrics,
+    max_entries: usize,
 }
 
 impl<V> Default for RootSignatureCache<V> {
     fn default() -> Self {
-        Self {
-            entries: RwLock::new(HashMap::new()),
-            inflight: Mutex::new(HashMap::new()),
-        }
+        Self::with_max_entries(MAX_ROOT_SIGNATURE_ENTRIES)
     }
 }
 
 impl<V> RootSignatureCache<V> {
+    pub(crate) fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            entries: RwLock::new(RootSignatureEntries::default()),
+            inflight: Mutex::new(HashMap::new()),
+            metrics: CacheMetrics::default(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Returns a lock-free atomic snapshot of cache activity and residency.
+    pub(crate) fn metrics(&self) -> RootSignatureCacheMetrics {
+        self.metrics.snapshot()
+    }
+
+    fn insert_bounded(
+        &self,
+        key: Arc<RootSignatureKey>,
+        created: Arc<V>,
+    ) -> (Arc<V>, Vec<Arc<V>>, Option<u64>) {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut evicted = Vec::new();
+        let mut evicted_count = 0u64;
+        let mut write = self.entries.write().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(existing) = write.map.get(key.as_ref()) {
+            return (Arc::clone(existing), evicted, None);
+        }
+
+        while write.map.len() >= self.max_entries {
+            let Some(oldest) = write.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = write.map.remove(oldest.as_ref()) {
+                write.key_bytes = write.key_bytes.saturating_sub(oldest.resident_bytes());
+                evicted.push(removed);
+                evicted_count += 1;
+            }
+        }
+
+        let added_bytes = key.resident_bytes();
+        write.order.push_back(Arc::clone(&key));
+        write.map.insert(key, Arc::clone(&created));
+        write.key_bytes += added_bytes;
+
+        let prev_evictions = if evicted_count > 0 {
+            Some(self.metrics.evictions.fetch_add(evicted_count, Relaxed))
+        } else {
+            None
+        };
+        self.metrics
+            .resident_entries
+            .store(write.map.len(), Relaxed);
+        self.metrics
+            .resident_key_bytes
+            .store(write.key_bytes, Relaxed);
+
+        (created, evicted, prev_evictions)
+    }
+
     fn get_or_insert_with<E>(
         &self,
         key: RootSignatureKey,
         build: impl FnOnce(&RootSignatureKey) -> Result<V, E>,
     ) -> Result<Arc<V>, E> {
+        use std::sync::atomic::Ordering::Relaxed;
+
         if let Some(hit) = self
             .entries
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .get(&key)
         {
+            self.metrics.hits.fetch_add(1, Relaxed);
             return Ok(Arc::clone(hit));
         }
 
+        let key = Arc::new(key);
         loop {
             let flight = {
                 let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = inflight.get(&key) {
+                if let Some(existing) = inflight.get(key.as_ref()) {
                     Err(Arc::clone(existing))
                 } else if let Some(hit) = self
                     .entries
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(&key)
+                    .map
+                    .get(key.as_ref())
                 {
+                    self.metrics.hits.fetch_add(1, Relaxed);
                     return Ok(Arc::clone(hit));
                 } else {
                     let flight = Arc::new(InFlight::new());
-                    inflight.insert(key.clone(), Arc::clone(&flight));
+                    inflight.insert(Arc::clone(&key), Arc::clone(&flight));
                     Ok(flight)
                 }
             };
@@ -1526,28 +1662,57 @@ impl<V> RootSignatureCache<V> {
                         .entries
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get(&key)
+                        .map
+                        .get(key.as_ref())
                     {
+                        self.metrics.hits.fetch_add(1, Relaxed);
                         return Ok(Arc::clone(hit));
                     }
                 }
                 Ok(flight) => {
-                    let _guard = InFlightGuard {
+                    let guard = InFlightGuard {
                         cache: self,
-                        key: &key,
+                        key: key.as_ref(),
                         flight,
                     };
-                    let created = Arc::new(build(&key)?);
-                    let entry = {
-                        let mut write = self.entries.write().unwrap_or_else(|e| e.into_inner());
-                        Arc::clone(write.entry(key.clone()).or_insert(created))
-                    };
-                    drop(_guard);
+                    self.metrics.misses.fetch_add(1, Relaxed);
+                    let created = Arc::new(build(key.as_ref())?);
+                    let (entry, evicted, prev_evictions) =
+                        self.insert_bounded(Arc::clone(&key), created);
+                    drop(guard);
+                    // Drop evicted entries outside both `entries` and `inflight` locks so
+                    // resident `ID3D12RootSignature` COM references release immediately.
+                    drop(evicted);
+                    if prev_evictions == Some(0) {
+                        tracing::debug!(
+                            cap = self.max_entries,
+                            "host root signature cache: reached entry cap, evicting oldest entries"
+                        );
+                    }
                     return Ok(entry);
                 }
             }
         }
     }
+}
+
+/// Logs the host root signature cache metrics lock-free (`the end`,
+/// `the diagnostics report`).
+pub(crate) fn report_root_signatures(at: &str) {
+    let Some(host) = crate::host::host_if_initialized() else {
+        return;
+    };
+    let m = host.root_signatures.metrics();
+    tracing::debug!(
+        at,
+        hits = m.hits,
+        misses = m.misses,
+        evictions = m.evictions,
+        resident_entries = m.resident_entries,
+        resident_key_bytes = m.resident_key_bytes,
+        cap = MAX_ROOT_SIGNATURE_ENTRIES,
+        "host root signatures: cache hits, cold misses, FIFO evictions, resident entries, and key bytes"
+    );
 }
 
 /// Materializes `D3D12_ROOT_PARAMETER1`, flat `D3D12_DESCRIPTOR_RANGE1`, and
@@ -2061,19 +2226,61 @@ mod root_signature_cache_tests {
         assert_ne!(a, same);
     }
 
+    struct TrackedEntry {
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for TrackedEntry {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn test_key_with_layout(
+        constants: u32,
+        extra_tables: usize,
+        samplers: usize,
+    ) -> RootSignatureKey {
+        let mut params = Vec::with_capacity(1 + extra_tables);
+        params.push(RootParamKey::Constants {
+            shader_register: 0,
+            register_space: USER_DATA_SPACE,
+            num_32bit_values: constants,
+            visibility: D3D12_SHADER_VISIBILITY_ALL.0,
+        });
+        for i in 0..extra_tables {
+            params.push(RootParamKey::Table {
+                uav: i % 2 == 1,
+                base_register: i as u32,
+                register_space: ROOT_CBV_SPACE,
+                visibility: D3D12_SHADER_VISIBILITY_PIXEL.0,
+            });
+        }
+        let samplers = (0..samplers)
+            .map(|n| StaticSamplerKey {
+                filter: 0,
+                address: [1, 1, 1],
+                mip_lod_bias_bits: 0.0f32.to_bits(),
+                max_anisotropy: 1,
+                comparison: 0,
+                border: 0,
+                min_lod_bits: 0.0f32.to_bits(),
+                max_lod_bits: 100.0f32.to_bits(),
+                shader_register: n as u32,
+                register_space: SAMPLER_SPACE,
+                visibility: D3D12_SHADER_VISIBILITY_PIXEL.0,
+            })
+            .collect();
+        RootSignatureKey {
+            compute: constants % 2 == 0,
+            params,
+            samplers,
+        }
+    }
+
     #[test]
     fn root_signature_cache_releases_entries_on_drop_and_isolates_instances() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct TrackedEntry {
-            drops: Arc<AtomicUsize>,
-        }
-
-        impl Drop for TrackedEntry {
-            fn drop(&mut self) {
-                self.drops.fetch_add(1, Ordering::SeqCst);
-            }
-        }
 
         let key = RootSignatureKey {
             compute: false,
@@ -2085,6 +2292,7 @@ mod root_signature_cache_tests {
             }],
             samplers: Vec::new(),
         };
+        let key_bytes = key.resident_bytes();
 
         let drops_a = Arc::new(AtomicUsize::new(0));
         let builds_a = AtomicUsize::new(0);
@@ -2107,6 +2315,16 @@ mod root_signature_cache_tests {
             .unwrap();
         assert_eq!(builds_a.load(Ordering::SeqCst), 1);
         assert!(Arc::ptr_eq(&hit_1, &hit_2));
+        assert_eq!(
+            cache_a.metrics(),
+            RootSignatureCacheMetrics {
+                hits: 1,
+                misses: 1,
+                evictions: 0,
+                resident_entries: 1,
+                resident_key_bytes: key_bytes,
+            }
+        );
         let weak_a = Arc::downgrade(&hit_1);
         drop(hit_1);
         drop(hit_2);
@@ -2126,6 +2344,16 @@ mod root_signature_cache_tests {
             })
             .unwrap();
         assert_eq!(builds_b.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cache_b.metrics(),
+            RootSignatureCacheMetrics {
+                hits: 0,
+                misses: 1,
+                evictions: 0,
+                resident_entries: 1,
+                resident_key_bytes: key_bytes,
+            }
+        );
 
         // Dropping `cache_a` releases all cached entries immediately.
         drop(cache_a);
@@ -2387,6 +2615,7 @@ mod root_signature_cache_tests {
             samplers: Vec::new(),
         };
 
+        let expected_key_bytes = key.resident_bytes();
         let results: Vec<Arc<usize>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..WORKERS)
                 .map(|_| {
@@ -2415,6 +2644,16 @@ mod root_signature_cache_tests {
         }
         assert_eq!(*results[0], 777);
         assert!(cache.inflight.lock().unwrap().is_empty());
+        assert_eq!(
+            cache.metrics(),
+            RootSignatureCacheMetrics {
+                hits: (WORKERS - 1) as u64,
+                misses: 1,
+                evictions: 0,
+                resident_entries: 1,
+                resident_key_bytes: expected_key_bytes,
+            }
+        );
     }
 
     #[test]
@@ -2444,6 +2683,7 @@ mod root_signature_cache_tests {
             samplers: Vec::new(),
         };
 
+        let expected_key_bytes = key_a.resident_bytes() + key_b.resident_bytes();
         std::thread::scope(|scope| {
             for (key, val) in [(key_a, 1u32), (key_b, 2u32)] {
                 let cache = &cache;
@@ -2470,6 +2710,16 @@ mod root_signature_cache_tests {
             }
         });
         assert!(cache.inflight.lock().unwrap().is_empty());
+        assert_eq!(
+            cache.metrics(),
+            RootSignatureCacheMetrics {
+                hits: 0,
+                misses: 2,
+                evictions: 0,
+                resident_entries: 2,
+                resident_key_bytes: expected_key_bytes,
+            }
+        );
     }
 
     #[test]
@@ -2530,6 +2780,17 @@ mod root_signature_cache_tests {
             assert_eq!(*t2.join().unwrap().unwrap(), 42);
         });
         assert!(cache.inflight.lock().unwrap().is_empty());
+        let err_key_bytes = err_key.resident_bytes();
+        assert_eq!(
+            cache.metrics(),
+            RootSignatureCacheMetrics {
+                hits: 0,
+                misses: 2,
+                evictions: 0,
+                resident_entries: 1,
+                resident_key_bytes: err_key_bytes,
+            }
+        );
 
         // Panic cleanup while another thread is waiting on the same key.
         let panic_key = RootSignatureKey {
@@ -2542,6 +2803,7 @@ mod root_signature_cache_tests {
             }],
             samplers: Vec::new(),
         };
+        let panic_key_bytes = panic_key.resident_bytes();
         let panic_started = (Mutex::new(false), Condvar::new());
         std::thread::scope(|scope| {
             let t1 = scope.spawn(|| {
@@ -2589,6 +2851,16 @@ mod root_signature_cache_tests {
             })
             .unwrap();
         assert_eq!(*cached, 99);
+        assert_eq!(
+            cache.metrics(),
+            RootSignatureCacheMetrics {
+                hits: 1,
+                misses: 4,
+                evictions: 0,
+                resident_entries: 2,
+                resident_key_bytes: err_key_bytes + panic_key_bytes,
+            }
+        );
     }
 
     #[test]
@@ -2681,6 +2953,200 @@ mod root_signature_cache_tests {
     }
 
     #[test]
+    fn root_signature_cache_evicts_oldest_entries_at_default_cap_and_tracks_metrics() {
+        use std::sync::Weak;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const OVERFLOW: usize = 64;
+        const TOTAL: usize = MAX_ROOT_SIGNATURE_ENTRIES + OVERFLOW;
+
+        let cache = RootSignatureCache::<TrackedEntry>::default();
+        let keys: Vec<RootSignatureKey> = (0..TOTAL)
+            .map(|i| test_key_with_layout(i as u32, (i % 4) + 1, i % 3))
+            .collect();
+        let key_bytes: Vec<usize> = keys.iter().map(RootSignatureKey::resident_bytes).collect();
+        let drops: Vec<Arc<AtomicUsize>> =
+            (0..TOTAL).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let mut weaks: Vec<Weak<TrackedEntry>> = Vec::with_capacity(TOTAL);
+
+        for i in 0..TOTAL {
+            let entry = cache
+                .get_or_insert_with(keys[i].clone(), |_| {
+                    Ok::<_, std::convert::Infallible>(TrackedEntry {
+                        drops: Arc::clone(&drops[i]),
+                    })
+                })
+                .unwrap();
+            weaks.push(Arc::downgrade(&entry));
+            // Drop caller ref immediately (mirroring `HostPipeline::new`) so cache
+            // eviction drops the entry right away.
+            drop(entry);
+
+            if i + 1 == MAX_ROOT_SIGNATURE_ENTRIES {
+                let expected_bytes: usize = key_bytes[..MAX_ROOT_SIGNATURE_ENTRIES].iter().sum();
+                assert_eq!(
+                    cache.metrics(),
+                    RootSignatureCacheMetrics {
+                        hits: 0,
+                        misses: MAX_ROOT_SIGNATURE_ENTRIES as u64,
+                        evictions: 0,
+                        resident_entries: MAX_ROOT_SIGNATURE_ENTRIES,
+                        resident_key_bytes: expected_bytes,
+                    }
+                );
+            }
+        }
+
+        let surviving_bytes: usize = key_bytes[OVERFLOW..].iter().sum();
+        assert_eq!(
+            cache.metrics(),
+            RootSignatureCacheMetrics {
+                hits: 0,
+                misses: TOTAL as u64,
+                evictions: OVERFLOW as u64,
+                resident_entries: MAX_ROOT_SIGNATURE_ENTRIES,
+                resident_key_bytes: surviving_bytes,
+            }
+        );
+        for i in 0..OVERFLOW {
+            assert_eq!(drops[i].load(Ordering::SeqCst), 1, "entry {i} must drop on eviction");
+            assert!(weaks[i].upgrade().is_none(), "evicted entry {i} must be gone");
+        }
+        for i in OVERFLOW..TOTAL {
+            assert_eq!(drops[i].load(Ordering::SeqCst), 0, "surviving entry {i} must remain");
+            assert!(weaks[i].upgrade().is_some(), "surviving entry {i} must stay resident");
+        }
+
+        // Hitting surviving entries keeps FIFO order unchanged and adds zero evictions.
+        let hit_indices = [OVERFLOW, OVERFLOW + 1, TOTAL - 1];
+        for &idx in &hit_indices {
+            let hit = cache
+                .get_or_insert_with(
+                    keys[idx].clone(),
+                    |_| -> Result<TrackedEntry, std::convert::Infallible> {
+                        panic!("expected surviving entry {idx} to hit")
+                    },
+                )
+                .unwrap();
+            assert!(weaks[idx].upgrade().is_some_and(|cur| Arc::ptr_eq(&cur, &hit)));
+        }
+        assert_eq!(
+            cache.metrics(),
+            RootSignatureCacheMetrics {
+                hits: hit_indices.len() as u64,
+                misses: TOTAL as u64,
+                evictions: OVERFLOW as u64,
+                resident_entries: MAX_ROOT_SIGNATURE_ENTRIES,
+                resident_key_bytes: surviving_bytes,
+            }
+        );
+
+        // Re-inserting an evicted key misses and evicts the next oldest entry (`OVERFLOW`).
+        let reinserted_drops = Arc::new(AtomicUsize::new(0));
+        let reinserted_key = keys[0].clone();
+        let reinserted_bytes = reinserted_key.resident_bytes();
+        let reinserted = cache
+            .get_or_insert_with(reinserted_key, |_| {
+                Ok::<_, std::convert::Infallible>(TrackedEntry {
+                    drops: Arc::clone(&reinserted_drops),
+                })
+            })
+            .unwrap();
+        let reinserted_weak = Arc::downgrade(&reinserted);
+        drop(reinserted);
+
+        assert_eq!(drops[OVERFLOW].load(Ordering::SeqCst), 1);
+        assert!(weaks[OVERFLOW].upgrade().is_none());
+        assert_eq!(reinserted_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            cache.metrics(),
+            RootSignatureCacheMetrics {
+                hits: hit_indices.len() as u64,
+                misses: (TOTAL + 1) as u64,
+                evictions: (OVERFLOW + 1) as u64,
+                resident_entries: MAX_ROOT_SIGNATURE_ENTRIES,
+                resident_key_bytes: surviving_bytes - key_bytes[OVERFLOW] + reinserted_bytes,
+            }
+        );
+        assert!(cache.inflight.lock().unwrap().is_empty());
+
+        drop(cache);
+        for (i, d) in drops.iter().enumerate() {
+            assert_eq!(d.load(Ordering::SeqCst), 1, "entry {i} leaked on cache drop");
+        }
+        assert_eq!(reinserted_drops.load(Ordering::SeqCst), 1);
+        assert!(reinserted_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn root_signature_cache_eviction_under_concurrent_coalescing_keeps_inflight_clean() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        const CAP: usize = 3;
+        const WORKERS: usize = 8;
+        const STEPS: usize = 18;
+
+        let cache = RootSignatureCache::<TrackedEntry>::with_max_entries(CAP);
+        let start = Barrier::new(WORKERS);
+        let builds = AtomicUsize::new(0);
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let returned: Vec<Arc<TrackedEntry>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|worker| {
+                    let cache = &cache;
+                    let start = &start;
+                    let builds = &builds;
+                    let drops = &drops;
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut kept = Vec::with_capacity(STEPS);
+                        for step in 0..STEPS {
+                            // Mix shared keys (to force coalescing) and per-worker keys (to force
+                            // continuous FIFO eviction past `CAP`).
+                            let id = if step % 2 == 0 {
+                                (step / 2) as u32
+                            } else {
+                                100 + (worker * STEPS + step) as u32
+                            };
+                            let key = test_key_with_layout(id, (id as usize % 3) + 1, id as usize % 2);
+                            let entry = cache
+                                .get_or_insert_with(key, |_| {
+                                    builds.fetch_add(1, Ordering::SeqCst);
+                                    std::thread::sleep(Duration::from_millis(1));
+                                    Ok::<_, std::convert::Infallible>(TrackedEntry {
+                                        drops: Arc::clone(drops),
+                                    })
+                                })
+                                .unwrap();
+                            kept.push(entry);
+                        }
+                        kept
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+
+        let metrics = cache.metrics();
+        let total_builds = builds.load(Ordering::SeqCst);
+        assert!(cache.inflight.lock().unwrap().is_empty());
+        assert_eq!(metrics.resident_entries, CAP);
+        assert!(metrics.resident_key_bytes > 0);
+        assert!(metrics.evictions > 0);
+        assert!(metrics.hits > 0);
+        assert_eq!(metrics.misses, total_builds as u64);
+        assert_eq!(metrics.hits + metrics.misses, (WORKERS * STEPS) as u64);
+        assert_eq!(metrics.evictions + metrics.resident_entries as u64, metrics.misses);
+
+        drop(returned);
+        drop(cache);
+        assert_eq!(drops.load(Ordering::SeqCst), total_builds);
+    }
+
+    #[test]
     #[ignore = "requires a D3D12 hardware adapter and WARP"]
     fn root_signatures_and_device2_are_kept_per_device() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -2751,6 +3217,44 @@ mod root_signature_cache_tests {
             cached_root_signature(&hardware, &hw_cache, invalid, &[]).is_err(),
             "a failure is not kept"
         );
+        let hw_metrics = hw_cache.metrics();
+        assert_eq!(hw_metrics.hits, 1);
+        assert_eq!(hw_metrics.misses, 4);
+        assert_eq!(hw_metrics.evictions, 0);
+        assert_eq!(hw_metrics.resident_entries, 2);
+        assert!(hw_metrics.resident_key_bytes > 0);
+
+        // Bounded eviction releases the evicted `CachedRootSignature` (and its
+        // resident `ID3D12RootSignature` COM reference) while keeping telemetry accurate.
+        let bounded = RootSignatureCache::with_max_entries(2);
+        let rs_four = cached_root_signature(&hardware, &bounded, key_with(4), &[]).expect("four");
+        let weak_four = Arc::downgrade(&rs_four);
+        drop(rs_four);
+        assert!(weak_four.upgrade().is_some());
+
+        let _rs_eight = cached_root_signature(&hardware, &bounded, key_with(8), &[]).expect("eight");
+        assert!(weak_four.upgrade().is_some());
+
+        let _rs_twelve =
+            cached_root_signature(&hardware, &bounded, key_with(12), &[]).expect("twelve");
+        assert!(
+            weak_four.upgrade().is_none(),
+            "eviction must release the resident CachedRootSignature and its COM reference"
+        );
+        let bounded_metrics = bounded.metrics();
+        assert_eq!(bounded_metrics.hits, 0);
+        assert_eq!(bounded_metrics.misses, 3);
+        assert_eq!(bounded_metrics.evictions, 1);
+        assert_eq!(bounded_metrics.resident_entries, 2);
+        assert!(bounded_metrics.resident_key_bytes > 0);
+
+        let _rebuilt_four =
+            cached_root_signature(&hardware, &bounded, key_with(4), &[]).expect("rebuilt four");
+        let bounded_after = bounded.metrics();
+        assert_eq!(bounded_after.misses, 4);
+        assert_eq!(bounded_after.evictions, 2);
+        assert_eq!(bounded_after.resident_entries, 2);
+        assert!(bounded.inflight.lock().unwrap().is_empty());
 
         let first = device2(&hardware).expect("ID3D12Device2");
         assert!(std::ptr::eq(first, device2(&hardware).expect("kept")));
