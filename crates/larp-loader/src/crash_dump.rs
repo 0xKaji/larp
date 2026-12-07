@@ -11,15 +11,25 @@
 //!   over 10 GB).
 //! - `0`: none.
 //!
-//! The dump is written by a thread of its own, with a fresh stack (the
-//! faulting thread may have none left), while the faulting thread waits.
-//! It is written as `….dmp.part` and named `….dmp` only once it is whole,
+//! The dump is written by a thread of its own, `larp-crash-dump`, made when
+//! the crash log is set up ([`prepare`]) and parked until a crash wakes it:
+//! at crash time no thread is started, so no `DllMain` runs under the
+//! loader lock and the faulting thread allocates nothing, and the dump gets
+//! a fresh stack (the faulting thread may have none left). The faulting
+//! thread waits for it a bounded time ([`Kind::wait_ms`]) and then goes on to
+//! the title's filter either way, so a crash that left a lock held ends the
+//! process, perhaps without a dump, rather than hanging it. That thread is
+//! in the dump too, as one more thread, in `MiniDumpWriteDump`; the
+//! exception's thread is the one that faulted. It is written as `….dmp.part` and named `….dmp` only once it is whole,
 //! so a process ended while writing (the title's watchdog, during a long
 //! `full` dump) leaves no cut-off file that looks like a dump. The newest
 //! [`KEEP`] dumps are kept; older ones, and leftover parts, are deleted.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE, MiniDumpWithDataSegs,
@@ -27,7 +37,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     MiniDumpWithIndirectlyReferencedMemory, MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules,
     MiniDumpWriteDump,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, INFINITE, SetEvent,
+    WaitForSingleObject,
+};
 
 /// Dumps kept in the folder; the oldest beyond these are deleted.
 const KEEP: usize = 3;
@@ -56,6 +69,16 @@ impl Kind {
         }
     }
 
+    /// How long the faulting thread waits for the dump: a `small` one took
+    /// seconds on a real crash, a `full` one of a large process minutes; a
+    /// lock the crash left held is never freed, so neither waits forever.
+    fn wait_ms(self) -> u32 {
+        match self {
+            Kind::Full => 20 * 60 * 1000,
+            _ => 2 * 60 * 1000,
+        }
+    }
+
     fn from_env() -> Kind {
         Kind::parse(std::env::var("LARP_CRASH_DUMP").ok().as_deref())
     }
@@ -72,41 +95,140 @@ impl Kind {
     }
 }
 
-/// Writes a dump for the exception `info` into `folder`, once per process
-/// (a second fault while dumping, or the title's filter after ours, writes
-/// none). Returns the file and its size, or why there is none.
+/// A Win32 event, auto-reset; never closed (it lives for the process).
+#[derive(Clone, Copy)]
+struct Event(HANDLE);
+// SAFETY: an event handle may be used from any thread.
+unsafe impl Send for Event {}
+// SAFETY: as above.
+unsafe impl Sync for Event {}
+
+impl Event {
+    fn new() -> Result<Event, String> {
+        // SAFETY: no name, no security attributes: a fresh unnamed event.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if handle.is_null() {
+            return Err(format!("CreateEventW: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Event(handle))
+    }
+
+    fn set(self) {
+        // SAFETY: our own live event.
+        unsafe { SetEvent(self.0) };
+    }
+
+    /// Whether it was set within `ms`.
+    fn wait(self, ms: u32) -> bool {
+        // SAFETY: as above.
+        unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+}
+
+/// The parked dump thread and what passes between it and the faulting one.
+struct Worker {
+    kind: Kind,
+    /// Set by the faulting thread: write the dump.
+    ask: Event,
+    /// Set by the dump thread: written, or not.
+    done: Event,
+    /// The faulting thread, and its `EXCEPTION_POINTERS`.
+    thread: AtomicU32,
+    info: AtomicUsize,
+    result: Mutex<Option<Result<(PathBuf, u64), String>>>,
+}
+
+impl Worker {
+    /// Makes the dump thread for `folder`, parked until [`Worker::dump`].
+    /// Never freed: it lives for the process.
+    fn start(folder: PathBuf, kind: Kind) -> Result<&'static Worker, String> {
+        let worker: &'static Worker = Box::leak(Box::new(Worker {
+            kind,
+            ask: Event::new()?,
+            done: Event::new()?,
+            thread: AtomicU32::new(0),
+            info: AtomicUsize::new(0),
+            result: Mutex::new(None),
+        }));
+        std::thread::Builder::new()
+            .name("larp-crash-dump".into())
+            .stack_size(STACK)
+            .spawn(move || {
+                loop {
+                    worker.ask.wait(INFINITE);
+                    let thread = worker.thread.load(Ordering::Acquire);
+                    let info = worker.info.load(Ordering::Acquire) as *const EXCEPTION_POINTERS;
+                    // SAFETY: the faulting thread set these before `ask`, and
+                    // waits in `dump` while this reads its exception; if it
+                    // stopped waiting, it is on its way out of the process.
+                    let result = unsafe { write_to(&folder, worker.kind, thread, info) };
+                    *worker.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                    worker.done.set();
+                }
+            })
+            .map_err(|e| format!("no thread for the dump: {e}"))?;
+        Ok(worker)
+    }
+
+    /// Has the dump thread write the dump of exception `info` on thread
+    /// `thread`, and waits for it at most `wait_ms`.
+    ///
+    /// # Safety
+    /// `info` is null or valid until this returns.
+    unsafe fn dump(&self, thread: u32, info: *const EXCEPTION_POINTERS, wait_ms: u32) -> Result<(PathBuf, u64), String> {
+        self.thread.store(thread, Ordering::Release);
+        self.info.store(info as usize, Ordering::Release);
+        self.ask.set();
+        if !self.done.wait(wait_ms) {
+            return Err(format!(
+                "the dump was not written within {} s (a lock the crash left held?); left to finish if it can",
+                wait_ms / 1000
+            ));
+        }
+        self.result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| Err("the dump's thread gave no result".into()))
+    }
+}
+
+/// The dump thread, or why there is none.
+static WORKER: OnceLock<Result<&'static Worker, String>> = OnceLock::new();
+
+/// Makes the dump thread, parked, for dumps into `folder`, as
+/// `LARP_CRASH_DUMP` says; call once, before title code runs.
+pub(crate) fn prepare(folder: &Path) {
+    WORKER.get_or_init(|| match Kind::from_env() {
+        Kind::Off => Err("off (LARP_CRASH_DUMP=0)".into()),
+        kind => Worker::start(folder.to_path_buf(), kind),
+    });
+}
+
+/// Writes a dump for the exception `info` on the thread [`prepare`] made,
+/// once per process (a second fault while dumping, or the title's filter
+/// after ours, writes none). Returns the file and its size, or why there is
+/// none.
 ///
 /// # Safety
 /// `info` is null or comes from the system, for an exception being
 /// dispatched on this thread.
-pub(crate) unsafe fn write(folder: &Path, info: *const EXCEPTION_POINTERS) -> Result<(PathBuf, u64), String> {
+pub(crate) unsafe fn write(info: *const EXCEPTION_POINTERS) -> Result<(PathBuf, u64), String> {
     static DONE: AtomicBool = AtomicBool::new(false);
-    let kind = Kind::from_env();
-    if kind == Kind::Off {
-        return Err("off (LARP_CRASH_DUMP=0)".into());
-    }
+    let worker = match WORKER.get() {
+        Some(Ok(worker)) => *worker,
+        Some(Err(why)) => return Err(why.clone()),
+        None => return Err("no crash log set up".into()),
+    };
     if DONE.swap(true, Ordering::AcqRel) {
         return Err("one already written by this process".into());
     }
     // The dump names the faulting thread: this one.
     // SAFETY: no arguments.
     let thread = unsafe { GetCurrentThreadId() };
-    let owned = folder.to_path_buf();
-    let address = info as usize;
-    let spawned = std::thread::Builder::new()
-        .name("larp-crash-dump".into())
-        .stack_size(STACK)
-        .spawn(move || {
-            // SAFETY: forwarded from the caller; the faulting thread waits
-            // in `join` below, so the exception's pointers stay valid.
-            unsafe { write_to(&owned, kind, thread, address as *const EXCEPTION_POINTERS) }
-        });
-    match spawned {
-        Ok(handle) => handle.join().unwrap_or_else(|_| Err("the dump's thread panicked".into())),
-        // No thread to be had: on this one, then, whatever stack it has left.
-        // SAFETY: forwarded from the caller.
-        Err(_) => unsafe { write_to(folder, kind, thread, info) },
-    }
+    // SAFETY: forwarded from the caller; the exception is being dispatched
+    // on this thread, which waits in `dump`.
+    unsafe { worker.dump(thread, info, worker.kind.wait_ms()) }
 }
 
 /// Writes the dump of exception `info` on thread `thread` into `folder`.
@@ -219,15 +341,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Through [`write`]: on the dump's own thread, naming this one.
+    /// On the parked thread, naming this one, as often as asked.
     #[test]
     fn writes_on_its_own_thread() {
         let dir = folder("thread");
+        let worker = Worker::start(dir.clone(), Kind::Small).unwrap();
+        for _ in 0..2 {
+            // SAFETY: no exception pointers.
+            let (path, _) = unsafe { worker.dump(GetCurrentThreadId(), std::ptr::null(), 60_000) }.unwrap();
+            assert_eq!(&std::fs::read(&path).unwrap()[..4], b"MDMP");
+            std::fs::remove_file(path).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dump not done in time: the faulting thread goes on, and the dump
+    /// thread still finishes and names its file.
+    #[test]
+    fn waits_a_bounded_time() {
+        let dir = folder("bounded");
+        let worker = Worker::start(dir.clone(), Kind::Small).unwrap();
         // SAFETY: no exception pointers.
-        let (path, _) = unsafe { write(&dir, std::ptr::null()) }.unwrap();
-        assert_eq!(&std::fs::read(&path).unwrap()[..4], b"MDMP");
-        // SAFETY: as above.
-        assert!(unsafe { write(&dir, std::ptr::null()) }.is_err(), "one a process");
+        let waited = unsafe { worker.dump(GetCurrentThreadId(), std::ptr::null(), 0) };
+        assert!(waited.unwrap_err().contains("not written within 0 s"));
+        assert!(worker.done.wait(60_000));
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(names.len() == 1 && names[0].ends_with(".dmp"), "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

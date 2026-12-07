@@ -36,7 +36,12 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
+/// Also makes the thread that writes a crash's memory dump next to it
+/// ([`crate::crash_dump::prepare`]).
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    if let Some(folder) = file.parent() {
+        crate::crash_dump::prepare(folder);
+    }
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -410,9 +415,8 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn dump(info: *const EXCEPTION_POINTERS) {
-    let Some(folder) = LOG.get().and_then(|log| log.parent()) else { return };
     // SAFETY: forwarded from the caller.
-    let line = match unsafe { crate::crash_dump::write(folder, info) } {
+    let line = match unsafe { crate::crash_dump::write(info) } {
         Ok((path, size)) => format!("larp: memory dump written: {} ({} MB)", path.display(), size >> 20),
         Err(why) => format!("larp: no memory dump: {why}"),
     };
