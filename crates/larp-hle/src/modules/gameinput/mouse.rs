@@ -962,6 +962,7 @@ fn sync_atomics(s: &LiveStore) {
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
+    crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
@@ -1294,8 +1295,7 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     })
 }
 
-/// Saves whether W/S should drive the vehicle throttle and brake. The hook
-/// reads this preference at title startup, so the setting takes effect after a restart.
+/// Saves whether W/S should drive the vehicle throttle and brake. It takes effect at once.
 pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.keyboard_driving = on;
