@@ -105,9 +105,9 @@ enum Command {
     },
     /// Pre-compile listed D3D12 pipelines into the cache headlessly before launching the game.
     Prewarm {
-        /// Worker threads (default: from LARP_PRELOAD_THREADS / RAM-tiered default).
-        #[arg(long)]
-        jobs: Option<usize>,
+        /// Worker threads (1..=32, capped by installed RAM; default: from LARP_PRELOAD_THREADS / RAM-tiered default).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=32))]
+        jobs: Option<u64>,
         /// Maximum seconds to wait for compilation before failing (0 disables timeout).
         #[arg(long, default_value_t = 1800)]
         timeout_secs: u64,
@@ -233,7 +233,7 @@ fn main() -> Result<()> {
         }
         Command::Prewarm { jobs, timeout_secs } => {
             let cfg = larp_core::Config::load()?;
-            prewarm::run(cfg, jobs, timeout_secs)
+            prewarm::run(cfg, jobs.map(|n| n as usize), timeout_secs)
         }
         Command::Run {
             exe,
@@ -337,6 +337,14 @@ mod tests {
             }
             _ => panic!("expected Prewarm command"),
         }
+    }
+
+    #[test]
+    fn prewarm_rejects_zero_and_above_max_jobs() {
+        assert!(Cli::try_parse_from(["larp", "prewarm", "--jobs", "0"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "prewarm", "--jobs", "33"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "prewarm", "--jobs", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "prewarm", "--jobs", "32"]).is_ok());
     }
 }
 

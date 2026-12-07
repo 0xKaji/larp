@@ -43,7 +43,7 @@ pub fn run(
         keep.as_deref(),
     ));
     let images = cfg.cache_subdir("images")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, Some(&settings))?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -295,14 +295,28 @@ pub fn run(
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
-    use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
-    let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
+pub(crate) fn pipelines_dir(
+    cfg: &larp_core::Config,
+    settings: Option<&Path>,
+) -> Result<std::path::PathBuf> {
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
-    if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
-        let by = match from {
-            PipelinesFrom::Env => "LARP_PIPELINE_CACHE_DIR".to_owned(),
-            PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
+    pipelines_dir_with_env(cfg, settings, env.as_deref())
+}
+
+/// Resolves the pipeline cache folder from an explicit `LARP_PIPELINE_CACHE_DIR`
+/// override, else `pipeline_cache_dir` in `settings`, else `<cache>/pipelines`.
+pub(crate) fn pipelines_dir_with_env(
+    cfg: &larp_core::Config,
+    settings: Option<&Path>,
+    env: Option<&std::ffi::OsStr>,
+) -> Result<std::path::PathBuf> {
+    use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
+    let setting = settings.and_then(|path| larp_hle::settings::layer_value(path, "pipeline_cache_dir"));
+    if let Some((dir, from)) = pipelines_override(env, setting.as_deref()) {
+        let by = match (from, settings) {
+            (PipelinesFrom::Env, _) => "LARP_PIPELINE_CACHE_DIR".to_owned(),
+            (PipelinesFrom::Settings, Some(path)) => format!("pipeline_cache_dir in {}", path.display()),
+            (PipelinesFrom::Settings, None) => "pipeline_cache_dir".to_owned(),
         };
         match cache_dir_at(&dir) {
             Ok(dir) => {

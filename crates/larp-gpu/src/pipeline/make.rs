@@ -127,7 +127,7 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            if PREWARMING.load(Ordering::Relaxed) {
+            if PREWARMING.load(Ordering::Acquire) {
                 LISTED_SKIPPED.fetch_add(1, Ordering::Relaxed);
             }
             let _ = self.made.set(None);
@@ -159,7 +159,7 @@ impl Pending {
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
-        let prewarming = PREWARMING.load(Ordering::Relaxed);
+        let prewarming = PREWARMING.load(Ordering::Acquire);
         let compute = self.computes();
         let keep_drawn = !prewarming && !compute && keep_drawn_pipeline(&self.key);
         // A quad mask variant is kept once made, under the same commit
@@ -170,7 +170,7 @@ impl Pending {
         // shows (dithered clouds flickering).
         let keep_quad =
             !prewarming && !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = !prewarming && (compute || keep_quad || keep_graphics_pipelines() || keep_drawn);
+        let keep_resident = self.should_keep_resident(prewarming, keep_quad, keep_graphics_pipelines(), keep_drawn);
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -232,6 +232,16 @@ impl Pending {
         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
     }
 
+    pub(super) fn should_keep_resident(
+        &self,
+        prewarming: bool,
+        keep_quad: bool,
+        keep_graphics: bool,
+        keep_drawn: bool,
+    ) -> bool {
+        keep_resident_policy(prewarming, self.computes(), keep_quad, keep_graphics, keep_drawn)
+    }
+
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
@@ -258,6 +268,16 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+fn keep_resident_policy(
+    prewarming: bool,
+    compute: bool,
+    keep_quad: bool,
+    keep_graphics: bool,
+    keep_drawn: bool,
+) -> bool {
+    !prewarming && (compute || keep_quad || keep_graphics || keep_drawn)
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -1140,13 +1160,18 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
+fn queue(p: &Arc<Pending>) -> bool {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) {
-        return;
+        return true;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        start(p, QUEUED)
+    } else {
+        if PREWARMING.load(Ordering::Acquire) {
+            LISTED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        true
     }
 }
 
@@ -1161,7 +1186,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     ensure_listed();
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    let _ = queue(&p);
     p
 }
 
@@ -1176,46 +1201,88 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// keys a previous draw requested. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
+struct ListerGuard<'a> {
+    completed: bool,
+    panicked: &'a AtomicBool,
+    done: &'a AtomicBool,
+}
+
+impl Drop for ListerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.panicked.store(true, Ordering::Release);
+            self.done.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn listed() {
-    let prewarming = PREWARMING.load(Ordering::Relaxed);
+    let prewarming = PREWARMING.load(Ordering::Acquire);
     if !prewarming {
         HOLD.store(true, Ordering::Relaxed);
     }
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+        let mut guard = ListerGuard {
+            completed: false,
+            panicked: &LISTER_PANICKED,
+            done: &LISTED_QUEUED,
+        };
         let began = Instant::now();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
-        let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        super::created::visit_list(|listed| {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                return;
-            };
-            let p = shared(Pending::new(shaders, listed.graphics()));
-            queue(&p);
-            queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
+        if !PREWARM_CANCELLED.load(Ordering::Acquire) {
+            let bytes = super::created::container_bytes();
+            if !PREWARM_CANCELLED.load(Ordering::Acquire) {
+                let mut stored = super::created::ListedShaders::new_while(&bytes, || {
+                    !PREWARM_CANCELLED.load(Ordering::Acquire)
+                });
+                if !PREWARM_CANCELLED.load(Ordering::Acquire) {
+                    let with_variant = super::created::quads();
+                    super::created::visit_list_while(|listed| {
+                        if PREWARM_CANCELLED.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let shaders: Option<Vec<Arc<Shader>>> = listed
+                            .shaders
+                            .iter()
+                            .map(|(stage, hash)| stored.resolve(stage, hash))
+                            .collect();
+                        let Some(shaders) = shaders else {
+                            without_shader += 1;
+                            LISTED_WITHOUT_SHADER.fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        };
+                        let p = shared(Pending::new(shaders, listed.graphics()));
+                        if !queue(&p) {
+                            return false;
+                        }
+                        queued += 1;
+                        LISTED_COUNT.fetch_add(1, Ordering::Relaxed);
+                        if p.graphics.is_some() && with_variant.contains(p.key()) {
+                            if PREWARM_CANCELLED.load(Ordering::Acquire) {
+                                return false;
+                            }
+                            if !queue(&shared(Pending::quad_of(&p))) {
+                                return false;
+                            }
+                            variants += 1;
+                            LISTED_COUNT.fetch_add(1, Ordering::Relaxed);
+                        }
+                        true
+                    });
+                }
             }
-        });
+        }
         tracing::info!(
             listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
+            cancelled = PREWARM_CANCELLED.load(Ordering::Acquire),
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_COUNT.store((queued + variants) as usize, Ordering::Relaxed);
-        LISTED_SKIPPED.fetch_add(without_shader as usize, Ordering::Relaxed);
         LISTED_QUEUED.store(true, Ordering::Release);
+        guard.completed = true;
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
@@ -1229,9 +1296,15 @@ fn listed() {
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 static PREWARMING: AtomicBool = AtomicBool::new(false);
+static PREWARM_CANCELLED: AtomicBool = AtomicBool::new(false);
+static LISTER_PANICKED: AtomicBool = AtomicBool::new(false);
+static WORKER_PANICKED: AtomicBool = AtomicBool::new(false);
 static LISTED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static LISTED_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+static LISTED_WITHOUT_SHADER: AtomicUsize = AtomicUsize::new(0);
 static JOB_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+const PREWARM_QUIESCE_LIMIT: Duration = Duration::from_secs(30);
 
 /// Summary returned by [`prewarm_catalog`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1240,6 +1313,7 @@ pub struct PrewarmReport {
     pub compiled: usize,
     pub cached: usize,
     pub skipped: usize,
+    pub without_shader: usize,
     pub blobs_not_written: u64,
     pub timed_out: bool,
     pub elapsed_ms: u64,
@@ -1249,52 +1323,110 @@ fn prewarm_wait_expired(elapsed: Duration, timeout: Duration) -> bool {
     !timeout.is_zero() && elapsed >= timeout
 }
 
-/// Headlessly compiles every pipeline listed in `created-pipelines.bin` within `timeout`
-/// and flushes cached blobs to disk without retaining live PSOs in memory.
-pub fn prewarm_catalog(jobs: Option<usize>, timeout: Duration) -> Result<PrewarmReport, String> {
-    if super::blobs::dir().is_none() {
+struct PrewarmGuard<'a> {
+    prewarming: &'a AtomicBool,
+    waiting: &'a AtomicU64,
+    listed_queued: &'a AtomicBool,
+    job_override: &'a AtomicUsize,
+}
+
+impl Drop for PrewarmGuard<'_> {
+    fn drop(&mut self) {
+        if self.waiting.load(Ordering::Acquire) == 0 && self.listed_queued.load(Ordering::Acquire) {
+            self.prewarming.store(false, Ordering::Release);
+        }
+        self.job_override.store(0, Ordering::Relaxed);
+    }
+}
+
+struct PrewarmHooks<'a> {
+    queue: &'a Mutex<Queue>,
+    waiting: &'a AtomicU64,
+    finished: &'a AtomicU64,
+    workers: &'a AtomicU64,
+    prewarming: &'a AtomicBool,
+    cancelled: &'a AtomicBool,
+    listed_queued: &'a AtomicBool,
+    lister_panicked: &'a AtomicBool,
+    worker_panicked: &'a AtomicBool,
+    listed_count: &'a AtomicUsize,
+    listed_skipped: &'a AtomicUsize,
+    listed_without_shader: &'a AtomicUsize,
+    job_override: &'a AtomicUsize,
+    made: &'a AtomicU64,
+    loaded: &'a AtomicU64,
+    passed_over: &'a AtomicU64,
+    start_listing: &'a mut dyn FnMut(),
+    save_created: &'a mut dyn FnMut(),
+    queued_writes: &'a mut dyn FnMut() -> u64,
+    flush_limit: Duration,
+    quiesce_limit: Duration,
+    poll_interval: Duration,
+    progress_interval: Duration,
+    report_progress: bool,
+}
+
+fn prewarm_preflight(
+    has_dir: bool,
+    init_headless: impl FnOnce() -> Result<(), String>,
+    persists: impl FnOnce() -> bool,
+    probe_view_limit: impl FnOnce(),
+) -> Result<(), String> {
+    if !has_dir {
         return Err("pipeline cache directory is not configured".to_owned());
     }
-    crate::host::Host::init_headless()?;
-    crate::descriptor::host::probe_view_limit();
+    init_headless()?;
+    if !persists() {
+        return Err("pipeline blob store is not persistent for this adapter or configuration".to_owned());
+    }
+    probe_view_limit();
+    Ok(())
+}
 
-    struct PrewarmGuard;
-    impl Drop for PrewarmGuard {
-        fn drop(&mut self) {
-            PREWARMING.store(false, Ordering::Release);
-            JOB_OVERRIDE.store(0, Ordering::Relaxed);
-        }
-    }
-    PREWARMING.store(true, Ordering::Release);
+fn run_prewarm(jobs: Option<usize>, timeout: Duration, hooks: PrewarmHooks<'_>) -> Result<PrewarmReport, String> {
+    hooks.cancelled.store(false, Ordering::Release);
+    hooks.prewarming.store(true, Ordering::Release);
     if let Some(n) = jobs {
-        JOB_OVERRIDE.store(n.clamp(1, 64), Ordering::Relaxed);
+        hooks.job_override.store(n.clamp(1, 32), Ordering::Relaxed);
     }
-    let _guard = PrewarmGuard;
+    let _guard = PrewarmGuard {
+        prewarming: hooks.prewarming,
+        waiting: hooks.waiting,
+        listed_queued: hooks.listed_queued,
+        job_override: hooks.job_override,
+    };
 
     let began = Instant::now();
-    let finished_before = FINISHED.load(Ordering::Relaxed);
-    let made_before = super::blobs::MADE.load(Ordering::Relaxed);
-    let loaded_before = super::blobs::LOADED.load(Ordering::Relaxed);
-    let passed_before = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
-    let skipped_before = LISTED_SKIPPED.load(Ordering::Relaxed);
+    let finished_before = hooks.finished.load(Ordering::Relaxed);
+    let made_before = hooks.made.load(Ordering::Relaxed);
+    let loaded_before = hooks.loaded.load(Ordering::Relaxed);
+    let passed_before = hooks.passed_over.load(Ordering::Relaxed);
+    let listed_before = hooks.listed_count.load(Ordering::Relaxed);
+    let skipped_before = hooks.listed_skipped.load(Ordering::Relaxed);
+    let without_shader_before = hooks.listed_without_shader.load(Ordering::Relaxed);
 
-    ensure_listed();
+    (hooks.start_listing)();
 
     let mut last_report = Instant::now();
     let mut timed_out = false;
-    while !LISTED_QUEUED.load(Ordering::Acquire) || WAITING.load(Ordering::Relaxed) > 0 {
+    let mut panicked = false;
+    while !hooks.listed_queued.load(Ordering::Acquire) || hooks.waiting.load(Ordering::Acquire) > 0 {
+        if hooks.lister_panicked.load(Ordering::Acquire) || hooks.worker_panicked.load(Ordering::Acquire) {
+            panicked = true;
+            break;
+        }
         if prewarm_wait_expired(began.elapsed(), timeout) {
             timed_out = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
-        if last_report.elapsed() >= Duration::from_millis(500) {
+        std::thread::sleep(hooks.poll_interval);
+        if hooks.report_progress && last_report.elapsed() >= hooks.progress_interval {
             last_report = Instant::now();
-            let done = FINISHED.load(Ordering::Relaxed).saturating_sub(finished_before);
-            let waiting = WAITING.load(Ordering::Relaxed);
-            let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(made_before);
-            let cached = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(loaded_before)
-                + super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(passed_before);
+            let done = hooks.finished.load(Ordering::Relaxed).saturating_sub(finished_before);
+            let waiting = hooks.waiting.load(Ordering::Acquire);
+            let compiled = hooks.made.load(Ordering::Relaxed).saturating_sub(made_before);
+            let cached = hooks.loaded.load(Ordering::Relaxed).saturating_sub(loaded_before)
+                + hooks.passed_over.load(Ordering::Relaxed).saturating_sub(passed_before);
             eprintln!(
                 "prewarm: {done}/{} pipelines ({compiled} compiled, {cached} cached, {waiting} waiting)",
                 done + waiting
@@ -1302,29 +1434,108 @@ pub fn prewarm_catalog(jobs: Option<usize>, timeout: Duration) -> Result<Prewarm
         }
     }
 
-    super::blobs::save_created();
-    let flush_limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
-    let flush_began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), flush_began.elapsed(), flush_limit) {
-        std::thread::sleep(Duration::from_millis(100));
+    if timed_out || panicked {
+        hooks.cancelled.store(true, Ordering::Release);
+        let drained = {
+            let mut queue = hooks.queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.drain_and_close()
+        };
+        if drained > 0 {
+            hooks.waiting.fetch_sub(drained, Ordering::Release);
+        }
+        let quiesce_began = Instant::now();
+        loop {
+            let lister_done =
+                hooks.listed_queued.load(Ordering::Acquire) || hooks.lister_panicked.load(Ordering::Acquire);
+            let waiting = hooks.waiting.load(Ordering::Acquire);
+            let workers_gone =
+                hooks.worker_panicked.load(Ordering::Acquire) && hooks.workers.load(Ordering::Acquire) == 0;
+            if (lister_done && (waiting == 0 || workers_gone)) || quiesce_began.elapsed() >= hooks.quiesce_limit {
+                break;
+            }
+            std::thread::sleep(hooks.poll_interval);
+        }
     }
-    let blobs_not_written = super::blobs::queued_writes();
 
-    let listed = LISTED_COUNT.load(Ordering::Relaxed);
-    let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(made_before) as usize;
-    let cached = (super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(loaded_before)
-        + super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(passed_before)) as usize;
-    let skipped = LISTED_SKIPPED.load(Ordering::Relaxed).saturating_sub(skipped_before);
+    (hooks.save_created)();
+    let flush_began = Instant::now();
+    while !flushed((hooks.queued_writes)(), flush_began.elapsed(), hooks.flush_limit) {
+        std::thread::sleep(hooks.poll_interval.min(Duration::from_millis(100)));
+    }
+    let blobs_not_written = (hooks.queued_writes)();
+
+    if hooks.lister_panicked.load(Ordering::Acquire) {
+        return Err("pipeline catalog listing thread panicked during prewarm".to_owned());
+    }
+    if hooks.worker_panicked.load(Ordering::Acquire) {
+        return Err("pipeline compiler worker thread panicked during prewarm".to_owned());
+    }
+
+    let listed = hooks.listed_count.load(Ordering::Acquire).saturating_sub(listed_before);
+    let compiled = hooks.made.load(Ordering::Relaxed).saturating_sub(made_before) as usize;
+    let cached = (hooks.loaded.load(Ordering::Relaxed).saturating_sub(loaded_before)
+        + hooks.passed_over.load(Ordering::Relaxed).saturating_sub(passed_before)) as usize;
+    let skipped = hooks.listed_skipped.load(Ordering::Relaxed).saturating_sub(skipped_before);
+    let without_shader = hooks
+        .listed_without_shader
+        .load(Ordering::Acquire)
+        .saturating_sub(without_shader_before);
 
     Ok(PrewarmReport {
         listed,
         compiled,
         cached,
         skipped,
+        without_shader,
         blobs_not_written,
         timed_out,
         elapsed_ms: began.elapsed().as_millis() as u64,
     })
+}
+
+/// Headlessly compiles every pipeline listed in `created-pipelines.bin` within `timeout`
+/// and flushes cached blobs to disk without retaining live PSOs in memory.
+pub fn prewarm_catalog(jobs: Option<usize>, timeout: Duration) -> Result<PrewarmReport, String> {
+    prewarm_preflight(
+        super::blobs::dir().is_some(),
+        || {
+            crate::host::Host::init_headless()?;
+            Ok(())
+        },
+        super::blobs::persists,
+        crate::descriptor::host::probe_view_limit,
+    )?;
+    let flush_limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let mut start_listing = ensure_listed;
+    let mut save_created = super::blobs::save_created;
+    let mut queued_writes = super::blobs::queued_writes;
+    let hooks = PrewarmHooks {
+        queue: &QUEUE,
+        waiting: &WAITING,
+        finished: &FINISHED,
+        workers: &WORKERS,
+        prewarming: &PREWARMING,
+        cancelled: &PREWARM_CANCELLED,
+        listed_queued: &LISTED_QUEUED,
+        lister_panicked: &LISTER_PANICKED,
+        worker_panicked: &WORKER_PANICKED,
+        listed_count: &LISTED_COUNT,
+        listed_skipped: &LISTED_SKIPPED,
+        listed_without_shader: &LISTED_WITHOUT_SHADER,
+        job_override: &JOB_OVERRIDE,
+        made: &super::blobs::MADE,
+        loaded: &super::blobs::LOADED,
+        passed_over: &super::blobs::PASSED_OVER,
+        start_listing: &mut start_listing,
+        save_created: &mut save_created,
+        queued_writes: &mut queued_writes,
+        flush_limit,
+        quiesce_limit: PREWARM_QUIESCE_LIMIT,
+        poll_interval: Duration::from_millis(50),
+        progress_interval: Duration::from_millis(500),
+        report_progress: true,
+    };
+    run_prewarm(jobs, timeout, hooks)
 }
 
 /// Whether the title is kept at its menu ([`holding_input`]).
@@ -1381,11 +1592,15 @@ pub fn wait_until_all_made() {
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished() {
-    FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+fn finish_item(finished: &AtomicU64, waiting: &AtomicU64, say_on_zero: bool) {
+    finished.fetch_add(1, Ordering::Relaxed);
+    if waiting.fetch_sub(1, Ordering::Release) == 1 && say_on_zero {
         say_drained();
     }
+}
+
+fn finished() {
+    finish_item(&FINISHED, &WAITING, true);
 }
 
 /// Starts the thread that shows the queue's progress across the top of
@@ -1585,6 +1800,7 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    closed: bool,
 }
 
 impl Queue {
@@ -1593,12 +1809,16 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            closed: false,
         }
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+        if self.closed {
+            return None;
+        }
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -1612,6 +1832,21 @@ impl Queue {
             self.queued.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    fn drain_and_close(&mut self) -> u64 {
+        self.closed = true;
+        let mut drained = 0u64;
+        for deque in [&mut self.requested, &mut self.compute_queued, &mut self.queued] {
+            while let Some(p) = deque.pop_front() {
+                let state = p.queue_state.load(Ordering::Relaxed);
+                if state == QUEUED || state == REQUESTED {
+                    p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    drained += 1;
+                }
+            }
+        }
+        drained
     }
 
     fn pop(&mut self) -> Option<Arc<Pending>> {
@@ -1637,25 +1872,32 @@ static AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+fn start(p: &Arc<Pending>, priority: u8) -> bool {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+        return true;
     }
     if !workers() {
+        if PREWARM_CANCELLED.load(Ordering::Acquire) {
+            return false;
+        }
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
         }
-        return;
+        return true;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.closed {
+        return false;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Release) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
     }
+    true
 }
 
 fn next() -> Arc<Pending> {
@@ -1687,14 +1929,20 @@ fn next() -> Arc<Pending> {
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
+    let ram_gib = total_ram_gib();
     let override_jobs = JOB_OVERRIDE.load(Ordering::Relaxed);
     if override_jobs > 0 {
-        let workers = override_jobs.clamp(1, 64);
-        tracing::info!(workers, while_held = workers, "host pipeline workers: started");
+        let workers = override_workers_for(override_jobs, ram_gib);
+        tracing::info!(
+            workers,
+            while_held = workers,
+            requested = override_jobs,
+            ram_gib = ?ram_gib,
+            "host pipeline workers: started"
+        );
         return (workers, workers);
     }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
@@ -1756,6 +2004,10 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
+fn override_workers_for(jobs: usize, ram_gib: Option<u64>) -> usize {
+    jobs.clamp(1, 32).min(memory_cap(ram_gib))
+}
+
 /// How many workers make pipelines while the title is held at its menu
 /// ([`holding_input`]): one for each logical processor, up to 24 and to what
 /// the memory lets ([`memory_cap`]). The title draws its menu and nothing
@@ -1765,9 +2017,9 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-fn leaves(index: usize, steady: usize, holding: bool) -> bool {
-    index >= steady && !holding
+/// ([`hold_workers_for`]), once the hold (or prewarm) is over.
+fn leaves(index: usize, steady: usize, holding: bool, prewarming: bool) -> bool {
+    index >= steady && !holding && !prewarming
 }
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
@@ -1787,6 +2039,48 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+struct WorkerPanicGuard<'a> {
+    panicked: &'a AtomicBool,
+    workers: &'a AtomicU64,
+}
+
+impl Drop for WorkerPanicGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.panicked.store(true, Ordering::Release);
+            self.workers.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+struct MakingGuard<'a> {
+    completed: bool,
+    busy_counted: bool,
+    p: &'a Pending,
+    panicked: &'a AtomicBool,
+    busy: &'a AtomicU64,
+    finished: &'a AtomicU64,
+    waiting: &'a AtomicU64,
+    say_on_zero: bool,
+}
+
+impl Drop for MakingGuard<'_> {
+    fn drop(&mut self) {
+        if self.busy_counted {
+            self.busy.fetch_sub(1, Ordering::Relaxed);
+        }
+        if !self.completed {
+            self.panicked.store(true, Ordering::Release);
+            let _ = self.p.made.set(None);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            drop(_held);
+            finish_item(self.finished, self.waiting, self.say_on_zero);
+        }
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1799,18 +2093,34 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    let _panic_guard = WorkerPanicGuard {
+                        panicked: &WORKER_PANICKED,
+                        workers: &WORKERS,
+                    };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
+                        let prewarming = PREWARMING.load(Ordering::Acquire);
+                        if leaves(i, steady, holding_input(), prewarming) {
+                            WORKERS.fetch_sub(1, Ordering::Release);
                             return;
                         }
                         let asked = Instant::now();
                         let p = next();
+                        let mut making = MakingGuard {
+                            completed: false,
+                            busy_counted: false,
+                            p: &p,
+                            panicked: &WORKER_PANICKED,
+                            busy: &BUSY,
+                            finished: &FINISHED,
+                            waiting: &WAITING,
+                            say_on_zero: true,
+                        };
                         // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]).
-                        let raise = raised_now(holding_input(), raise_in_hold());
+                        // but not while it is held at its menu (if asked) or during
+                        // offline prewarming ([`raise_in_hold`]).
+                        let prewarming = PREWARMING.load(Ordering::Acquire);
+                        let raise = raised_now(holding_input(), prewarming, raise_in_hold());
                         if raised != Some(raise) {
                             raised = Some(raise);
                             // SAFETY: a plain call on our own thread.
@@ -1823,8 +2133,10 @@ fn workers() -> bool {
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
+                        making.busy_counted = true;
                         p.make();
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
+                        making.completed = true;
+                        drop(making);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -1834,7 +2146,7 @@ fn workers() -> bool {
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
+                WORKERS.fetch_add(1, Ordering::Release);
                 running = true;
             }
         }
@@ -1861,8 +2173,8 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
 const RAISE_IN_HOLD_DEFAULT: bool = false;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
-fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
-    holding && raise_in_hold
+fn raised_now(holding: bool, prewarming: bool, raise_in_hold: bool) -> bool {
+    prewarming || (holding && raise_in_hold)
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -2138,11 +2450,12 @@ mod tests {
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+        // Workers 0..9 stay; 9..12 leave once the hold (and prewarm) is over, not before.
+        assert!(!leaves(8, 9, false, false));
+        assert!(!leaves(9, 9, true, false));
+        assert!(!leaves(9, 9, false, true));
+        assert!(leaves(9, 9, false, false));
+        assert!(leaves(11, 9, false, false));
     }
 
     #[test]
@@ -2167,10 +2480,12 @@ mod tests {
 
     #[test]
     fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
-        assert!(raised_now(true, true));
-        assert!(!raised_now(false, true));
-        assert!(!raised_now(true, false));
-        assert!(!raised_now(false, false));
+        assert!(raised_now(true, false, true));
+        assert!(!raised_now(false, false, true));
+        assert!(!raised_now(true, false, false));
+        assert!(!raised_now(false, false, false));
+        assert!(raised_now(false, true, false));
+        assert!(raised_now(false, true, true));
     }
 
     #[test]
@@ -2264,5 +2579,465 @@ mod tests {
         assert!(!prewarm_wait_expired(s(1799), s(1800)));
         assert!(prewarm_wait_expired(s(1800), s(1800)));
         assert!(prewarm_wait_expired(s(1900), s(1800)));
+    }
+
+    struct TestPrewarmEnv {
+        queue: Mutex<Queue>,
+        waiting: AtomicU64,
+        finished: AtomicU64,
+        busy: AtomicU64,
+        workers: AtomicU64,
+        prewarming: AtomicBool,
+        cancelled: AtomicBool,
+        listed_queued: AtomicBool,
+        lister_panicked: AtomicBool,
+        worker_panicked: AtomicBool,
+        listed_count: AtomicUsize,
+        listed_skipped: AtomicUsize,
+        listed_without_shader: AtomicUsize,
+        job_override: AtomicUsize,
+        made: AtomicU64,
+        loaded: AtomicU64,
+        passed_over: AtomicU64,
+        quiesce_limit: Duration,
+        flush_limit: Duration,
+    }
+
+    impl TestPrewarmEnv {
+        fn new(quiesce_limit: Duration, flush_limit: Duration) -> Self {
+            Self {
+                queue: Mutex::new(Queue::new()),
+                waiting: AtomicU64::new(0),
+                finished: AtomicU64::new(0),
+                busy: AtomicU64::new(0),
+                workers: AtomicU64::new(0),
+                prewarming: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                listed_queued: AtomicBool::new(false),
+                lister_panicked: AtomicBool::new(false),
+                worker_panicked: AtomicBool::new(false),
+                listed_count: AtomicUsize::new(0),
+                listed_skipped: AtomicUsize::new(0),
+                listed_without_shader: AtomicUsize::new(0),
+                job_override: AtomicUsize::new(0),
+                made: AtomicU64::new(0),
+                loaded: AtomicU64::new(0),
+                passed_over: AtomicU64::new(0),
+                quiesce_limit,
+                flush_limit,
+            }
+        }
+
+        fn run(
+            &self,
+            jobs: Option<usize>,
+            timeout: Duration,
+            start_listing: &mut dyn FnMut(),
+            save_created: &mut dyn FnMut(),
+            queued_writes: &mut dyn FnMut() -> u64,
+        ) -> Result<PrewarmReport, String> {
+            run_prewarm(
+                jobs,
+                timeout,
+                PrewarmHooks {
+                    queue: &self.queue,
+                    waiting: &self.waiting,
+                    finished: &self.finished,
+                    workers: &self.workers,
+                    prewarming: &self.prewarming,
+                    cancelled: &self.cancelled,
+                    listed_queued: &self.listed_queued,
+                    lister_panicked: &self.lister_panicked,
+                    worker_panicked: &self.worker_panicked,
+                    listed_count: &self.listed_count,
+                    listed_skipped: &self.listed_skipped,
+                    listed_without_shader: &self.listed_without_shader,
+                    job_override: &self.job_override,
+                    made: &self.made,
+                    loaded: &self.loaded,
+                    passed_over: &self.passed_over,
+                    start_listing,
+                    save_created,
+                    queued_writes,
+                    flush_limit: self.flush_limit,
+                    quiesce_limit: self.quiesce_limit,
+                    poll_interval: Duration::from_millis(5),
+                    progress_interval: Duration::from_secs(60),
+                    report_progress: false,
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn prewarming_forces_non_resident_blobs_even_for_compute_and_respects_memory_cap() {
+        let compute = pending("compute", "c1");
+        let graphics = pending("vertex", "v1");
+        let quad = Pending::quad_of(&graphics);
+
+        assert!(!compute.should_keep_resident(true, true, true, true));
+        assert!(compute.should_keep_resident(false, false, false, false));
+        assert!(!graphics.should_keep_resident(true, true, true, true));
+        assert!(graphics.should_keep_resident(false, true, false, false));
+        assert!(!quad.should_keep_resident(true, true, true, true));
+        assert!(quad.should_keep_resident(false, true, false, false));
+
+        let keep_resident = compute.should_keep_resident(true, true, true, true);
+        assert!(!keep_resident);
+        assert!(compute.needs_blob_only(keep_resident));
+        compute.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(compute.release_if_unasked(keep_resident));
+        assert!(compute.warmed.load(Ordering::Relaxed));
+        assert_eq!(compute.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        assert!(!keep_resident_policy(true, true, true, true, true));
+        assert!(keep_resident_policy(false, true, false, false, false));
+        assert!(keep_resident_policy(false, false, true, false, false));
+
+        assert_eq!(override_workers_for(0, Some(31)), 1);
+        assert_eq!(override_workers_for(16, Some(15)), 4);
+        assert_eq!(override_workers_for(4, Some(15)), 4);
+        assert_eq!(override_workers_for(16, Some(31)), 12);
+        assert_eq!(override_workers_for(33, Some(127)), 24);
+    }
+
+    #[test]
+    fn prewarm_preflight_errors_when_dir_missing_or_store_is_non_persistent() {
+        let mut probed = false;
+        let err = prewarm_preflight(false, || Ok(()), || true, || probed = true).unwrap_err();
+        assert!(err.contains("configured"));
+        assert!(!probed);
+
+        let err = prewarm_preflight(true, || Ok(()), || false, || probed = true).unwrap_err();
+        assert!(err.contains("persistent"));
+        assert!(!probed);
+
+        assert!(prewarm_preflight(true, || Ok(()), || true, || probed = true).is_ok());
+        assert!(probed);
+    }
+
+    #[test]
+    fn prewarm_report_accounts_without_shader_separately_from_skipped() {
+        let env = TestPrewarmEnv::new(Duration::from_millis(50), Duration::ZERO);
+        let mut start_listing = || {
+            env.listed_without_shader.fetch_add(2, Ordering::Relaxed);
+            env.listed_count.fetch_add(3, Ordering::Relaxed);
+            env.made.fetch_add(1, Ordering::Relaxed);
+            env.loaded.fetch_add(1, Ordering::Relaxed);
+            env.listed_skipped.fetch_add(1, Ordering::Relaxed);
+            env.listed_queued.store(true, Ordering::Release);
+        };
+        let mut save_created = || {};
+        let mut queued_writes = || 0;
+        let report = env
+            .run(Some(2), Duration::from_secs(1), &mut start_listing, &mut save_created, &mut queued_writes)
+            .unwrap();
+        assert_eq!(report.listed, 3);
+        assert_eq!(report.compiled, 1);
+        assert_eq!(report.cached, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.without_shader, 2);
+        assert!(report.compiled + report.cached + report.skipped <= report.listed);
+        assert_eq!(env.job_override.load(Ordering::Relaxed), 0);
+        assert!(!env.prewarming.load(Ordering::Acquire));
+
+        let missing_all = TestPrewarmEnv::new(Duration::from_millis(50), Duration::ZERO);
+        let mut list_missing = || {
+            missing_all.listed_without_shader.fetch_add(4, Ordering::Relaxed);
+            missing_all.listed_queued.store(true, Ordering::Release);
+        };
+        let empty_report = missing_all
+            .run(None, Duration::from_secs(1), &mut list_missing, &mut save_created, &mut queued_writes)
+            .unwrap();
+        assert_eq!(empty_report.listed, 0);
+        assert_eq!(empty_report.skipped, 0);
+        assert_eq!(empty_report.without_shader, 4);
+        assert!(empty_report.compiled + empty_report.cached + empty_report.skipped <= empty_report.listed);
+    }
+
+    #[test]
+    fn prewarm_timeout_while_listing_cancels_lister_and_drains_queue_before_save_and_flush() {
+        let env = Arc::new(TestPrewarmEnv::new(Duration::from_secs(10), Duration::from_millis(50)));
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let p1 = pending("vertex", "v_listed_first");
+        let p2 = pending("vertex", "v_skipped_on_cancel");
+        let listed_first = Arc::new(AtomicBool::new(false));
+
+        let mut handle: Option<std::thread::JoinHandle<()>> = None;
+        let mut start_listing = || {
+            let env_lister = Arc::clone(&env);
+            let events_lister = Arc::clone(&events);
+            let p1_lister = Arc::clone(&p1);
+            let listed_first_lister = Arc::clone(&listed_first);
+            handle = Some(std::thread::spawn(move || {
+                let mut guard = ListerGuard {
+                    completed: false,
+                    panicked: &env_lister.lister_panicked,
+                    done: &env_lister.listed_queued,
+                };
+                {
+                    let mut q = env_lister.queue.lock().unwrap();
+                    if q.push(&p1_lister, QUEUED) == Some(true) {
+                        env_lister.waiting.fetch_add(1, Ordering::Release);
+                        env_lister.listed_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                listed_first_lister.store(true, Ordering::Release);
+                let wait_began = Instant::now();
+                while !env_lister.cancelled.load(Ordering::Acquire) {
+                    assert!(wait_began.elapsed() < Duration::from_secs(10), "lister was never cancelled");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                events_lister.lock().unwrap().push("lister_stopped");
+                env_lister.listed_queued.store(true, Ordering::Release);
+                guard.completed = true;
+            }));
+            let ready_began = Instant::now();
+            while !listed_first.load(Ordering::Acquire) {
+                assert!(ready_began.elapsed() < Duration::from_secs(10), "lister thread never started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut save_created = || {
+            assert!(env.listed_queued.load(Ordering::Acquire));
+            assert_eq!(env.waiting.load(Ordering::Acquire), 0);
+            events.lock().unwrap().push("save_created");
+        };
+        let mut saw_flush = false;
+        let mut queued_writes = || {
+            if !saw_flush {
+                saw_flush = true;
+                events.lock().unwrap().push("flush_checked");
+            }
+            0
+        };
+
+        let report = env
+            .run(None, Duration::from_millis(25), &mut start_listing, &mut save_created, &mut queued_writes)
+            .unwrap();
+        handle.unwrap().join().unwrap();
+
+        assert!(report.timed_out);
+        assert_eq!(report.listed, 1);
+        assert!(env.cancelled.load(Ordering::Acquire));
+        assert!(env.queue.lock().unwrap().closed);
+        assert_eq!(p1.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(p2.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(env.queue.lock().unwrap().push(&p2, QUEUED), None);
+        assert!(!env.prewarming.load(Ordering::Acquire));
+        assert_eq!(*events.lock().unwrap(), ["lister_stopped", "save_created", "flush_checked"]);
+    }
+
+    #[test]
+    fn prewarm_timeout_with_active_worker_drains_queue_and_quiesces_before_save_and_flush() {
+        let env = Arc::new(TestPrewarmEnv::new(Duration::from_secs(10), Duration::from_millis(100)));
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let [active, queued1, queued2] = [
+            pending("compute", "c_active"),
+            pending("vertex", "v_q1"),
+            pending("vertex", "v_q2"),
+        ];
+        env.workers.store(1, Ordering::Release);
+
+        let pending_blobs = Arc::new(AtomicU64::new(0));
+        let worker_handle = {
+            let env = Arc::clone(&env);
+            let events = Arc::clone(&events);
+            let pending_blobs = Arc::clone(&pending_blobs);
+            let q1 = Arc::clone(&queued1);
+            let q2 = Arc::clone(&queued2);
+            std::thread::spawn(move || {
+                let wait_began = Instant::now();
+                while !env.cancelled.load(Ordering::Acquire) {
+                    assert!(wait_began.elapsed() < Duration::from_secs(10), "worker never saw timeout cancel");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                while env.waiting.load(Ordering::Acquire) > 1 {
+                    assert!(wait_began.elapsed() < Duration::from_secs(10), "queue was not drained");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(env.queue.lock().unwrap().closed);
+                assert_eq!(q1.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+                assert_eq!(q2.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+                assert!(env.prewarming.load(Ordering::Acquire));
+                assert!(events.lock().unwrap().is_empty());
+
+                env.made.fetch_add(1, Ordering::Relaxed);
+                pending_blobs.store(1, Ordering::Release);
+                events.lock().unwrap().push("worker_done");
+                finish_item(&env.finished, &env.waiting, false);
+            })
+        };
+
+        let mut start_listing = || {
+            let mut q = env.queue.lock().unwrap();
+            for p in [&active, &queued1, &queued2] {
+                assert_eq!(q.push(p, QUEUED), Some(true));
+                env.waiting.fetch_add(1, Ordering::Release);
+                env.listed_count.fetch_add(1, Ordering::Relaxed);
+            }
+            let popped = q.pop().unwrap();
+            assert_eq!(popped.key(), active.key());
+            env.listed_queued.store(true, Ordering::Release);
+        };
+        let mut save_created = || {
+            assert_eq!(env.waiting.load(Ordering::Acquire), 0);
+            events.lock().unwrap().push("save_created");
+        };
+        let mut flush_polls = 0u32;
+        let mut queued_writes = || {
+            flush_polls += 1;
+            if flush_polls == 1 {
+                assert_eq!(pending_blobs.swap(0, Ordering::AcqRel), 1);
+                events.lock().unwrap().push("flush_saw_pending");
+                1
+            } else {
+                0
+            }
+        };
+
+        let report = env
+            .run(None, Duration::from_millis(20), &mut start_listing, &mut save_created, &mut queued_writes)
+            .unwrap();
+        worker_handle.join().unwrap();
+
+        assert!(report.timed_out);
+        assert_eq!(report.listed, 3);
+        assert_eq!(report.compiled, 1);
+        assert_eq!(report.blobs_not_written, 0);
+        assert!(env.queue.lock().unwrap().closed);
+        assert_eq!(queued1.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(queued2.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(!env.prewarming.load(Ordering::Acquire));
+        assert_eq!(*events.lock().unwrap(), ["worker_done", "save_created", "flush_saw_pending"]);
+    }
+
+    #[test]
+    fn prewarm_guard_keeps_prewarming_true_while_workers_remain_active() {
+        let prewarming = AtomicBool::new(true);
+        let waiting = AtomicU64::new(1);
+        let listed_queued = AtomicBool::new(true);
+        let job_override = AtomicUsize::new(4);
+        {
+            let _guard = PrewarmGuard {
+                prewarming: &prewarming,
+                waiting: &waiting,
+                listed_queued: &listed_queued,
+                job_override: &job_override,
+            };
+        }
+        assert!(prewarming.load(Ordering::Acquire));
+        assert_eq!(job_override.load(Ordering::Relaxed), 0);
+
+        let env = TestPrewarmEnv::new(Duration::from_millis(15), Duration::ZERO);
+        env.listed_queued.store(true, Ordering::Release);
+        env.waiting.store(1, Ordering::Release);
+        let mut start_listing = || {};
+        let mut save_created = || {};
+        let mut queued_writes = || 0;
+        let report = env
+            .run(None, Duration::from_millis(10), &mut start_listing, &mut save_created, &mut queued_writes)
+            .unwrap();
+        assert!(report.timed_out);
+        assert!(env.prewarming.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn prewarm_zero_timeout_exits_with_err_when_lister_or_worker_panics() {
+        let lister_env = Arc::new(TestPrewarmEnv::new(Duration::from_secs(5), Duration::ZERO));
+        let mut lister_handle: Option<std::thread::JoinHandle<()>> = None;
+        let mut start_lister_panic = || {
+            let env = Arc::clone(&lister_env);
+            lister_handle = Some(std::thread::spawn(move || {
+                let _guard = ListerGuard {
+                    completed: false,
+                    panicked: &env.lister_panicked,
+                    done: &env.listed_queued,
+                };
+                panic!("simulated test lister panic (expected)");
+            }));
+        };
+        let mut save_created = || {};
+        let mut queued_writes = || 0;
+        let err = lister_env
+            .run(None, Duration::ZERO, &mut start_lister_panic, &mut save_created, &mut queued_writes)
+            .unwrap_err();
+        let _ = lister_handle.unwrap().join();
+        assert!(err.contains("listing thread panicked"), "{err}");
+        assert!(!lister_env.prewarming.load(Ordering::Acquire));
+
+        let worker_env = Arc::new(TestPrewarmEnv::new(Duration::from_secs(5), Duration::ZERO));
+        let [p1, p2] = [pending("compute", "c_panic"), pending("vertex", "v_unstarted")];
+        {
+            let mut q = worker_env.queue.lock().unwrap();
+            for p in [&p1, &p2] {
+                assert_eq!(q.push(p, QUEUED), Some(true));
+                worker_env.waiting.fetch_add(1, Ordering::Release);
+            }
+        }
+        worker_env.listed_queued.store(true, Ordering::Release);
+        worker_env.workers.store(1, Ordering::Release);
+        let mut worker_handle: Option<std::thread::JoinHandle<()>> = None;
+        let mut start_worker_panic = || {
+            let env = Arc::clone(&worker_env);
+            worker_handle = Some(std::thread::spawn(move || {
+                let _panic_guard = WorkerPanicGuard {
+                    panicked: &env.worker_panicked,
+                    workers: &env.workers,
+                };
+                let popped = env.queue.lock().unwrap().pop().unwrap();
+                let mut making = MakingGuard {
+                    completed: false,
+                    busy_counted: false,
+                    p: &popped,
+                    panicked: &env.worker_panicked,
+                    busy: &env.busy,
+                    finished: &env.finished,
+                    waiting: &env.waiting,
+                    say_on_zero: false,
+                };
+                env.busy.fetch_add(1, Ordering::Relaxed);
+                making.busy_counted = true;
+                panic!("simulated test worker panic (expected)");
+            }));
+        };
+        let err = worker_env
+            .run(None, Duration::ZERO, &mut start_worker_panic, &mut save_created, &mut queued_writes)
+            .unwrap_err();
+        let _ = worker_handle.unwrap().join();
+        assert!(err.contains("worker thread panicked"), "{err}");
+        assert!(worker_env.queue.lock().unwrap().closed);
+        assert_eq!(p2.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(worker_env.busy.load(Ordering::Relaxed), 0);
+        assert_eq!(worker_env.waiting.load(Ordering::Acquire), 0);
+        assert!(!worker_env.prewarming.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn making_guard_clears_busy_waiting_and_marks_panicked_on_unwind() {
+        let env = TestPrewarmEnv::new(Duration::from_millis(50), Duration::ZERO);
+        let p = pending("compute", "c_making");
+        env.waiting.store(1, Ordering::Release);
+        env.busy.store(1, Ordering::Relaxed);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = MakingGuard {
+                completed: false,
+                busy_counted: true,
+                p: &p,
+                panicked: &env.worker_panicked,
+                busy: &env.busy,
+                finished: &env.finished,
+                waiting: &env.waiting,
+                say_on_zero: false,
+            };
+            panic!("simulated making panic (expected)");
+        }));
+        assert!(res.is_err());
+        assert!(env.worker_panicked.load(Ordering::Acquire));
+        assert_eq!(env.busy.load(Ordering::Relaxed), 0);
+        assert_eq!(env.waiting.load(Ordering::Acquire), 0);
+        assert_eq!(env.finished.load(Ordering::Relaxed), 1);
+        assert!(matches!(p.made.get(), Some(None)));
     }
 }

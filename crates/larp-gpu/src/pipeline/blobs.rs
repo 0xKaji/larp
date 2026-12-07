@@ -116,6 +116,10 @@ impl Store {
         Self { entries, pending: Arc::default() }
     }
 
+    pub(crate) fn persists(&self) -> bool {
+        self.entries.is_some()
+    }
+
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
@@ -150,6 +154,11 @@ fn store() -> Option<&'static Store> {
         }
         store
     }))
+}
+
+/// Whether compiled pipeline blobs are persisted to disk in this process.
+pub fn persists() -> bool {
+    store().is_some_and(Store::persists)
 }
 
 /// Whether compiled pipelines are kept on disk and loaded from there

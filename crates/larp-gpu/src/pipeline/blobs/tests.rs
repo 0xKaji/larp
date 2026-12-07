@@ -209,6 +209,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
 
     let memory = Store::new(&scratch.0, Scope::NativeWindows(None));
     assert!(memory.entries.is_none());
+    assert!(!memory.persists());
     assert!(!driver.request(&memory, BLOB_A, true));
     driver.assert_calls(&[Call::Compiled]);
     assert!(driver.request(&memory, BLOB_A, true));
@@ -339,4 +340,14 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+}
+
+#[test]
+fn store_persists_only_when_entries_directory_is_configured() {
+    let scratch = Scratch::new();
+    assert!(!Store::new(&scratch.0, Scope::NativeWindows(None)).persists());
+    assert!(Store::new(&scratch.0, Scope::NativeWindows(Some(A))).persists());
+    assert!(Store::new(&scratch.0, Scope::Wine { pix: false, vkd3d: None }).persists());
+    assert!(Store::new(&scratch.0, Scope::Wine { pix: false, vkd3d: Some("0123456789abcdef") }).persists());
+    assert!(Store::new(&scratch.0, Scope::Wine { pix: true, vkd3d: None }).persists());
 }

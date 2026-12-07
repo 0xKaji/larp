@@ -7,7 +7,7 @@
 | Command | Description |
 |---|---|
 | `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). |
-| `larp.exe prewarm [--jobs <N>] [--timeout-secs <S>]` | Headlessly pre-compiles pipelines listed in `created-pipelines.bin` into the blob cache (default timeout `1800`s; honors `LARP_PRELOAD_FLUSH_S`). |
+| `larp.exe prewarm [--jobs <1..32>] [--timeout-secs <S>]` | Headlessly pre-compiles pipelines listed in `created-pipelines.bin` into the blob cache (jobs `1..=32`, capped by RAM; default timeout `1800`s; honors `LARP_PIPELINE_CACHE_DIR`, `pipeline_cache_dir`, and `LARP_PRELOAD_FLUSH_S`). |
 | `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |

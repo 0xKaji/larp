@@ -462,7 +462,15 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
+#[cfg(test)]
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
+    visit_shaders_while(bytes, |hash, container| {
+        visit(hash, container);
+        true
+    })
+}
+
+fn visit_shaders_while<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8]) -> bool) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
         return 0;
     }
@@ -470,7 +478,9 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     let mut whole = SHADERS_TAG.len();
     while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
         whole += 4 + container.len();
-        visit(blake3::hash(container), container);
+        if !visit(blake3::hash(container), container) {
+            break;
+        }
     }
     whole as u64
 }
@@ -484,10 +494,19 @@ pub(crate) fn container_bytes() -> Vec<u8> {
 pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
 
 impl<'a> ListedShaders<'a> {
+    #[cfg(test)]
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self::new_while(bytes, || true)
+    }
+
+    pub(crate) fn new_while(bytes: &'a [u8], mut keep_going: impl FnMut() -> bool) -> Self {
         let mut entries = HashMap::new();
-        visit_shaders(bytes, |full, container| {
+        visit_shaders_while(bytes, |full, container| {
+            if !keep_going() {
+                return false;
+            }
             entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+            true
         });
         Self(entries)
     }
@@ -634,10 +653,10 @@ fn listed(body: &[u8]) -> Option<Listed> {
     Some(Listed { shaders, state })
 }
 
-/// Visits each valid recipe in file order, returning the append boundary.
+/// Visits each valid recipe in file order while `visit` returns `true`, returning the append boundary.
 /// Process one at a time so the decoded graphics state of every earlier
 /// recipe does not accumulate while the pending pipelines are made.
-fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
+fn visit_listed_while(bytes: &[u8], mut visit: impl FnMut(Listed) -> bool) -> u64 {
     if !bytes.starts_with(TAG) {
         return 0;
     }
@@ -647,9 +666,18 @@ fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
         listed(body).map(|l| (len, l))
     }) {
         whole += 4 + record.0 as usize;
-        visit(record.1);
+        if !visit(record.1) {
+            break;
+        }
     }
     whole as u64
+}
+
+fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
+    visit_listed_while(bytes, |record| {
+        visit(record);
+        true
+    })
 }
 
 #[cfg(test)]
@@ -659,10 +687,10 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole)
 }
 
-/// Visits every saved creation, or nothing without a catalog file.
-pub(crate) fn visit_list(visit: impl FnMut(Listed)) {
+/// Visits every saved creation while `visit` returns `true`, or nothing without a catalog file.
+pub(crate) fn visit_list_while(visit: impl FnMut(Listed) -> bool) {
     if let Some(bytes) = super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()) {
-        visit_listed(&bytes, visit);
+        visit_listed_while(&bytes, visit);
     }
 }
 
