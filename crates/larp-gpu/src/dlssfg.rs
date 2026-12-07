@@ -178,9 +178,14 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
 static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
 
-/// Runtime NGX multi-frame cap; lowered to `1` (`2x`) if NGX refuses `> 1`
-/// during evaluation so we step down cleanly instead of giving up. Reset on
-/// resize or when the user changes generator/count settings.
+/// `NVSDK_NGX_Result_FAIL_FeatureNotSupported` / `InvalidParameter`.
+const NGX_FAIL_FEATURE_NOT_SUPPORTED: u32 = 0xBAD0_0001;
+const NGX_FAIL_INVALID_PARAMETER: u32 = 0xBAD0_0005;
+
+/// Runtime NGX multi-frame cap; lowered to `1` (`2x`) only when NGX returns
+/// `FeatureNotSupported` (`0xBAD0_0001`) at `> 1` during evaluation so we step
+/// down cleanly instead of giving up. Reset on resize or when the user changes
+/// generator/count settings.
 static DLSS_MAX_CAP: AtomicU32 = AtomicU32::new(MOST_GENERATED);
 
 fn reset_dlss_max_cap() {
@@ -188,7 +193,24 @@ fn reset_dlss_max_cap() {
 }
 
 fn should_step_down(each: u32, result: u32) -> bool {
-    each > 1 && matches!(result, 0xBAD0_0001 | 0xBAD0_0005)
+    each > 1 && result == NGX_FAIL_FEATURE_NOT_SUPPORTED
+}
+
+/// Applies an NGX evaluation result to [`DLSS_MAX_CAP`]. Only
+/// `FeatureNotSupported` (`0xBAD0_0001`) at multi-frame (`each > 1`) lowers the
+/// cap to `1` (`2x`); `InvalidParameter` (`0xBAD0_0005`) and all other errors
+/// leave `DLSS_MAX_CAP` unchanged.
+fn apply_dlss_step_down(each: u32, result: u32) -> bool {
+    if should_step_down(each, result) {
+        DLSS_MAX_CAP.store(1, Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+fn dlss_cap_limit(mfg_effective_max: u32) -> u32 {
+    mfg_effective_max.min(DLSS_MAX_CAP.load(Relaxed)).clamp(1, MOST_GENERATED)
 }
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
@@ -219,9 +241,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     }
     let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
     Ok(match generator {
-        Generator::Dlss => crate::mfg::effective_max_generated(raw)
-            .min(DLSS_MAX_CAP.load(Relaxed))
-            .clamp(1, MOST_GENERATED),
+        Generator::Dlss => dlss_cap_limit(crate::mfg::effective_max_generated(raw)),
         _ => raw,
     })
 }
@@ -2129,6 +2149,7 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let mut step_down_result: Option<u32> = None;
+    let mut invalid_param_index: Option<u32> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -2199,6 +2220,9 @@ pub(crate) fn present(
                                 if should_step_down(each, result) {
                                     step_down_result = Some(result);
                                 } else {
+                                    if result == NGX_FAIL_INVALID_PARAMETER {
+                                        invalid_param_index = Some(index);
+                                    }
                                     failure = Some(evaluation_failure(result));
                                 }
                                 break;
@@ -2318,8 +2342,9 @@ pub(crate) fn present(
         }
         true
     };
-    if let Some(result) = step_down_result {
-        DLSS_MAX_CAP.store(1, Relaxed);
+    if let Some(result) = step_down_result
+        && apply_dlss_step_down(each, result)
+    {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -2330,6 +2355,20 @@ pub(crate) fn present(
             );
         }
         return finish_kept_only(presenting);
+    }
+    if let Some(index) = invalid_param_index {
+        static SAID_INVALID_PARAM: AtomicBool = AtomicBool::new(false);
+        if !SAID_INVALID_PARAM.swap(true, Relaxed) {
+            tracing::warn!(
+                each,
+                index,
+                cap = DLSS_MAX_CAP.load(Relaxed),
+                result = %result_text(NGX_FAIL_INVALID_PARAMETER),
+                "DLSS frame generation: NGX evaluate returned InvalidParameter at {}x (frame {index}/{each}); \
+                 leaving DLSS_MAX_CAP unchanged (check NGX parameter wiring)",
+                each + 1
+            );
+        }
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
@@ -2673,12 +2712,37 @@ impl ForStreamline {
 #[cfg(test)]
 mod pacing_tests {
     use std::collections::VecDeque;
+    use std::sync::{Mutex, MutexGuard};
     use std::time::Instant;
 
     use super::{
-        DLSS_MAX_CAP, Duration, MOST_GENERATED, Relaxed, Shown, anchor_deadlines, anchor_wait_cap, ask,
-        clamp_step, reset_dlss_max_cap, schedule_frame_pictures, should_step_down,
+        ASKED, ASKED_GENERATOR, DLSS_MAX_CAP, Duration, MOST_GENERATED,
+        NGX_FAIL_FEATURE_NOT_SUPPORTED, NGX_FAIL_INVALID_PARAMETER, Relaxed, Shown,
+        anchor_deadlines, anchor_wait_cap, apply_dlss_step_down, ask, ask_generator, before_resize,
+        clamp_step, dlss_cap_limit, reset_dlss_max_cap, schedule_frame_pictures, should_step_down,
     };
+
+    static DLSS_CAP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CapTestGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl CapTestGuard {
+        fn new() -> Self {
+            let guard = DLSS_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            reset_dlss_max_cap();
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for CapTestGuard {
+        fn drop(&mut self) {
+            reset_dlss_max_cap();
+            ASKED.store(0, Relaxed);
+            ASKED_GENERATOR.store(0, Relaxed);
+        }
+    }
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -2774,19 +2838,60 @@ mod pacing_tests {
 
     #[test]
     fn dlss_step_down_caps_multi_frame_and_resets_cleanly() {
-        assert!(!should_step_down(1, 0xBAD0_0001));
-        assert!(!should_step_down(1, 0xBAD0_0005));
-        assert!(should_step_down(2, 0xBAD0_0001));
-        assert!(should_step_down(3, 0xBAD0_0005));
-        assert!(!should_step_down(3, 0xBAD0_000A));
+        let _cap_guard = CapTestGuard::new();
 
-        DLSS_MAX_CAP.store(1, Relaxed);
+        // Only `FeatureNotSupported` (`0xBAD0_0001`) at > 2x triggers step-down.
+        assert!(!should_step_down(1, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert!(!should_step_down(1, NGX_FAIL_INVALID_PARAMETER));
+        assert!(should_step_down(2, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert!(should_step_down(MOST_GENERATED, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert!(!should_step_down(2, NGX_FAIL_INVALID_PARAMETER));
+        assert!(!should_step_down(3, NGX_FAIL_INVALID_PARAMETER));
+        assert!(!should_step_down(3, 0xBAD0_000A));
+        assert!(!should_step_down(3, 0xBAD0_0010));
+
+        assert!(apply_dlss_step_down(3, NGX_FAIL_FEATURE_NOT_SUPPORTED));
         assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        assert_eq!(dlss_cap_limit(MOST_GENERATED), 1);
+
         reset_dlss_max_cap();
         assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+        assert_eq!(dlss_cap_limit(MOST_GENERATED), MOST_GENERATED);
 
-        DLSS_MAX_CAP.store(1, Relaxed);
+        assert!(apply_dlss_step_down(2, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        before_resize();
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+
+        assert!(apply_dlss_step_down(4, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
         let _ = ask(0);
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+
+        assert!(apply_dlss_step_down(3, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        ask_generator(Some(1));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+
+        assert!(apply_dlss_step_down(3, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        ask_generator(None);
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+    }
+
+    #[test]
+    fn dlss_invalid_parameter_does_not_lower_cap() {
+        let _cap_guard = CapTestGuard::new();
+
+        for each in 1..=MOST_GENERATED {
+            assert!(!should_step_down(each, NGX_FAIL_INVALID_PARAMETER));
+            assert!(!apply_dlss_step_down(each, NGX_FAIL_INVALID_PARAMETER));
+            assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+            assert_eq!(dlss_cap_limit(MOST_GENERATED), MOST_GENERATED);
+        }
+
+        // At 2x (`each == 1`), even `FeatureNotSupported` cannot step down further.
+        assert!(!apply_dlss_step_down(1, NGX_FAIL_FEATURE_NOT_SUPPORTED));
         assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
     }
 }
