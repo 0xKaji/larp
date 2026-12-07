@@ -57,7 +57,7 @@ pub(super) enum Item {
     Import,
     /// Starts the game again (two presses).
     Restart,
-    /// Keyboard driving (takes effect after a restart).
+    /// Keyboard driving.
     KeyboardDriving,
 }
 
