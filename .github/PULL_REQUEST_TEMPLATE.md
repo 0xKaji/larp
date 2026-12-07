@@ -5,15 +5,19 @@
 <!-- For bug fixes: what exact code path, D3D12/Vulkan spec rule, or driver behavior caused the bug? -->
 
 ## Shader / Pipeline Cache Impact
-<!-- Check ONE — required for release milestone batching -->
-- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, or blob keys (eligible for `v1.2.1 (Cache: NONE)`)
+<!-- Check ONE — derive from the translation key, not just the folder (see docs/qa-and-regression-guide.md §3.2) -->
+- [ ] **NONE** — does not modify `crates/larp-shader/` (including test files), `shaders/`, `crates/larp-gpu/src/shader_cache.rs`, `larp-gpu`'s package version, or blob keys (eligible for the active `Cache: NONE` milestone)
 - [ ] **PARTIAL** — changes specific shaders or replacement shaders only
-- [ ] **FULL** — changes shader translation or cache layout globally (batched into `v1.2.2 (Cache: FULL)`)
+- [ ] **FULL** — changes shader translation, `shader_cache.rs`, or cache layout globally (batched into the active `Cache: FULL` milestone)
 
-## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
-<!-- Unmeasured perf claims or speculative shader/RT rewrites will be held until evidence is attached -->
-- **Measured impact:** *(e.g., `larp translate --jobs 8` wall time before vs after, DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta)*
-- **Shader / GPU spec check:** *(for `larp-shader/` or `larp-gpu/`: confirm wave32 NVIDIA + wave64 AMD impact, D3D12 Debug Layer / Vulkan validation / DRED status)*
+## Before / After Evidence (Required for `perf`, `shader`, `gpu`, or default-changing PRs)
+<!-- See docs/qa-and-regression-guide.md for PresentMon / matched-draws / picture-check methodology -->
+- **Defaults:** [ ] unchanged  [ ] changed *(list each one, with the `ours put in:` log line before and after)*
+- **Picture:** [ ] cannot change it *(why: …)*  [ ] stills attached *(named indoor/outdoor spots, last tag vs this PR, default upscaler)*
+- **How it was measured:** *(PresentMon median / p95 / frames >100 ms, warm start, matched draws, N starts a side; every `LARP_` diagnostic switch unset — note `=0` can turn presence-checked switches on in v1.2.0)*
+- **Shader / GPU spec check:** *(for `larp-shader/` or `larp-gpu/`: confirm wave32 NVIDIA + wave64 AMD impact, `larp translate --jobs 8 <paths>` wall time & DXIL delta, D3D12 Debug Layer / Vulkan validation / DRED / Aftermath / AMD RGD status)*
+- **Adapter:** *(tests ran on … as printed by the test; early returns/skips: …)*
+- **Premise:** *(what would show this change is wrong, and whether it was tried)*
 
 ## Target Track & Risk Scope
 - [ ] Safe for **Windows NVIDIA [Stable]** (`main`)
