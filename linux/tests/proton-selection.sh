@@ -338,8 +338,8 @@ check "using_radv: mixed AMD+NVIDIA (auto -> nvidia) is not RADV" \
 home="$(fake_home)"
 ge3="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3-x86_64"
 fake_proton "$ge3" fsr4
-check "AMD non-RADV (AMD_VULKAN_ICD=AMDVLK): GE-Proton11-3-x86_64 is not skipped" \
-  "$(pick "$home" amd "" AMD_VULKAN_ICD=AMDVLK)" "$ge3"
+check "AMD non-RADV (AMD_VULKAN_ICD=AMDVLK): GE-Proton11-3-x86_64 is still not picked for FSR 4" \
+  "$(pick "$home" amd "" AMD_VULKAN_ICD=AMDVLK)" "$home/.local/share/Steam/steamapps/common/Proton - Experimental"
 
 home="$(fake_home)"
 cachy="$home/system-compat/proton-cachyos-slr"
@@ -410,6 +410,18 @@ check "NVIDIA: the newest shader-fixed GE-Proton by version" "$(pick "$home" nvi
 home="$(fake_home)"
 fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-20" fsr4
 check "NVIDIA: Experimental still first" "$(pick "$home" nvidia)" "$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+
+# --- FSR 4 pick: an old GE-Proton does not outrank a current proton-cachyos ---
+
+home="$(fake_empty_home)"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3" fsr4
+cachy="$home/system-compat/proton-cachyos-slr"
+fake_proton "$cachy" fsr4
+printf '1795000000 cachyos-11.0-20261201-slr\n' >"$cachy/version"
+check "AMD FSR 4: a current proton-cachyos before GE-Proton11-3" "$(pick "$home" amd)" "$cachy"
+check "AMD FSR 4 (AMD_VULKAN_ICD=AMDVLK): still not GE-Proton11-3" "$(pick "$home" amd "" AMD_VULKAN_ICD=AMDVLK)" "$cachy"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16" fsr4
+check "AMD FSR 4: a shader-fixed GE-Proton first" "$(pick "$home" amd)" "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16"
 
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [[ "$failures" -eq 0 ]]

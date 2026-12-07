@@ -664,8 +664,13 @@ impl Module {
     /// also reached from outside the loop, and wrote SPIR-V that leaves the
     /// loop by neither its merge nor its continue; RADV crashed reading it.
     /// Exact: a return takes no value here. Nothing when fewer than two
-    /// blocks return.
+    /// blocks return. A module has one function with a body (`main`), whose
+    /// blocks are all of `blocks`; every other function is a declaration.
     pub fn single_return(&mut self) {
+        debug_assert!(
+            self.funcs.iter().filter(|f| f.body).count() <= 1,
+            "single_return: the blocks of a module belong to its one defined function"
+        );
         let returning: Vec<usize> = (0..self.blocks.len())
             .filter(|&b| matches!(self.blocks[b].term, Some(Term::Ret)))
             .collect();

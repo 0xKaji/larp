@@ -295,6 +295,14 @@ larp_find_fsr4_proton() {
     use_radv=1
   fi
   while IFS=$'\t' read -r tier name cand; do
+    # GE-Proton 11 before 11-16 is never picked for FSR 4 on AMD (as in
+    # v1.2.3-linux.1): besides the RADV ray-tracing crash, its vkd3d-proton's
+    # dxil-spirv mistranslates some of the title's shaders on any driver.
+    # The proton-cachyos date guard stays RADV-only.
+    if [[ "$name" =~ ^GE-Proton ]] && ! larp_ge_proton_fixed "$name" \
+      && [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+      continue
+    fi
     if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
       continue
     fi
@@ -313,7 +321,9 @@ larp_find_fsr4_proton() {
       # Prefer GE-Proton over lowercase system compatibility tools (e.g.
       # proton-cachyos-slr), which would otherwise outrank uppercase "GE-*"
       # under reverse ASCII version sort regardless of build recency.
-      if [[ "$name" == GE-Proton* ]]; then
+      # (Only a GE-Proton with the shader translation fix; older ones go
+      # with the rest.)
+      if [[ "$name" == GE-Proton* ]] && larp_ge_proton_fixed "$name"; then
         tier=2
       else
         tier=1
