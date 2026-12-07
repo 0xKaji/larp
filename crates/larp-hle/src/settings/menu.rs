@@ -825,24 +825,11 @@ fn stage_opt_change(opt: &mut super::Opt, file: &mut file::File, live: bool, to:
     }
 }
 
-fn requeue_default_taa_if_needed(s: &mut State) {
-    if s.live
-        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
-        && taa.wanted.is_none()
-        && taa.running.is_none()
-        && taa.env.is_none()
-    {
-        taa.queued = Some(None);
-        QUEUED.store(true, std::sync::atomic::Ordering::Release);
-    }
-}
-
 /// Applies a batch of option changes, writes the settings file once, and
 /// forwards every live/queued update identically to [`change`]. Returns how
 /// many options changed.
 pub(super) fn change_many(s: &mut State, changes: &[(usize, Pick)]) -> usize {
     let mut changed = 0usize;
-    let mut taa_needs_requeue = false;
     for &(o, to) in changes {
         let opt = &mut s.opts[o];
         if opt.wanted == to {
@@ -850,9 +837,6 @@ pub(super) fn change_many(s: &mut State, changes: &[(usize, Pick)]) -> usize {
         }
         changed += 1;
         let _ = stage_opt_change(opt, &mut s.file, s.live, to);
-        if opt.def.target == Target::Upscaler {
-            taa_needs_requeue = true;
-        }
     }
     if changed == 0 {
         return 0;
@@ -861,9 +845,6 @@ pub(super) fn change_many(s: &mut State, changes: &[(usize, Pick)]) -> usize {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
-    if taa_needs_requeue {
-        requeue_default_taa_if_needed(s);
-    }
     println!("settings       menu: applied {changed} batched option changes; {saved}");
     changed
 }
@@ -887,9 +868,6 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         s.opts[o].text(to)
     );
-    if def.target == Target::Upscaler {
-        requeue_default_taa_if_needed(s);
-    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
@@ -1529,7 +1507,7 @@ mod tests {
         assert_eq!(s_batch.opts[upscaler_idx].wanted, upscaler_fsr);
         assert_eq!(s_batch.opts[taa_idx].wanted, None);
         assert_eq!(s_batch.opts[taa_idx].running, None);
-        assert_eq!(s_batch.opts[taa_idx].queued, Some(None));
+        assert_eq!(s_batch.opts[taa_idx].queued, None);
 
         QUEUED.store(false, std::sync::atomic::Ordering::Release);
         larp_gpu::sharpen::ask(0.0);
@@ -1563,8 +1541,7 @@ mod tests {
             std::fs::read_to_string(&s_single.path).unwrap()
         );
 
-        // Verify an explicit TAA override in the same batch is not clobbered by the
-        // deferred requeue_default_taa_if_needed call.
+        // Verify an explicit TAA override in the same batch matches sequential change() semantics.
         let override_batch = [(upscaler_idx, upscaler_dlss), (taa_idx, taa_on)];
         super::super::reset_save_count();
         assert_eq!(change_many(&mut s_batch, &override_batch), 2);
