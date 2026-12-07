@@ -2349,7 +2349,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "larp build {}", build_name());
+        tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
         let native = !on_wine();
         // Under Wine, vkd3d-proton's dxil-spirv reads the translated code: one return block.
         larp_shader::emit::set_single_return(!native);
@@ -14327,7 +14327,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
