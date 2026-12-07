@@ -55,6 +55,7 @@ pub use larp_gpu::slfg;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
+pub use larp_gpu::on_wine;
 pub use larp_gpu::reflex;
 pub use larp_gpu::antilag;
 pub use modules::xmem::alias_pool_pages;
