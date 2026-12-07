@@ -143,6 +143,23 @@ impl Translated {
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
         Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self))))
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        host: larp_shader::emit::HostShader,
+        used: Vec<larp_shader::UsedResource>,
+    ) -> Self {
+        Self {
+            host,
+            used,
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            plan: OnceLock::new(),
+        }
+    }
 }
 
 impl Shader {

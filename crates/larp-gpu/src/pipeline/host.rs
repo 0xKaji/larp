@@ -1770,6 +1770,118 @@ mod describe_tests {
 }
 
 #[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use larp_shader::emit::{EVERY_ENTRY, HostShader, SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, UserData, sites};
+    use larp_shader::resource::RootIndexedView;
+    use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
+
+    fn sample_translated() -> Translated {
+        let host = HostShader {
+            stage: HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: vec![
+                UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
+                UserData { index: 1, slot: 1, root: RootType::Table, dword: 0 },
+                UserData { index: 2, slot: 2, root: RootType::Table, dword: 0 },
+                UserData { index: 3, slot: 3, root: RootType::Other(USER_VIEW_BIAS), dword: 0 },
+                UserData { index: 4, slot: 4, root: RootType::Other(sites::USER_RTAS), dword: 2 },
+            ],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![0],
+            root_srvs: vec![SLOT_TABLES, SLOT_MEMORY, sites::SLOT_RTAS],
+            root_uavs: Vec::new(),
+            root_indexed_views: vec![RootIndexedView {
+                table_slot: 1,
+                constant_slot: 0,
+                constant_dword: 1,
+                byte_offset: 64,
+                shift: 5,
+            }],
+            half_views: vec![(1, 16), (2, 8)],
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: vec![(1, 0, 64, 1), (2, 16, 128, 0)],
+            slot_views: vec![(1, 3), (2, EVERY_ENTRY)],
+        };
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 1,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 16,
+                lower_bound: 1,
+                stride: 0,
+                dwords: 4,
+                user_data: 1,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 2,
+                slot: 2,
+            },
+        ];
+        Translated::for_test(host, used)
+    }
+
+    #[test]
+    fn translated_plan_is_cached_and_shared_via_arc() {
+        let translated = sample_translated();
+        let expected = Plan::of(&translated);
+        let first = translated.plan();
+        let second = translated.plan();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| translated.plan()))
+                .collect();
+            for handle in handles {
+                let shared = handle.join().unwrap();
+                assert!(Arc::ptr_eq(&first, &shared));
+            }
+        });
+
+        assert_eq!(first.lists, expected.lists);
+        assert_eq!(first.memory, expected.memory);
+        assert_eq!(first.structures, expected.structures);
+        assert_eq!(first.biased, expected.biased);
+        assert_eq!(first.structure_user, expected.structure_user);
+        assert_eq!(first.table_used, expected.table_used);
+        assert_eq!(first.tables.len(), expected.tables.len());
+        for (got, exp) in first.tables.iter().zip(&expected.tables) {
+            assert_eq!(got.slot, exp.slot);
+            assert_eq!(got.used, exp.used);
+            assert_eq!(got.named, exp.named);
+            assert_eq!(got.named_bits, exp.named_bits);
+            assert_eq!(got.indexed, exp.indexed);
+            assert_eq!(got.halves, exp.halves);
+            assert_eq!(got.half_dwords, exp.half_dwords);
+            assert_eq!(got.slot_bits, exp.slot_bits);
+            assert_eq!(got.every_slot, exp.every_slot);
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(got.constant_reads, exp.constant_reads);
+        }
+    }
+}
+
+#[cfg(test)]
 mod quad_mask_tests {
     use super::*;
 
