@@ -1016,19 +1016,33 @@ mod copy {
     }
 
     /// Pops an idle pooled slot (`Arc::strong_count == 1`) whose capacity fits
-    /// `[need, max(2 * need, 64 KiB)]`, returning `None` when a fresh upload
-    /// buffer must be allocated.
+    /// `[need, max(2 * need, 64 KiB)]`, evicting idle entries outside that
+    /// range so a resize cannot wedge a full pool, while leaving in-flight
+    /// entries (`strong_count > 1`) intact until their GPU retirement
+    /// completes. Returns `None` when a fresh upload buffer must be allocated.
     pub(super) fn pop_reusable_slot<T>(
         pool: &mut Vec<Arc<T>>,
         need: u64,
         capacity_of: impl Fn(&T) -> u64,
     ) -> Option<Arc<T>> {
         let max_fit = need.saturating_mul(2).max(64 * 1024);
-        let idx = pool.iter().position(|s| {
-            let cap = capacity_of(s);
-            Arc::strong_count(s) == 1 && cap >= need && cap <= max_fit
-        })?;
-        Some(pool.swap_remove(idx))
+        let mut picked: Option<Arc<T>> = None;
+        let mut i = 0;
+        while i < pool.len() {
+            if Arc::strong_count(&pool[i]) == 1 {
+                let cap = capacity_of(&pool[i]);
+                if cap > max_fit || cap < need {
+                    pool.swap_remove(i);
+                    continue;
+                }
+                if picked.is_none() {
+                    picked = Some(pool.swap_remove(i));
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        picked
     }
 
     impl Drawn {
@@ -1036,11 +1050,13 @@ mod copy {
         /// pooled slot when available instead of calling `CreateCommittedResource`.
         fn take_slot(&mut self, host: &crate::host::Host, need: u64) -> Option<Arc<UploadSlot>> {
             if let Some((old, _)) = self.buffer.take() {
-                if self.pool.len() < 4 {
-                    self.pool.push(old);
-                }
+                self.pool.push(old);
             }
-            if let Some(slot) = pop_reusable_slot(&mut self.pool, need, |s| s.capacity) {
+            let reused = pop_reusable_slot(&mut self.pool, need, |s| s.capacity);
+            if self.pool.len() > 4 {
+                self.pool.truncate(4);
+            }
+            if let Some(slot) = reused {
                 return Some(slot);
             }
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, need)?;
@@ -1398,6 +1414,81 @@ mod tests {
         }
         assert_eq!(cold_allocs, 3, "cold pool needs 3 slots while 2 previous frames remain in flight");
         assert_eq!(steady_allocs, 0, "steady-state refreshes must incur zero new allocations");
+    }
+
+    #[test]
+    fn upload_pool_evicts_idle_oversized_and_undersized_slots_across_resizes() {
+        use std::sync::Arc;
+        struct MockSlot {
+            capacity: u64,
+        }
+        let acquire = |pool: &mut Vec<Arc<MockSlot>>, current: &mut Option<Arc<MockSlot>>, need: u64| -> (Arc<MockSlot>, bool) {
+            if let Some(old) = current.take() {
+                pool.push(old);
+            }
+            let reused = super::copy::pop_reusable_slot(pool, need, |s| s.capacity);
+            if pool.len() > 4 {
+                pool.truncate(4);
+            }
+            match reused {
+                Some(slot) => (slot, false),
+                None => (Arc::new(MockSlot { capacity: need }), true),
+            }
+        };
+
+        // Case 1: pool full of 4 idle oversized slots, then `need` shrinks.
+        let large = 1024 * 1024u64;
+        let small = 16 * 1024u64;
+        let mut pool: Vec<Arc<MockSlot>> = (0..4).map(|_| Arc::new(MockSlot { capacity: large })).collect();
+        let mut current: Option<Arc<MockSlot>> = Some(Arc::new(MockSlot { capacity: large }));
+        let mut first_allocs = 0usize;
+        let mut steady_allocs = 0usize;
+        for refresh in 0..20usize {
+            let (slot, allocated) = acquire(&mut pool, &mut current, small);
+            if refresh == 0 {
+                first_allocs += usize::from(allocated);
+                assert!(pool.is_empty(), "all idle oversized slots must be evicted on shrink");
+            } else {
+                steady_allocs += usize::from(allocated);
+            }
+            current = Some(slot);
+        }
+        assert_eq!(first_allocs, 1, "shrinking below oversized pool allocates one small slot");
+        assert_eq!(steady_allocs, 0, "subsequent refreshes reuse the small slot with zero allocations");
+
+        // Case 2: mix of in-flight (strong_count > 1) and idle oversized slots on shrink.
+        let in_flight_a = Arc::new(MockSlot { capacity: large });
+        let in_flight_b = Arc::new(MockSlot { capacity: large });
+        let mut held = vec![in_flight_a.clone(), in_flight_b.clone()];
+        let mut pool = vec![
+            in_flight_a,
+            Arc::new(MockSlot { capacity: large }),
+            in_flight_b,
+            Arc::new(MockSlot { capacity: large }),
+        ];
+        let mut current: Option<Arc<MockSlot>> = None;
+        let (slot, allocated) = acquire(&mut pool, &mut current, small);
+        assert!(allocated);
+        assert_eq!(pool.len(), 2, "in-flight oversized entries must remain until GPU retirement");
+        assert!(pool.iter().all(|s| Arc::strong_count(s) > 1));
+        current = Some(slot);
+
+        // Once the in-flight oversized entries retire, the next refresh evicts them and reuses `small`.
+        held.clear();
+        let (reused, allocated) = acquire(&mut pool, &mut current, small);
+        assert!(!allocated, "idle small slot must be reused");
+        assert_eq!(reused.capacity, small);
+        assert!(pool.is_empty(), "retired oversized slots must be evicted once strong_count == 1");
+
+        // Case 3: pool full of 4 idle undersized slots, then `need` grows.
+        let mut pool: Vec<Arc<MockSlot>> = (0..4).map(|_| Arc::new(MockSlot { capacity: small })).collect();
+        let mut current: Option<Arc<MockSlot>> = Some(Arc::new(MockSlot { capacity: small }));
+        let (slot, allocated) = acquire(&mut pool, &mut current, large);
+        assert!(allocated);
+        assert!(pool.is_empty(), "idle undersized slots must be evicted on growth");
+        current = Some(slot);
+        let (_, allocated_next) = acquire(&mut pool, &mut current, large);
+        assert!(!allocated_next, "steady-state refresh after growth must reuse without allocating");
     }
 
     #[test]
