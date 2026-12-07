@@ -61,6 +61,13 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// Cached [`Shader::is_builder_spilled`] result. Pipeline creation
+    /// (`create_graphics` / `create_compute` / `create_compute_x` / `create_stream` ->
+    /// [`hand_out`]) calls [`of_builder`] before queuing host translation (`make::created`),
+    /// so the first `is_builder_spilled()` call normally parses `larp_shader::native_programs`
+    /// and populates this cell, avoiding repeat XBCH decodes when a shader is reused across
+    /// pipelines. [`translate`] / [`untranslated`] also populate it when translation runs first
+    /// (for example during `make::listed` warmup).
     builder_spilled: OnceLock<bool>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -141,7 +148,15 @@ pub(crate) struct Translated {
 
 impl Shader {
     /// Returns whether this compute shader has a spilled user-data table
-    /// (indicating the console's ray-tracing structure builder).
+    /// (indicating the console's ray-tracing structure builder), caching the
+    /// result in `builder_spilled`.
+    ///
+    /// Because [`hand_out`] calls [`of_builder`] before queuing host
+    /// translation, the first check for a shader normally parses
+    /// `larp_shader::native_programs` here and populates `builder_spilled`,
+    /// preventing repeated XBCH decodes when the same shader is reused in later
+    /// pipelines. If [`Shader::translated`] already ran first (e.g., via
+    /// `make::listed` warmup), it fills this cell from its own parse.
     pub(crate) fn is_builder_spilled(&self) -> bool {
         *self.builder_spilled.get_or_init(|| {
             use larp_shader::{Container, FourCC};
@@ -163,6 +178,8 @@ impl Shader {
         timed(
             &self.translated,
             || {
+                // Fill `builder_spilled` if translation runs before `of_builder`
+                // (e.g., `make::listed` warmup); no-op when `hand_out` already probed it.
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut done = translate(&self.container, false, spill_cell);
@@ -407,6 +424,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
 /// For a program that does not translate, what its replacement binds when
 /// the folder has one with an interface (`shader_replace::without_translation`),
 /// and the console resources its code reads, as [`translate`] gives them.
+/// When `builder_spilled` is `Some`, populates it if not already set by
+/// [`Shader::is_builder_spilled`].
 fn untranslated(
     container: &[u8],
     hash: &str,
@@ -426,7 +445,8 @@ fn untranslated(
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
+/// (`larp_shader::emit::translate_quad_masked`). When `builder_spilled` is
+/// `Some`, populates it if not already set by [`Shader::is_builder_spilled`].
 fn translate(
     container: &[u8],
     quad_masked: bool,
