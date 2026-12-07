@@ -5124,11 +5124,64 @@ mod tests {
             ranges.push((A, 0x100, 0x20, false));
             ranges.push((B, 0x200, 0x20, true));
         }
+        let report_before = near_heaps(A + 0x20);
+        assert!(
+            report_before.contains(&format!("view heap {:#x}+0x100: inside, slot 1", A)),
+            "expected heap A in near_heaps before removal, got: {report_before}",
+        );
+        assert!(
+            report_before.contains(&format!("sampler heap {:#x}+0x200", B)),
+            "expected heap B in near_heaps before removal, got: {report_before}",
+        );
+
         remove_gpu_range(A);
         let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!ranges.iter().any(|&(g, _, _, _)| g == A));
         assert!(ranges.iter().any(|&(g, _, _, _)| g == B));
         drop(ranges);
+
+        let report_after = near_heaps(A + 0x20);
+        assert!(
+            !report_after.contains(&format!("{:#x}", A)),
+            "removed heap A must not appear in near_heaps: {report_after}",
+        );
+        assert!(
+            report_after.contains(&format!("sampler heap {:#x}+0x200", B)),
+            "unrelated heap B must remain in near_heaps: {report_after}",
+        );
+
+        // Removing an already-removed range is a safe no-op.
+        remove_gpu_range(A);
+        assert!(
+            GPU_RANGES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(g, _, _, _)| g == B),
+        );
         remove_gpu_range(B);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; real descriptor heap, no title"]
+    fn host_heap_drop_removes_gpu_range() {
+        let _ = crate::host::host().expect("D3D12 host");
+        let h = HostHeap::new(true, 16).expect("host sampler heap");
+        let gpu = h.gpu;
+        assert!(
+            GPU_RANGES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(g, _, _, _)| g == gpu),
+        );
+        drop(h);
+        assert!(
+            !GPU_RANGES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(g, _, _, _)| g == gpu),
+        );
     }
 }

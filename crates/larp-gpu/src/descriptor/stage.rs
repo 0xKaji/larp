@@ -1936,6 +1936,10 @@ struct Mine {
 }
 
 static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
+#[cfg(any(feature = "diagnostics", test))]
+static THREADS_ENDED: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(feature = "diagnostics", test))]
+static SLOTS_GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
 struct ThreadMine(Arc<Mutex<Mine>>);
 
@@ -1944,7 +1948,11 @@ impl Drop for Mine {
         if !self.slots.is_empty()
             && let Some(heap) = heap()
         {
+            #[cfg(any(feature = "diagnostics", test))]
+            let returned = self.slots.len() as u64;
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(self.slots.drain(..));
+            #[cfg(any(feature = "diagnostics", test))]
+            SLOTS_GIVEN_BACK.fetch_add(returned, Relaxed);
         }
     }
 }
@@ -1952,8 +1960,16 @@ impl Drop for Mine {
 impl Drop for ThreadMine {
     fn drop(&mut self) {
         let ptr = Arc::as_ptr(&self.0);
-        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
-        mines.retain(|w| !std::ptr::eq(w.as_ptr(), ptr) && w.strong_count() > 0);
+        {
+            let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+            mines.retain(|w| !std::ptr::eq(w.as_ptr(), ptr) && w.strong_count() > 0);
+            if mines.capacity() > 64 && mines.len() * 4 < mines.capacity() {
+                let keep = mines.len().max(16);
+                mines.shrink_to(keep);
+            }
+        }
+        #[cfg(any(feature = "diagnostics", test))]
+        THREADS_ENDED.fetch_add(1, Relaxed);
     }
 }
 
@@ -2516,6 +2532,8 @@ pub(crate) fn line(frames: f64) {
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
         (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
     });
+    let threads_ended = THREADS_ENDED.load(Relaxed);
+    let slots_given_back = SLOTS_GIVEN_BACK.load(Relaxed);
     let refused: u64 = c[N::Refused as usize..N::Refused as usize + 6].iter().sum();
     tracing::debug!(
         "  staged views per frame: {:.0} kept views made (table entries' buffer views {:.0} and texture views {:.0}, \
@@ -2530,7 +2548,8 @@ pub(crate) fn line(frames: f64) {
          kept by address found met at a use; let go {:.1} \
          kept views of table entries and {:.1} kept by address (idle {IDLE_FRAMES} frames, or cleared); now {kept} kept \
          views of table entries ({ranged} with a range), {placed} kept by address ({ranged_placed} with a range), {taken} of \
-         {slots} staging slots handed out ({back} given back)",
+         {slots} staging slots handed out ({back} given back; since the start {threads_ended} threads ended, \
+         {slots_given_back} slots given back)",
         per(N::Made + 0) + per(N::Made + 1) + per(N::Made + 2) + per(N::Made + 3) + per(N::Nulls.into()),
         per(N::Made + 0),
         per(N::Made + 1),
@@ -2609,15 +2628,16 @@ mod tests {
 
     static TEST_MINES_LOCK: Mutex<()> = Mutex::new(());
 
-    struct TestHeapGuard {
+    pub(super) struct TestHeapGuard {
         ptr: *mut Heap,
         prev: *mut Heap,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl TestHeapGuard {
-        fn new(slots: u32) -> Self {
+        pub(super) fn new(slots: u32) -> Self {
             let lock = TEST_MINES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(TEST_HEAP.load(Acquire).is_null(), "nested TestHeapGuard is not supported");
             let heap = Box::new(Heap {
                 _heap: None,
                 cpu: 0,
@@ -2641,12 +2661,16 @@ mod tests {
         fn drop(&mut self) {
             let cur = TEST_HEAP.swap(self.prev, AcqRel);
             assert!(std::ptr::eq(cur, self.ptr));
+            // SAFETY: `self.ptr` came from `Box::into_raw` in `Self::new`,
+            // and tests join all threads using `TEST_HEAP` before dropping this guard.
+            unsafe { drop(Box::from_raw(self.ptr)) };
         }
     }
 
     #[test]
     fn mines_weak_entry_is_removed_when_thread_exits() {
         let _guard = TEST_MINES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ended_before = THREADS_ENDED.load(Relaxed);
         let weak = std::thread::spawn(|| {
             with_mine(|m| {
                 m.framed_in = 1;
@@ -2656,6 +2680,7 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(weak.strong_count(), 0, "exited thread's Mine must not remain pinned in MINES");
+        assert_eq!(THREADS_ENDED.load(Relaxed), ended_before + 1);
         let mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             mines.iter().all(|w| !std::ptr::eq(w.as_ptr(), weak.as_ptr())),
@@ -2667,6 +2692,8 @@ mod tests {
     fn mine_drop_returns_unconsumed_slots_once_even_when_sweep_holds_arc() {
         let _heap_guard = TestHeapGuard::new(BLOCK);
         let heap = heap().expect("test heap installed");
+        let ended_before = THREADS_ENDED.load(Relaxed);
+        let slots_before = SLOTS_GIVEN_BACK.load(Relaxed);
 
         // 1. Thread 1 reserves all BLOCK staging slots and exits without consuming them.
         std::thread::spawn(move || {
@@ -2679,6 +2706,8 @@ mod tests {
         .join()
         .unwrap();
 
+        assert_eq!(THREADS_ENDED.load(Relaxed), ended_before + 1);
+        assert_eq!(SLOTS_GIVEN_BACK.load(Relaxed), slots_before + u64::from(BLOCK));
         assert_eq!(heap.next.load(Relaxed), BLOCK);
         {
             let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2722,6 +2751,8 @@ mod tests {
         })
         .join()
         .unwrap();
+        assert_eq!(THREADS_ENDED.load(Relaxed), ended_before + 2);
+        assert_eq!(SLOTS_GIVEN_BACK.load(Relaxed), slots_before + u64::from(BLOCK));
 
         let sweep_held = upgrade_mines();
         let held_t2 = sweep_held
@@ -2734,6 +2765,7 @@ mod tests {
         release.wait();
         t2.join().unwrap();
 
+        assert_eq!(THREADS_ENDED.load(Relaxed), ended_before + 3);
         assert_eq!(weak_t2.strong_count(), 1, "only sweep's temporary Arc should remain");
         assert!(
             MINES
@@ -2747,6 +2779,7 @@ mod tests {
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
             "Mine::drop must wait until sweep releases its upgraded Arc",
         );
+        assert_eq!(SLOTS_GIVEN_BACK.load(Relaxed), slots_before + u64::from(BLOCK));
 
         // Simulate sweep processing the held Mine, then drop the sweep snapshot.
         {
@@ -2756,6 +2789,7 @@ mod tests {
         sweep_mines(4 * SWEEP_FRAMES);
         drop(sweep_held);
         assert_eq!(weak_t2.strong_count(), 0);
+        assert_eq!(SLOTS_GIVEN_BACK.load(Relaxed), slots_before + 2 * u64::from(BLOCK));
 
         {
             let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2778,5 +2812,35 @@ mod tests {
         })
         .join()
         .unwrap();
+        assert_eq!(THREADS_ENDED.load(Relaxed), ended_before + 4);
+        assert_eq!(SLOTS_GIVEN_BACK.load(Relaxed), slots_before + 2 * u64::from(BLOCK));
+    }
+
+    #[test]
+    fn short_lived_thread_churn_reclaims_blocks_without_exhausting_region() {
+        const BLOCKS: u32 = 4;
+        const THREADS: usize = 300;
+        let _heap_guard = TestHeapGuard::new(BLOCKS * BLOCK);
+        let heap = heap().expect("test heap installed");
+        let ended_before = THREADS_ENDED.load(Relaxed);
+        let slots_before = SLOTS_GIVEN_BACK.load(Relaxed);
+
+        for _ in 0..THREADS {
+            std::thread::spawn(move || {
+                with_mine(|m| {
+                    assert!(m.slot(heap).is_some(), "reclaimed slots must satisfy new threads");
+                });
+            })
+            .join()
+            .unwrap();
+        }
+
+        // 256 threads drain block 1 (255 + 254 + ... + 0 = 32_640 returned),
+        // then 44 threads drain block 2 (255 + 254 + ... + 212 = 10_274 returned).
+        assert_eq!(heap.next.load(Relaxed), 2 * BLOCK);
+        assert_eq!(heap.free.lock().unwrap_or_else(|e| e.into_inner()).len(), 212);
+        assert!(MINES.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert_eq!(THREADS_ENDED.load(Relaxed), ended_before + THREADS as u64);
+        assert_eq!(SLOTS_GIVEN_BACK.load(Relaxed), slots_before + 42_914);
     }
 }
