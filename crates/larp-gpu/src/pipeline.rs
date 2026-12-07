@@ -158,11 +158,11 @@ impl Shader {
     /// pipelines. If [`Shader::translated`] already ran first (e.g., via
     /// `make::listed` warmup), it fills this cell from its own parse.
     pub(crate) fn is_builder_spilled(&self) -> bool {
+        if self.stage != "compute" {
+            return false;
+        }
         *self.builder_spilled.get_or_init(|| {
             use larp_shader::{Container, FourCC};
-            if self.stage != "compute" {
-                return false;
-            }
             let Ok(c) = Container::parse(&self.container) else {
                 return false;
             };
@@ -421,6 +421,13 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     }))
 }
 
+/// Populates `builder_spilled` once from `programs` if not already cached.
+fn cache_builder_spilled(cell: Option<&OnceLock<bool>>, programs: &[larp_shader::NativeProgram]) {
+    if let Some(cell) = cell {
+        cell.get_or_init(|| programs.iter().any(larp_shader::spill::is_spilled));
+    }
+}
+
 /// For a program that does not translate, what its replacement binds when
 /// the folder has one with an interface (`shader_replace::without_translation`),
 /// and the console resources its code reads, as [`translate`] gives them.
@@ -435,9 +442,7 @@ fn untranslated(
     use larp_shader::{Container, FourCC};
     let c = Container::parse(container).ok()?;
     let programs = larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
-    if let Some(cell) = builder_spilled {
-        let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
-    }
+    cache_builder_spilled(builder_spilled, &programs);
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
@@ -460,9 +465,7 @@ fn translate(
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    if let Some(cell) = builder_spilled {
-        let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
-    }
+    cache_builder_spilled(builder_spilled, &programs);
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
@@ -529,17 +532,20 @@ fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
     let Ok(code) = decode(&program.code) else {
         return (true, true, true);
     };
+    let is_mem_store = |name: Option<&str>| {
+        name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+    };
     let (mut stores, mut by_address, mut images) = (false, false, false);
     for i in &code {
         let name = i.name();
         match i.encoding {
             Encoding::Mubuf | Encoding::Mtbuf => {
-                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                if is_mem_store(name) {
                     stores = true;
                 }
             }
             Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                if is_mem_store(name) {
                     stores = true;
                     by_address = true;
                 }
@@ -1173,29 +1179,156 @@ mod stream_tests {
         let endpgm = 0xBF81_0000_u32;
         assert_eq!(super::store_flags(&program(&[endpgm])), (false, false, false));
 
-        // SMEM s_scratch_store_dword (op 0x15): scratch stores never count.
+        // SMEM s_scratch_store_dword (op 0x15) and FLAT seg=1 scratch_store_dword (op 0x1c):
+        // scratch stores never count.
         let smem_scratch = [(0x3Du32 << 26) | (0x15 << 18), 0, endpgm];
         assert_eq!(super::store_flags(&program(&smem_scratch)), (false, false, false));
+        let scratch_store = [(0x37u32 << 26) | (0x1c << 18) | (1 << 14), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&scratch_store)), (false, false, false));
 
-        // MUBUF buffer_store_dword (op 0x1c): buffer store only.
+        // MUBUF buffer_store_dword (op 0x1c) and MTBUF tbuffer_store_format_xyzw (op 0x07):
+        // buffer store only.
         let mubuf_store = [(0x38u32 << 26) | (0x1c << 18), 0, endpgm];
         assert_eq!(super::store_flags(&program(&mubuf_store)), (true, false, false));
+        let mtbuf_store = [(0x3Au32 << 26) | (0x07 << 16), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&mtbuf_store)), (true, false, false));
 
-        // GLOBAL global_store_dword_addtid (op 0x17, seg=2): buffer + address store.
+        // GLOBAL global_store_dword_addtid (op 0x17, seg=2) and FLAT flat_store_dword (op 0x1c, seg=0):
+        // buffer + address store.
         let global_store = [(0x37u32 << 26) | (0x17 << 18) | (2 << 14), 0, endpgm];
         assert_eq!(super::store_flags(&program(&global_store)), (true, true, false));
+        let flat_store = [(0x37u32 << 26) | (0x1c << 18), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&flat_store)), (true, true, false));
 
         // MIMG image_store (op 0x08): image store only.
         let image_store = [(0x3Cu32 << 26) | (0x08 << 18), 0, endpgm];
         assert_eq!(super::store_flags(&program(&image_store)), (false, false, true));
 
-        // SOP1 s_setpc_b64 (op 0x20): indirect jump sets buffer + address stores.
+        // SOP1 s_setpc_b64 (op 0x20) / s_swappc_b64 (op 0x21): indirect jumps set buffer + address stores.
         let indirect_jump = [(0x17Du32 << 23) | (0x20 << 8), endpgm];
         assert_eq!(super::store_flags(&program(&indirect_jump)), (true, true, false));
+        let swappc_jump = [(0x17Du32 << 23) | (0x21 << 8), endpgm];
+        assert_eq!(super::store_flags(&program(&swappc_jump)), (true, true, false));
 
-        // Invalid/truncated instruction stream fails closed.
+        // Unknown opcodes in store-capable encodings fail closed for their category.
+        let unknown_mubuf = [(0x38u32 << 26) | (0x7F << 18), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&unknown_mubuf)), (true, false, false));
+        let unknown_mimg = [(0x3Cu32 << 26) | (0x7F << 18), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&unknown_mimg)), (false, false, true));
+
+        // Empty or invalid/truncated instruction streams fail closed.
+        assert_eq!(super::store_flags(&program(&[])), (true, true, true));
         let mut bad = program(&[]);
         bad.code = vec![0xFF, 0xFF];
         assert_eq!(super::store_flags(&bad), (true, true, true));
+    }
+
+    #[test]
+    fn is_builder_spilled_caches_and_reuses_parsed_result() {
+        let write_word = |bytes: &mut [u8], at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let write_qword = |bytes: &mut [u8], at: usize, value: u64| {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        let compute_container = |spilled: bool| -> Vec<u8> {
+            const COMPUTE_RECORD: usize = 0x68;
+            const STAGE_DATA: usize = COMPUTE_RECORD + 0x54;
+            const ROOT_LAYOUT: usize = STAGE_DATA + 0x34;
+            const CODE: usize = ROOT_LAYOUT + 20;
+            let endpgm = 0xBF81_0000_u32.to_le_bytes();
+
+            let mut payload = vec![0u8; CODE];
+            write_qword(&mut payload, 0, 6);
+            for slot in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48] {
+                write_qword(&mut payload, slot, 0xDEAD_BEEF_DEAD_BEEF);
+            }
+            write_qword(&mut payload, 0x60, COMPUTE_RECORD as u64);
+            write_qword(&mut payload, COMPUTE_RECORD, CODE as u64);
+            write_qword(&mut payload, COMPUTE_RECORD + 8, endpgm.len() as u64);
+            write_word(&mut payload, COMPUTE_RECORD + 0x14, 1 << 5);
+            write_qword(&mut payload, COMPUTE_RECORD + 0x28, ROOT_LAYOUT as u64);
+            write_word(&mut payload, COMPUTE_RECORD + 0x38, 1);
+            write_word(&mut payload, COMPUTE_RECORD + 0x50, 8);
+            let user_sgprs = if spilled { 2 } else { 16 };
+            write_word(&mut payload, STAGE_DATA + 0x24, user_sgprs << 1);
+            write_word(&mut payload, STAGE_DATA + 0x28, 64);
+            write_word(&mut payload, STAGE_DATA + 0x2c, 1);
+            write_word(&mut payload, STAGE_DATA + 0x30, 1);
+            write_word(&mut payload, ROOT_LAYOUT, 1);
+            write_word(&mut payload, ROOT_LAYOUT + 8, 2);
+            payload[ROOT_LAYOUT + 16] = if spilled { 16 } else { 0 };
+            payload.extend_from_slice(&endpgm);
+
+            let mut fssm = b"FSSM".to_vec();
+            fssm.extend(0x101_u32.to_le_bytes());
+            fssm.extend((payload.len() as u64).to_le_bytes());
+            fssm.extend(payload);
+            let mut compressed = vec![0u8; zlib_rs::compress_bound(fssm.len())];
+            let (packed, status) = zlib_rs::compress_slice(&mut compressed, &fssm, Default::default());
+            assert_eq!(status, zlib_rs::ReturnCode::Ok);
+
+            const DXIL_PART: usize = 36;
+            const PART_DATA: usize = DXIL_PART + 8;
+            const XDAT: usize = PART_DATA + 24;
+            const NATIVE_BLOB: usize = XDAT + 24;
+
+            let mut container = vec![0u8; NATIVE_BLOB];
+            container[..4].copy_from_slice(b"DXBC");
+            write_word(&mut container, 20, 1);
+            write_word(&mut container, 28, 1);
+            write_word(&mut container, 32, DXIL_PART as u32);
+            container[DXIL_PART..DXIL_PART + 4].copy_from_slice(b"DXIL");
+            write_word(&mut container, PART_DATA, 0x50066);
+            container[PART_DATA + 8..PART_DATA + 12].copy_from_slice(b"DXIL");
+            write_word(&mut container, PART_DATA + 12, 0x106);
+            container[XDAT..XDAT + 4].copy_from_slice(b"XDAT");
+            write_word(&mut container, XDAT + 4, 1);
+            write_word(&mut container, XDAT + 8, 0x24);
+            write_word(&mut container, XDAT + 12, 0x0d);
+            write_word(&mut container, XDAT + 16, (NATIVE_BLOB - PART_DATA) as u32);
+            write_word(&mut container, XDAT + 20, (24 + packed.len()) as u32);
+            container.extend(b"XBCH");
+            container.extend(3_u32.to_le_bytes());
+            container.extend((packed.len() as u64).to_le_bytes());
+            container.extend((fssm.len() as u64).to_le_bytes());
+            container.extend_from_slice(packed);
+
+            let size = container.len().next_multiple_of(4);
+            container.resize(size, 0);
+            write_word(&mut container, 24, size as u32);
+            write_word(&mut container, DXIL_PART + 4, (size - PART_DATA) as u32);
+            write_word(&mut container, PART_DATA + 4, ((size - PART_DATA) / 4) as u32);
+            container
+        };
+        let make_shader = |stage: &'static str, container: Vec<u8>| super::Shader {
+            stage,
+            hash: "0000000000000000".to_owned(),
+            container,
+            builder_spilled: std::sync::OnceLock::new(),
+            translated: std::sync::OnceLock::new(),
+            quad: std::sync::OnceLock::new(),
+        };
+
+        let spilled_bytes = compute_container(true);
+        let spilled = make_shader("compute", spilled_bytes.clone());
+        assert!(spilled.is_builder_spilled());
+        assert_eq!(spilled.builder_spilled.get(), Some(&true));
+        super::cache_builder_spilled(Some(&spilled.builder_spilled), &[]);
+        assert!(spilled.is_builder_spilled());
+
+        let plain = make_shader("compute", compute_container(false));
+        assert!(!plain.is_builder_spilled());
+        assert_eq!(plain.builder_spilled.get(), Some(&false));
+
+        let pixel = make_shader("pixel", spilled_bytes.clone());
+        assert!(!pixel.is_builder_spilled());
+        assert_eq!(pixel.builder_spilled.get(), None);
+
+        let prewarmed = make_shader("compute", Vec::new());
+        let parsed = larp_shader::Container::parse(&spilled_bytes).unwrap();
+        let programs = larp_shader::native_programs(parsed.part(larp_shader::FourCC::DXIL).unwrap().data).unwrap();
+        super::cache_builder_spilled(Some(&prewarmed.builder_spilled), &programs);
+        assert!(prewarmed.is_builder_spilled());
     }
 }
