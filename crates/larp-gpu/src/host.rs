@@ -6931,16 +6931,13 @@ fn hand_back(back: &[Declared]) {
 const INLINE_COPY_MAX_BYTES: u64 = 512 << 10;
 
 /// Whether small non-readback buffer copies in `GRAPHICS` submissions inline
-/// directly on the graphics queue (`LARP_INLINE_SMALL_COPIES`: `0` disables,
-/// `1` forces, unset defaults to enabled on UMA hosts).
+/// directly on the graphics queue (`LARP_INLINE_SMALL_COPIES=1`, UMA hosts
+/// only; off by default). Off until an inlined copy is ordered against later
+/// copies on the copy queue and against the compute queue: a copy-queue copy
+/// to the same range, or a compute submission, can otherwise run before it.
 fn inline_small_copies(host: &Host) -> bool {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_INLINE_SMALL_COPIES").ok().as_deref() {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    });
-    asked.unwrap_or_else(|| host.is_uma())
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_INLINE_SMALL_COPIES").ok().as_deref() == Some("1")) && host.is_uma()
 }
 
 /// `LARP_SWEEP_SETTLE=1`: restores the legacy 5 s full-GPU settle before `sweep()`.
