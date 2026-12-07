@@ -381,17 +381,22 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// [`EVERY`] at debug, and at info, in every build, when the card's use
 /// passes its budget: the moment a report from a small card needs it
 /// (which pool holds the memory), and release builds log at info at most.
+///
+/// Whether the use is over the budget is read from the figures
+/// `crate::cardmem` asks the system for once a frame anyway (no call into
+/// the system here); the system's two counts the line shows are asked only
+/// when it is written.
 pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.system);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
     if !wanted(passed, tracing::enabled!(tracing::Level::DEBUG), now, WRITTEN.load(Ordering::Relaxed)) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
+    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     line(groups, passed);
 }
 
