@@ -3784,11 +3784,20 @@ pub(crate) fn placed_uav_desc_words(resource: &[u32; 14], desc: &[u32; 16]) -> O
             D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32,
         ) => {}
         4 => {
+            let mip_depth = (depth_or_array >> words[2].min(31)).max(1);
             if words[1] == 0 {
                 words[1] = D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32;
-                words[3] = 0;
-                words[4] = (depth_or_array >> words[2].min(31)).max(1);
             } else if words[1] != D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32 {
+                return None;
+            }
+            let first_w = words[3];
+            if first_w >= mip_depth {
+                return None;
+            }
+            let remaining = mip_depth - first_w;
+            if words[4] == 0 || words[4] == u32::MAX {
+                words[4] = remaining;
+            } else if words[4] > remaining {
                 return None;
             }
         }
@@ -5321,6 +5330,59 @@ mod tests {
         zero_addr[10] = 0;
         zero_addr[11] = 0;
         assert!(placed_texture(&View::Placed(true, res2d, zero_addr)).is_none());
+    }
+
+    #[test]
+    fn placed_3d_uav_infers_remaining_wsize_and_rejects_out_of_range_slices() {
+        let mut res3d = [0u32; 14];
+        res3d[0] = 4; // TEXTURE3D
+        res3d[4] = 16;
+        res3d[6] = 16;
+        res3d[7] = (3 << 16) | 8; // 3 mips, depth 8
+        res3d[8] = 10; // R16G16B16A16_FLOAT
+        res3d[9] = 1;
+
+        let mut base = [0u32; 16];
+        base[0] = 10;
+        base[2] = 1; // MipSlice = 1 -> mip_depth = 4
+
+        // ViewDimension == 0 preserves nonzero FirstWSlice and infers mip_depth - FirstWSlice.
+        let mut inferred_nonzero = base;
+        inferred_nonzero[1] = 0;
+        inferred_nonzero[3] = 2; // FirstWSlice
+        inferred_nonzero[4] = 0; // WSize omitted
+        let uav = placed_uav_desc(&res3d, &inferred_nonzero).expect("inferred 3D UAV with FirstWSlice=2");
+        assert_eq!(uav.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        // SAFETY: Texture3D union member matches ViewDimension.
+        let t3d = unsafe { uav.Anonymous.Texture3D };
+        assert_eq!((t3d.MipSlice, t3d.FirstWSlice, t3d.WSize), (1, 2, 2));
+
+        // Explicit TEXTURE3D with WSize == 0 or u32::MAX also infers remaining depth.
+        for &(first_w, w_size, expected_w) in &[(0, 0, 4), (2, 0, 2), (1, u32::MAX, 3)] {
+            let mut explicit = base;
+            explicit[1] = D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32;
+            explicit[3] = first_w;
+            explicit[4] = w_size;
+            let uav = placed_uav_desc(&res3d, &explicit).expect("explicit 3D UAV should infer remaining depth");
+            // SAFETY: Texture3D union member matches ViewDimension.
+            let t3d = unsafe { uav.Anonymous.Texture3D };
+            assert_eq!((t3d.FirstWSlice, t3d.WSize), (first_w, expected_w));
+        }
+
+        // Out-of-range FirstWSlice or FirstWSlice + WSize > mip_depth are rejected for both modes.
+        for dim in [0, D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32] {
+            let mut bad_first = base;
+            bad_first[1] = dim;
+            bad_first[3] = 4; // == mip_depth
+            bad_first[4] = 0;
+            assert!(placed_uav_desc(&res3d, &bad_first).is_none());
+
+            let mut bad_size = base;
+            bad_size[1] = dim;
+            bad_size[3] = 2;
+            bad_size[4] = 3; // 2 + 3 = 5 > mip_depth (4)
+            assert!(placed_uav_desc(&res3d, &bad_size).is_none());
+        }
     }
 
     /// A slot given back and taken again at once keeps what its new taker
