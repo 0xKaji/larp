@@ -989,18 +989,30 @@ mod place_tests {
         assert_eq!(controls_file(Some(&given), &root, &bin, None, None), Some(elsewhere.clone()));
         // A path given that is not there: larp goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
-        assert_eq!(controls_file(Some(&missing), &root, &bin, None, None), Some(root.join("controls.ini")));
-                // The folder of the title's settings.ini comes after them all, as in the
+        assert_eq!(
+            controls_file(Some(&missing), &root, &bin, None, None),
+            Some(root.join("controls.ini"))
+        );
+        // The folder of the title's settings.ini comes after them all, as in the
         // game's loader: a file there is the one taken when no other place has one.
         let data = root.join("user-data").join("7952987A");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("controls.ini"), "e").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None, Some(&data)), Some(root.join("controls.ini")));
+        assert_eq!(
+            controls_file(None, &root, &bin, None, Some(&data)),
+            Some(root.join("controls.ini"))
+        );
         for p in [root.join("controls.ini"), title.join("controls.ini"), bin.join("controls.ini")] {
             std::fs::remove_file(p).unwrap();
         }
-        assert_eq!(controls_file(None, &root, &bin, None, Some(&data)), Some(data.join("controls.ini")));
-        assert_eq!(controls_file(None, &root, &bin, Some(&cwd), Some(&data)), Some(cwd.join("controls.ini")));
+        assert_eq!(
+            controls_file(None, &root, &bin, None, Some(&data)),
+            Some(data.join("controls.ini"))
+        );
+        assert_eq!(
+            controls_file(None, &root, &bin, Some(&cwd), Some(&data)),
+            Some(cwd.join("controls.ini"))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
