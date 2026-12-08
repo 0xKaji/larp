@@ -490,24 +490,53 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
+fn apply_drawn_commit_sample(
+    sample: Option<&SystemCommit>,
+    low: &AtomicBool,
+    warned: &AtomicBool,
+) -> bool {
+    if low.load(Ordering::Relaxed) {
+        return true;
+    }
+    match sample {
+        Some(commit) => {
+            if !drawn_commit_headroom_low(commit.headroom()) {
+                return false;
+            }
+            low.store(true, Ordering::Relaxed);
+            if !warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    used_mib = commit.used >> 20,
+                    limit_mib = commit.limit >> 20,
+                    headroom_mib = commit.headroom() >> 20,
+                    floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                    "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                );
+            }
+            true
+        }
+        None => {
+            low.store(true, Ordering::Relaxed);
+            if !warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                    "pipelines: Windows commit headroom query unavailable; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                );
+            }
+            true
+        }
+    }
+}
+
 fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
-        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                used_mib = commit.used >> 20,
-                limit_mib = commit.limit >> 20,
-                headroom_mib = commit.headroom() >> 20,
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
-            );
-        }
-    }
+    let _ = apply_drawn_commit_sample(
+        SystemCommit::sample().as_ref(),
+        &DRAWN_COMMIT_LOW,
+        &DRAWN_COMMIT_WARNED,
+    );
 }
 
 fn drawn_before(key: &str) -> bool {
@@ -1837,17 +1866,22 @@ fn progress() {
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
-                if let Some(commit) = SystemCommit::sample() {
-                    if keep_graphics_pipelines() {
-                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                        if low && !commit_warning_active {
-                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
-                        }
-                        commit_warning_active = low;
+                let sample = SystemCommit::sample();
+                if keep_drawn_pipelines_enabled() {
+                    let _ = apply_drawn_commit_sample(
+                        sample.as_ref(),
+                        &DRAWN_COMMIT_LOW,
+                        &DRAWN_COMMIT_WARNED,
+                    );
+                }
+                if let Some(commit) = sample
+                    && keep_graphics_pipelines()
+                {
+                    let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                    if low && !commit_warning_active {
+                        commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
-                        refresh_drawn_commit_guard();
-                    }
+                    commit_warning_active = low;
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -3352,6 +3386,41 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn unavailable_commit_sample_fails_closed_for_drawn_retention() {
+        let low = AtomicBool::new(false);
+        let warned = AtomicBool::new(false);
+        let healthy = SystemCommit {
+            used: 8 << 30,
+            limit: (8 << 30) + DRAWN_LOW_COMMIT_HEADROOM_BYTES,
+        };
+        assert!(!apply_drawn_commit_sample(Some(&healthy), &low, &warned));
+        assert!(!low.load(Ordering::Relaxed));
+        assert!(!warned.load(Ordering::Relaxed));
+        assert!(kept_under_commit_guard(true, low.load(Ordering::Relaxed)));
+        assert!(keeps_quad_variant(true, low.load(Ordering::Relaxed)));
+
+        assert!(apply_drawn_commit_sample(None, &low, &warned));
+        assert!(low.load(Ordering::Relaxed));
+        assert!(warned.load(Ordering::Relaxed));
+        assert!(!kept_under_commit_guard(true, low.load(Ordering::Relaxed)));
+        assert!(!keeps_quad_variant(true, low.load(Ordering::Relaxed)));
+
+        let low_headroom_flag = AtomicBool::new(false);
+        let low_headroom_warned = AtomicBool::new(false);
+        let constrained = SystemCommit {
+            used: 8 << 30,
+            limit: (8 << 30) + DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1,
+        };
+        assert!(apply_drawn_commit_sample(
+            Some(&constrained),
+            &low_headroom_flag,
+            &low_headroom_warned,
+        ));
+        assert!(low_headroom_flag.load(Ordering::Relaxed));
+        assert!(low_headroom_warned.load(Ordering::Relaxed));
     }
 
     #[test]
