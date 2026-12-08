@@ -58,13 +58,17 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
+fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let wave32 = super::host_uses_wave32();
+    CODE.iter()
+        .filter(move |r| r.every_host || wave32)
+        .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
-    CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| r.len == len && r.fnv == fnv)
+    code_rules_for_key(code.len(), code_key(code))
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -252,12 +256,8 @@ const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 // that the other programs' translations stay as they are.
 const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
 
-/// Whether the program in `c` is one of [`IDLE_LDS_READS`].
-pub(super) fn idle_lds_reads(c: &Container) -> bool {
-    idle_lds_reads_of(hash(c))
-}
-
-fn idle_lds_reads_of(h: u64) -> bool {
+/// Whether the program with hash `h` is one of [`IDLE_LDS_READS`].
+pub(super) fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
@@ -347,12 +347,8 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
 }
 
-/// The lowering details of the program in `c`.
-pub(super) fn lowering(c: &Container) -> Lowering {
-    lowering_of(hash(c))
-}
-
-fn lowering_of(h: u64) -> Lowering {
+/// The lowering details of the program with hash `h`.
+pub(super) fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -416,12 +412,8 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
-/// Whether the program in `c` is one of [`STRIPPED_GONE`].
-pub(super) fn stripped_gone(c: &Container) -> bool {
-    stripped_gone_of(hash(c))
-}
-
-fn stripped_gone_of(h: u64) -> bool {
+/// Whether the program with hash `h` is one of [`STRIPPED_GONE`].
+pub(super) fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
@@ -431,12 +423,8 @@ pub(super) fn hash(c: &Container) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
-/// The rule for the program in `c`, if it has one.
-pub(super) fn rule(c: &Container) -> Option<Rule> {
-    rule_of(hash(c))
-}
-
-fn rule_of(h: u64) -> Option<Rule> {
+/// The rule for the program with hash `h`, if it has one.
+pub(super) fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -457,24 +445,58 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         return NO_RULES;
     };
     let h = hash(&c);
+    let wave32 = super::host_uses_wave32();
+    let code = CODE
+        .iter()
+        .filter(|r| r.every_host || wave32)
+        .map(|r| r.len)
+        .min()
+        .and_then(|min_len| {
+            c.part(FourCC::DXIL).and_then(|dxil| {
+                crate::native::first_translated_code_key_matching(dxil.data, min_len, |len| {
+                    CODE.iter().any(|r| (r.every_host || wave32) && r.len == len)
+                })
+            })
+        });
+    rules_for_with_code(&c, h, code)
+}
+
+/// Rules digest excluding [`CODE`] (tags 2..=7), computable without touching `XBCH`.
+pub(crate) fn static_rules_for(c: &Container, h: u64) -> [u8; 32] {
+    let mut f = Feed(blake3::Hasher::new());
+    if feed_static_rules(c, h, &mut f) {
+        *f.0.finalize().as_bytes()
+    } else {
+        NO_RULES
+    }
+}
+
+/// Full [`rules_for`] digest using a known `(code.len(), code_key(&code))` for [`CODE`],
+/// performing zero `zlib_rs` decompression.
+pub(crate) fn rules_for_with_code(c: &Container, h: u64, code: Option<(u32, u64)>) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
+    if let Some((len, fnv)) = code {
+        for rule in code_rules_for_key(len as usize, fnv) {
+            let Code { len, fnv, from, to, words, every_host } = rule;
+            f.u64(1);
+            f.usize(*len);
+            f.u64(*fnv);
+            f.usize(*from);
+            f.usize(*to);
+            f.list(words, |f, &w| f.u32(w));
+            f.bool(*every_host);
+            any = true;
+        }
     }
+    any |= feed_static_rules(c, h, &mut f);
+    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+fn feed_static_rules(c: &Container, h: u64, f: &mut Feed) -> bool {
+    let mut any = false;
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);
@@ -534,8 +556,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
-    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+    any |= super::sites::feed(h, f);
+    any
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -618,6 +640,182 @@ mod tests {
                 .map(|h| format!("{h:016x}"))
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+
+    fn test_dxbc_with_xbch(code_bytes: &[u8]) -> Vec<u8> {
+        let write_u32 = |buf: &mut Vec<u8>, at: usize, v: u32| {
+            buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut Vec<u8>, at: usize, v: u64| {
+            buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        const COMPUTE_RECORD: usize = 0x68;
+        const STAGE_DATA: usize = COMPUTE_RECORD + 0x54;
+        const CODE_OFF: usize = STAGE_DATA + 0x34;
+        let mut payload = vec![0u8; CODE_OFF];
+        write_u64(&mut payload, 0, 6);
+        for slot in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48] {
+            write_u64(&mut payload, slot, 0xDEAD_BEEF_DEAD_BEEF);
+        }
+        write_u64(&mut payload, 0x60, COMPUTE_RECORD as u64);
+        write_u64(&mut payload, COMPUTE_RECORD, CODE_OFF as u64);
+        write_u64(&mut payload, COMPUTE_RECORD + 8, code_bytes.len() as u64);
+        write_u32(&mut payload, COMPUTE_RECORD + 0x14, 1 << 5);
+        payload.extend_from_slice(code_bytes);
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend(0x101_u32.to_le_bytes());
+        fssm.extend((payload.len() as u64).to_le_bytes());
+        fssm.extend(payload);
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(fssm.len())];
+        let (packed, status) = zlib_rs::compress_slice(&mut compressed, &fssm, Default::default());
+        assert_eq!(status, zlib_rs::ReturnCode::Ok);
+
+        const DXIL_PART: usize = 36;
+        const PART_DATA: usize = DXIL_PART + 8;
+        const XDAT: usize = PART_DATA + 24;
+        const NATIVE_BLOB: usize = XDAT + 24;
+        let mut container = vec![0u8; NATIVE_BLOB];
+        container[..4].copy_from_slice(b"DXBC");
+        write_u32(&mut container, 20, 1);
+        write_u32(&mut container, 28, 1);
+        write_u32(&mut container, 32, DXIL_PART as u32);
+        container[DXIL_PART..DXIL_PART + 4].copy_from_slice(b"DXIL");
+        write_u32(&mut container, PART_DATA, 0x50066);
+        container[PART_DATA + 8..PART_DATA + 12].copy_from_slice(b"DXIL");
+        write_u32(&mut container, PART_DATA + 12, 0x106);
+        container[XDAT..XDAT + 4].copy_from_slice(b"XDAT");
+        write_u32(&mut container, XDAT + 4, 1);
+        write_u32(&mut container, XDAT + 8, 0x24);
+        write_u32(&mut container, XDAT + 12, 0x0d);
+        write_u32(&mut container, XDAT + 16, (NATIVE_BLOB - PART_DATA) as u32);
+        write_u32(&mut container, XDAT + 20, (24 + packed.len()) as u32);
+        container.extend(b"XBCH");
+        container.extend(3_u32.to_le_bytes());
+        container.extend((packed.len() as u64).to_le_bytes());
+        container.extend((fssm.len() as u64).to_le_bytes());
+        container.extend_from_slice(packed);
+        let size = container.len().next_multiple_of(4);
+        container.resize(size, 0);
+        write_u32(&mut container, 24, size as u32);
+        write_u32(&mut container, DXIL_PART + 4, (size - PART_DATA) as u32);
+        write_u32(&mut container, PART_DATA + 4, ((size - PART_DATA) / 4) as u32);
+        container
+    }
+
+    fn brute_force_rules_for(container: &[u8]) -> [u8; 32] {
+        let Ok(c) = Container::parse(container) else {
+            return NO_RULES;
+        };
+        let h = hash(&c);
+        let program = super::super::translated_program(&c).ok();
+        let code = program
+            .as_ref()
+            .and_then(|p| u32::try_from(p.code.len()).ok().map(|len| (len, code_key(&p.code))));
+        brute_force_rules_for_parts(&c, h, code)
+    }
+
+    fn brute_force_rules_for_parts(c: &Container, h: u64, code: Option<(u32, u64)>) -> [u8; 32] {
+        let mut f = Feed(blake3::Hasher::new());
+        let mut any = false;
+        if let Some((len, fnv)) = code {
+            for rule in CODE
+                .iter()
+                .filter(|r| r.every_host || super::super::host_uses_wave32())
+                .filter(|r| r.len == len as usize && r.fnv == fnv)
+            {
+                let Code { len, fnv, from, to, words, every_host } = rule;
+                f.u64(1);
+                f.usize(*len);
+                f.u64(*fnv);
+                f.usize(*from);
+                f.usize(*to);
+                f.list(words, |f, &w| f.u32(w));
+                f.bool(*every_host);
+                any = true;
+            }
+        }
+        any |= feed_static_rules(c, h, &mut f);
+        if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+    }
+
+    #[test]
+    fn rules_for_prefilter_matches_brute_force_and_skips_small_inflates() {
+        // Non-DXBC and empty/PC containers perform zero inflates.
+        let before = crate::native::inflate_count();
+        assert_eq!(rules_for(b"not dxbc"), NO_RULES);
+        assert_eq!(rules_for(&[]), NO_RULES);
+        assert_eq!(crate::native::inflate_count(), before);
+
+        // Small container (< min CODE length 704): zero inflates and parity with brute force.
+        let small = test_dxbc_with_xbch(&0xBF81_0000u32.to_le_bytes().repeat(16));
+        let before_small = crate::native::inflate_count();
+        let got_small = rules_for(&small);
+        assert_eq!(crate::native::inflate_count(), before_small, "small container must do 0 inflates");
+        assert_eq!(got_small, brute_force_rules_for(&small));
+        assert_eq!(got_small, NO_RULES);
+
+        // Larger containers: length not in CODE (2048) and length in CODE (704, 2880) with non-matching FNV.
+        for len in [704usize, 768, 2048, 2880, 12544] {
+            let bytes = vec![0x00u8; len];
+            let container = test_dxbc_with_xbch(&bytes);
+            assert_eq!(rules_for(&container), brute_force_rules_for(&container), "len={len}");
+        }
+    }
+
+    #[test]
+    fn rules_for_with_code_parity_across_code_and_fallback_hashes() {
+        let dummy = test_dxbc_with_xbch(&[0u8; 64]);
+        let c = Container::parse(&dummy).unwrap();
+
+        for wave32 in [false, true] {
+            let prev = super::super::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            // Test every CODE entry's (len, fnv) plus misses.
+            for entry in CODE {
+                let code = Some((entry.len as u32, entry.fnv));
+                let got = rules_for_with_code(&c, 0x1111_2222_3333_4444, code);
+                let expected = brute_force_rules_for_parts(&c, 0x1111_2222_3333_4444, code);
+                assert_eq!(got, expected, "CODE mismatch wave32={wave32} len={}", entry.len);
+                if CODE
+                    .iter()
+                    .any(|r| r.len == entry.len && r.fnv == entry.fnv && (r.every_host || wave32))
+                {
+                    assert_ne!(got, NO_RULES);
+                } else {
+                    assert_eq!(got, NO_RULES);
+                }
+            }
+            // Test all fallback hash tables (WHOLE, OWN_BARRIERS, IDLE_LDS_READS, STRIPPED_GONE, lowering lists, sites).
+            let fallback_hashes = WHOLE
+                .iter()
+                .map(|e| e.0)
+                .chain(OWN_BARRIERS.iter().map(|e| e.0))
+                .chain(IDLE_LDS_READS.iter().copied())
+                .chain(STRIPPED_GONE.iter().copied())
+                .chain(ALIKE.iter().copied())
+                .chain(HALF_WAVE_LDS.iter().copied())
+                .chain(BATCHED_LANE_READS.iter().copied())
+                .chain(COUNTED_VIEWS.iter().copied())
+                .chain(CHOSEN_SAMPLERS.iter().copied())
+                .chain(ORDERED_VIEWS.iter().copied())
+                .chain(EXCHANGED_ADDS.iter().copied())
+                .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
+                .chain((0..super::super::sites::PROGRAMS).filter_map(super::super::sites::program_hash));
+            for h in fallback_hashes {
+                assert_eq!(
+                    static_rules_for(&c, h),
+                    rules_for_with_code(&c, h, None),
+                    "static vs full mismatch for {h:016x}"
+                );
+                assert_eq!(
+                    rules_for_with_code(&c, h, None),
+                    brute_force_rules_for_parts(&c, h, None),
+                    "fallback parity mismatch for {h:016x}"
+                );
+                assert_ne!(static_rules_for(&c, h), NO_RULES, "listed hash {h:016x} gave NO_RULES");
+            }
+            super::super::lower::TEST_HOST_WAVE32.set(prev);
         }
     }
 }

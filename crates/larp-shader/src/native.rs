@@ -436,7 +436,15 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     Ok(out)
 }
 
-fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
+#[cfg(test)]
+static INFLATE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn inflate_count() -> usize {
+    INFLATE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn xbch_stream(blob: &[u8]) -> Result<(&[u8], usize), ShaderError> {
     if blob.get(0..4) != Some(b"XBCH") {
         return Err(Malformed("native blob lacks XBCH magic"));
     }
@@ -450,61 +458,192 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     }
     let stream =
         bytes(blob, XBCH_HEADER as u64, packed).ok_or(Malformed("XBCH stream out of bounds"))?;
-    let out = inflate_zlib_exact(stream, unpacked as usize)
+    Ok((stream, unpacked as usize))
+}
+
+fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
+    let (stream, unpacked) = xbch_stream(blob)?;
+    let out = inflate_zlib_exact(stream, unpacked)
         .ok_or(Malformed("XBCH stream does not inflate to its stated size"))?;
     Ok(out)
+}
+
+/// Incrementally inflates a zlib stream up to `expected` bytes, allowing callers
+/// to inspect an `FSSM` header and record size before decompressing the full code.
+struct PartialInflate<'a> {
+    source: &'a [u8],
+    expected: usize,
+    state: zlib_rs::Inflate,
+    in_pos: usize,
+    out: Vec<u8>,
+    out_pos: usize,
+    finished: bool,
+}
+
+impl<'a> PartialInflate<'a> {
+    fn new(source: &'a [u8], expected: usize) -> Self {
+        #[cfg(test)]
+        INFLATE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            source,
+            expected,
+            state: zlib_rs::Inflate::new(true, 15),
+            in_pos: 0,
+            out: Vec::new(),
+            out_pos: 0,
+            finished: false,
+        }
+    }
+
+    fn advance_to(&mut self, target: usize) -> Option<()> {
+        let goal = target.min(self.expected);
+        while self.out_pos < goal && !self.finished {
+            if self.out_pos == self.out.len() {
+                let next_len = if goal < self.expected {
+                    goal
+                } else if self.out.is_empty() {
+                    self.expected.min(self.source.len().saturating_mul(4).max(4096))
+                } else {
+                    self.out.len().saturating_mul(2).min(self.expected)
+                };
+                self.out.resize(next_len, 0);
+            }
+            let status = self
+                .state
+                .decompress(
+                    &self.source[self.in_pos..],
+                    &mut self.out[self.out_pos..],
+                    zlib_rs::InflateFlush::NoFlush,
+                )
+                .ok()?;
+            let next_in = self.state.total_in() as usize;
+            let next_out = self.state.total_out() as usize;
+            match status {
+                zlib_rs::Status::StreamEnd => {
+                    self.finished = true;
+                    self.out.truncate(next_out);
+                    self.out_pos = next_out;
+                    return (next_out == self.expected).then_some(());
+                }
+                zlib_rs::Status::Ok if next_in != self.in_pos || next_out != self.out_pos => {
+                    self.in_pos = next_in;
+                    self.out_pos = next_out;
+                }
+                zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
+            }
+        }
+        if self.out_pos == self.expected && !self.finished && goal == self.expected {
+            let mut extra = [0u8; 1];
+            let status = self
+                .state
+                .decompress(
+                    &self.source[self.in_pos..],
+                    &mut extra,
+                    zlib_rs::InflateFlush::NoFlush,
+                )
+                .ok()?;
+            self.finished = true;
+            return (status == zlib_rs::Status::StreamEnd
+                && self.state.total_out() as usize == self.expected)
+                .then_some(());
+        }
+        Some(())
+    }
+
+    fn finish(mut self) -> Option<Vec<u8>> {
+        self.advance_to(self.expected)?;
+        (self.out_pos == self.expected).then_some(self.out)
+    }
 }
 
 /// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
 /// truncated, corrupt, under-filled, or oversized streams without eagerly
 /// allocating the full declared size up front.
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut state = zlib_rs::Inflate::new(true, 15);
-    let mut out = Vec::new();
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
-    loop {
-        if out_pos == expected {
-            let mut extra = [0u8; 1];
-            let status = state
-                .decompress(
-                    &source[in_pos..],
-                    &mut extra,
-                    zlib_rs::InflateFlush::NoFlush,
-                )
-                .ok()?;
-            return (status == zlib_rs::Status::StreamEnd
-                && state.total_out() as usize == expected)
-                .then_some(out);
-        }
-        if out_pos == out.len() {
-            let next_len = if out.is_empty() {
-                expected.min(source.len().saturating_mul(4).max(4096))
-            } else {
-                out.len().saturating_mul(2).min(expected)
-            };
-            out.resize(next_len, 0);
-        }
-        let status = state
-            .decompress(
-                &source[in_pos..],
-                &mut out[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            )
-            .ok()?;
-        let next_in = state.total_in() as usize;
-        let next_out = state.total_out() as usize;
-        match status {
-            zlib_rs::Status::StreamEnd => {
-                out.truncate(next_out);
-                return (next_out == expected).then_some(out);
-            }
-            zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
-                in_pos = next_in;
-                out_pos = next_out;
-            }
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
-        }
+    PartialInflate::new(source, expected).finish()
+}
+
+/// Returns `(code.len(), code_key(&code))` for the first translated stage
+/// (`Vs|Ps|Cs|Ms`) in `part` only if its length matches `has_len`, skipping full
+/// decompression (and any decompression at all when `unpacked < FSSM_HEADER + min_len`)
+/// for non-matching shaders.
+pub(crate) fn first_translated_code_key_matching(
+    part: &[u8],
+    min_len: usize,
+    has_len: impl Fn(usize) -> bool,
+) -> Option<(u32, u64)> {
+    if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
+        return None;
     }
+    let count = u32_at(part, XDAT_OFFSET + 4).ok()? as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return None;
+    }
+    let mut blobs = Vec::new();
+    for i in 0..count {
+        let at = XDAT_OFFSET + 12 + 12 * i;
+        if u32_at(part, at).ok()? != KIND_NATIVE {
+            continue;
+        }
+        let offset = u32_at(part, at + 4).ok()?.into();
+        let size = u32_at(part, at + 8).ok()?.into();
+        let blob = bytes(part, offset, size)?;
+        blobs.push(xbch_stream(blob).ok()?);
+    }
+    if blobs.is_empty() || blobs.iter().all(|&(_, unpacked)| unpacked < FSSM_HEADER + min_len) {
+        return None;
+    }
+    const TRANSLATED_SLOTS: [usize; 4] = [0x28, 0x30, 0x48, 0x60];
+    for (idx, &(stream, unpacked)) in blobs.iter().enumerate() {
+        if unpacked < FSSM_HEADER + 0x68 {
+            return None;
+        }
+        let mut inf = PartialInflate::new(stream, unpacked);
+        inf.advance_to(FSSM_HEADER + 0x68)?;
+        let fssm = &inf.out;
+        if fssm.get(0..4) != Some(b"FSSM")
+            || u32_at(fssm, 4).ok()? != FSSM_VERSION
+            || u64_at(fssm, 8).ok()? != (unpacked - FSSM_HEADER) as u64
+        {
+            return None;
+        }
+        let payload = &fssm[FSSM_HEADER..];
+        if u64_at(payload, 0).ok()? != GRAPHICS_SLOT_COUNT {
+            return None;
+        }
+        let first_slot = TRANSLATED_SLOTS
+            .iter()
+            .filter_map(|&at| u64_at(payload, at).ok().filter(|&s| s != ABSENT))
+            .next();
+        if let Some(start) = first_slot {
+            let record_end = usize::try_from(start).ok()?.checked_add(RECORD_SIZE as usize)?;
+            let need = FSSM_HEADER.checked_add(record_end)?;
+            if need > unpacked {
+                return None;
+            }
+            inf.advance_to(need)?;
+            let code_size = u64_at(&inf.out[FSSM_HEADER + start as usize..], 8).ok()?;
+            let code_len = usize::try_from(code_size).ok()?;
+            if !has_len(code_len) {
+                return None;
+            }
+            let full = inf.finish()?;
+            let progs = programs(&full).ok()?;
+            for &(rest_stream, rest_unpacked) in &blobs[idx + 1..] {
+                let rest = inflate_zlib_exact(rest_stream, rest_unpacked)?;
+                programs(&rest).ok()?;
+            }
+            let prog = progs.into_iter().find(|p| {
+                matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+            })?;
+            return u32::try_from(prog.code.len())
+                .ok()
+                .map(|len| (len, crate::emit::code_key(&prog.code)));
+        }
+        let full = inf.finish()?;
+        programs(&full).ok()?;
+    }
+    None
 }
 
 fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
