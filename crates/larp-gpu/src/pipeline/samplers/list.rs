@@ -35,7 +35,10 @@ pub(super) fn append(samplers: &[Words]) {
             "static samplers: new ones added to the list"
         ),
         Err(e) => {
-            tracing::warn!(error = %e, "static samplers: the list was not written; they are placed anew at every start")
+            tracing::warn!(
+                error = %e,
+                "static samplers: the list was not written; they are placed anew at every start"
+            )
         }
     }
 }
@@ -47,7 +50,10 @@ fn read_list(path: &Path) -> Vec<Words> {
         Ok(bytes) => listed(&String::from_utf8_lossy(&bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
-            tracing::warn!(error = %e, "static samplers: the list was not read; the title's order alone");
+            tracing::warn!(
+                error = %e,
+                "static samplers: the list was not read; the title's order alone"
+            );
             Vec::new()
         }
     }
@@ -168,6 +174,18 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             format!("{}\n{}\n", line(&w(1)), line(&w(2)))
         );
+        // A torn line longer than what replaces it, and one with no line
+        // before it, are cut, not overwritten in part.
+        let long = "ffffffff ".repeat(9) + "fff";
+        std::fs::write(&path, format!("{}\n{long}", line(&w(1)))).unwrap();
+        append_to(&path, "1\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n1\n", line(&w(1)))
+        );
+        std::fs::write(&path, &long).unwrap();
+        append_to(&path, &(line(&w(2)) + "\n")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), line(&w(2)) + "\n");
         // Control: a whole list gets no empty line.
         std::fs::write(&path, line(&w(1)) + "\n").unwrap();
         append_to(&path, &(line(&w(2)) + "\n")).unwrap();

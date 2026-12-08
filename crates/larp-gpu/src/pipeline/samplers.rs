@@ -29,7 +29,8 @@
 //! blob's name ([`places`]): blobs written in another order are not read. A
 //! sampler met later gets a place of this run's own, and so do the names of
 //! its pipelines; under Wine it is added to the list and has its place from
-//! the next start on.
+//! the next start on, unless a listed sampler was refused this start (the
+//! order then ends before that one, and nothing is added after it).
 //!
 //! The layer's own static samplers (`crate::sharpen`, `crate::mvfg`,
 //! `crate::planes`) are made after [`prime`] and never named by place: they
@@ -98,8 +99,8 @@ struct Order {
     method: Method,
     /// The samplers in the places every run gives them ([`every_run`]).
     every_run: Vec<Words>,
-    /// The order as read, refused ones included: what the list already
-    /// holds besides the title's.
+    /// The order as read at the start, the title's samplers and refused
+    /// ones included: a sampler in it is never listed again.
     read: Vec<Words>,
     /// What [`identity`] says.
     identity: Vec<u8>,
@@ -139,40 +140,17 @@ pub(crate) fn prime(device: &ID3D12Device) {
         let Err(e) = made.make(device, w, method) else {
             continue;
         };
-        let (kept, identity) = match refused(method, at) {
-            Refused::Unordered => {
-                tracing::warn!(
-                    error = %e,
-                    sampler = ?w,
-                    "static samplers: one of the title's was refused, the order is not kept this run"
-                );
-                return;
-            }
-            Refused::Prefix => {
-                tracing::warn!(
-                    error = %e,
-                    sampler = ?w,
-                    "static samplers: a listed one was refused, the order ends before it this run"
-                );
-                let kept = every_run[..at].to_vec();
-                let identity = identity_of(&kept);
-                (kept, identity)
-            }
-            Refused::RunOwn => {
-                tracing::warn!(
-                    error = %e,
-                    sampler = ?w,
-                    "static samplers: one was refused, pipelines with any are not kept"
-                );
-                (Vec::new(), b"this run's places".to_vec())
-            }
+        let refused = refused(method, at);
+        tracing::warn!(error = %e, sampler = ?w, "static samplers: {}", refused.said());
+        let Some(kept) = kept(refused, &every_run, at) else {
+            return;
         };
-        made.samplers.clone_from(&kept);
+        made.samplers.clone_from(&kept.every_run);
         let _ = ORDER.set(Order {
             method,
-            every_run: kept,
+            every_run: kept.every_run,
             read: every_run,
-            identity,
+            identity: kept.identity,
             made: Mutex::new(made),
         });
         return;
@@ -210,6 +188,17 @@ enum Refused {
     RunOwn,
 }
 
+impl Refused {
+    /// The log line's words for it.
+    fn said(self) -> &'static str {
+        match self {
+            Refused::Unordered => "one of the title's was refused, the order is not kept this run",
+            Refused::Prefix => "a listed one was refused, the order ends before it this run",
+            Refused::RunOwn => "one was refused, pipelines with any are not kept",
+        }
+    }
+}
+
 /// What [`prime`] keeps when `method` was refused the order's sampler at
 /// `at`.
 fn refused(method: Method, at: usize) -> Refused {
@@ -217,6 +206,31 @@ fn refused(method: Method, at: usize) -> Refused {
         Method::RootSignature => Refused::RunOwn,
         Method::Pipeline if at < TITLE.len() => Refused::Unordered,
         Method::Pipeline => Refused::Prefix,
+    }
+}
+
+/// The order [`prime`] keeps after a refusal.
+#[derive(Debug, PartialEq, Eq)]
+struct Kept {
+    /// The samplers in the places every run gives them.
+    every_run: Vec<Words>,
+    /// What [`identity`] says.
+    identity: Vec<u8>,
+}
+
+/// What is kept of `every_run` when its sampler at `at` was `refused`:
+/// `None` for no order.
+fn kept(refused: Refused, every_run: &[Words], at: usize) -> Option<Kept> {
+    match refused {
+        Refused::Unordered => None,
+        Refused::Prefix => Some(Kept {
+            every_run: every_run[..at].to_vec(),
+            identity: identity_of(&every_run[..at]),
+        }),
+        Refused::RunOwn => Some(Kept {
+            every_run: Vec::new(),
+            identity: b"this run's places".to_vec(),
+        }),
     }
 }
 
@@ -281,29 +295,40 @@ pub(crate) fn places(device: &ID3D12Device, stages: &[&[StaticSampler]]) -> Plac
         .map(|s| s.iter().map(words).collect())
         .collect();
     // Held while the met ones are made and listed: a sampler's index in
-    // `made` is the place the driver gives it, and the list has one writer.
+    // `made` is the place the driver gives it, and the list has one writer
+    // in this process.
     let mut made = order.made.lock().unwrap_or_else(|e| e.into_inner());
     let named = name_places(&order.every_run, &mut made.samplers, &stages, run());
     let mut accepted = Vec::new();
     for w in &named.met {
-        match order.method {
-            Method::RootSignature => tracing::warn!(
-                sampler = ?w,
-                "static samplers: one not in the list, its pipelines are compiled at every start"
-            ),
-            Method::Pipeline => tracing::warn!(
-                sampler = ?w,
-                "static samplers: one not in the list, added to it; its pipelines are kept from \
-                 the next start on"
-            ),
-        }
         match made.make(device, w, order.method) {
             Ok(()) => accepted.push(*w),
-            Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
+            Err(e) => tracing::warn!(error = %e, sampler = ?w, "static samplers: refused"),
         }
     }
-    let unlisted = unlisted(&accepted, &order.read);
-    if order.method == Method::Pipeline && !unlisted.is_empty() {
+    // A list whose order ends at a refused sampler would never give a
+    // sampler added after it a place.
+    let listing = order.method == Method::Pipeline && order.every_run.len() == order.read.len();
+    let unlisted = if listing {
+        unlisted(&accepted, &order.read)
+    } else {
+        Vec::new()
+    };
+    for w in &named.met {
+        if unlisted.contains(w) {
+            tracing::warn!(
+                sampler = ?w,
+                "static samplers: one not in the list, added to it; its pipelines keep their \
+                 names from the next start on"
+            );
+        } else {
+            tracing::warn!(
+                sampler = ?w,
+                "static samplers: one not in the order, its pipelines are compiled at every start"
+            );
+        }
+    }
+    if !unlisted.is_empty() {
         list::append(&unlisted);
     }
     if named.run_own {
@@ -378,8 +403,9 @@ pub(crate) fn take_run_own() -> bool {
 
 /// What [`places`] puts in this run's names, for the identity of the
 /// pipelines' warm manifest (`super::manifest`): nothing where the order does
-/// not matter, [`every_run`]'s places when [`prime`] made it whole
-/// ([`identity_of`]), or this run's own places when it refused one.
+/// not matter, the order's places when [`prime`] made it whole or up to a
+/// refused listed sampler ([`identity_of`]), or this run's own places when
+/// it refused one on native Windows.
 pub(crate) fn identity() -> &'static [u8] {
     ORDER.get().map_or(b"unordered", |o| &o.identity)
 }
@@ -508,11 +534,19 @@ fn sampling_code(compare: bool) -> Option<&'static [u8]> {
         (&SAMPLE, SAMPLE_SOURCE)
     };
     cell.get_or_init(|| {
-        crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .inspect_err(|e| {
-                tracing::warn!(error = %e, compare, "static samplers: the pipelines' shader did not compile")
-            })
-            .ok()
+        crate::host::compile(
+            source,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .inspect_err(|e| {
+            tracing::warn!(
+                error = %e,
+                compare,
+                "static samplers: the pipelines' shader did not compile"
+            )
+        })
+        .ok()
     })
     .as_deref()
 }
@@ -712,21 +746,37 @@ mod tests {
     }
 
     /// Under Wine a refused title sampler drops the order; a refused listed
-    /// one ends it there, and the title's places stay every run's.
+    /// one ends it there, and the title's places stay every run's. On
+    /// native Windows no place is every run's after a refusal.
     #[test]
-    fn after_a_wine_refusal_the_titles_places_are_kept_past_a_listed_one() {
+    fn a_refusal_keeps_the_order_before_a_listed_sampler_only() {
+        let read = every_run(&[other(1), other(2), other(3)]);
         assert_eq!(refused(Method::Pipeline, 0), Refused::Unordered);
         assert_eq!(
             refused(Method::Pipeline, TITLE.len() - 1),
             Refused::Unordered
         );
-        assert_eq!(refused(Method::Pipeline, TITLE.len()), Refused::Prefix);
-        let read = every_run(&[other(1), other(2)]);
-        let kept = &read[..TITLE.len()];
-        let named = name_places(kept, &mut kept.to_vec(), &[vec![TITLE[4], other(2)]], RUN);
+        assert_eq!(kept(Refused::Unordered, &read, 3), None);
+        let at = TITLE.len() + 1;
+        assert_eq!(refused(Method::Pipeline, at), Refused::Prefix);
+        let prefix = kept(Refused::Prefix, &read, at).expect("an order");
+        assert_eq!(prefix.every_run, [&TITLE[..], &[other(1)]].concat());
+        assert_eq!(prefix.identity, identity_of(&prefix.every_run));
+        assert_ne!(prefix.identity, identity_of(&read));
+        let named = name_places(
+            &prefix.every_run,
+            &mut prefix.every_run.clone(),
+            &[vec![TITLE[4], other(1), other(2)]],
+            RUN,
+        );
         let place = TITLE.len() as u32;
-        assert_eq!(named.bytes, expected(&[(4, false), (place, true)]));
-        assert_eq!(identity_of(kept), b"title places");
+        assert_eq!(
+            named.bytes,
+            expected(&[(4, false), (place, false), (place + 1, true)])
+        );
+        let run_own = kept(Refused::RunOwn, &read, 3).expect("an order");
+        assert!(run_own.every_run.is_empty());
+        assert_eq!(run_own.identity, b"this run's places");
     }
 
     /// Only a sampler the driver took that the list and the title lack is
