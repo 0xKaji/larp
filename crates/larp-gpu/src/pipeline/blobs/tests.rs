@@ -739,3 +739,72 @@ fn failed_send_transitions_last_queued_write_and_wakes_end_promptly() {
             .contains_key(PSO)
     );
 }
+
+#[test]
+#[ignore = "isolated release benchmark; run alone with --release --ignored --nocapture"]
+fn benchmark_parallel_blob_drain() {
+    const COUNT: usize = 1024;
+    const BLOB_BYTES: usize = 32 * 1024;
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let entries_dir = store.entries.as_ref().unwrap().clone();
+    let entries: Vec<(String, Arc<[u8]>)> = (0..COUNT)
+        .map(|i| {
+            let bucket = (i & 0xff) as u8;
+            let name = format!(
+                "{bucket:02x}{:030x}",
+                (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            );
+            let mut payload = vec![0u8; BLOB_BYTES];
+            for (j, b) in payload.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31).wrapping_add(j)) & 0xff) as u8;
+            }
+            (name, Arc::from(payload))
+        })
+        .collect();
+
+    let began = Instant::now();
+    for (name, blob) in &entries {
+        keep(&store, name, Arc::clone(blob), false);
+    }
+    let enqueue = began.elapsed();
+    end();
+    let deadline = Instant::now() + HANG_GUARD;
+    while queued_writes() > 0 || !store.pending.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "blob drain benchmark timed out with {} queued",
+            queued_writes()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let total = began.elapsed();
+
+    for (name, blob) in &entries {
+        let path = path_of(&entries_dir, name);
+        let expected = [header(blob).as_slice(), blob.as_ref()].concat();
+        assert_eq!(fs::read(&path).unwrap(), expected);
+    }
+    for bucket_entry in fs::read_dir(&entries_dir).unwrap() {
+        let bucket = bucket_entry.unwrap().path();
+        if bucket.is_dir() {
+            for file in fs::read_dir(&bucket).unwrap() {
+                let p = file.unwrap().path();
+                assert_ne!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("tmp"),
+                    "leftover temp file in bucket: {p:?}"
+                );
+            }
+        }
+    }
+
+    println!(
+        "blob_drain count={COUNT} blob_bytes={BLOB_BYTES} total_bytes={} enqueue_ms={:.3} total_ms={:.3} drain_ms={:.3} queue_peak={}",
+        COUNT * BLOB_BYTES,
+        enqueue.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1000.0,
+        (total.saturating_sub(enqueue)).as_secs_f64() * 1000.0,
+        queue_peak(),
+    );
+}
