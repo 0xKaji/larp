@@ -866,38 +866,25 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     })
 }
 
-/// How far a trigger has to travel to read as fully pressed while the pad
-/// holds a resistance effect on it: 95%.
+/// How far a DualSense trigger has to travel to read as fully pressed: 95%.
 ///
-/// The Xbox build's input checks were written for pads whose triggers never
-/// push back, and some of them ask for a press of very nearly 1.0. Under the
-/// PS5 build's resistance, which larp adds, a DualSense trigger can stop a
-/// few percent short of its end: one player's L2 peaked at 243-249 under a
-/// title's resistance yet read 255 without it, and the title's hold-both
-/// prompt never completed.
+/// The Xbox build's input checks ask for a press of very nearly 1.0 in
+/// places, and a DualSense trigger often stops a few percent short of its
+/// end: from wear or unit to unit, and further under the PS5 build's
+/// resistance, which larp adds. One player's L2 read 0.97-0.98 on a normal
+/// full press in any program (1.0 only when forced), peaked at 243-249 of
+/// 255 under a title's resistance, and neither the title's hold-both prompt
+/// nor its workout reps (no resistance) counted.
 #[cfg(any(windows, test))]
-const FULL_UNDER_RESISTANCE: f32 = 0.95;
+const FULL_PRESS: f32 = 0.95;
 
-/// Whether an effect the pad was sent resists the pull (Feedback `0x21`,
-/// which the title's feedback, multi-feedback and slope kinds encode to, and
-/// Weapon `0x25`). Vibration and the release do not hold the trigger back.
+/// Rescales both triggers so that [`FULL_PRESS`] of their travel reads as
+/// 1.0, keeping the pull proportional below it.
 #[cfg(any(windows, test))]
-fn resists(effect: &Trigger) -> bool {
-    matches!(effect[0], 0x21 | 0x25)
-}
-
-/// Rescales each trigger the pad holds a resistance effect on so that
-/// [`FULL_UNDER_RESISTANCE`] of its travel reads as 1.0, keeping the pull
-/// proportional below it. Triggers without resistance are left as they are.
-#[cfg(any(windows, test))]
-fn full_press_under_resistance(state: &mut PadState, sent: &Triggers) {
-    let stretch = |value: f32| (value / FULL_UNDER_RESISTANCE).min(1.0);
-    if resists(&sent.left) {
-        state.left_trigger = stretch(state.left_trigger);
-    }
-    if resists(&sent.right) {
-        state.right_trigger = stretch(state.right_trigger);
-    }
+fn full_press_short_of_end(state: &mut PadState) {
+    let stretch = |value: f32| (value / FULL_PRESS).min(1.0);
+    state.left_trigger = stretch(state.left_trigger);
+    state.right_trigger = stretch(state.right_trigger);
 }
 
 /// The Bluetooth address in a pairing feature report (0x09, the address at
@@ -1226,9 +1213,9 @@ mod host {
 
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, full_press_under_resistance, lightbar,
-        mac, parse, raw_clicks, release_report, resolve_trigger_transition,
-        rumble_report_with_lightbar, serial_mac, sync_active_hooks, triggers,
+        clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
+        parse, raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar,
+        serial_mac, sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1870,7 +1857,7 @@ mod host {
             } else {
                 parse(kind, report, bluetooth).map(|mut state| {
                     if kind == Sony::DualSense {
-                        full_press_under_resistance(&mut state, &sent_triggers);
+                        full_press_short_of_end(&mut state);
                     }
                     if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
                         let packets =
@@ -2083,76 +2070,35 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    /// Under a resistance effect a trigger that stops a few percent short of
-    /// its end reads as fully pressed, the pull stays proportional below that,
-    /// and a trigger without resistance (vibration, release, none) is left as
-    /// it reads.
+    /// A trigger that stops a few percent short of its end reads as fully
+    /// pressed, and the pull stays proportional below that.
     #[test]
-    fn a_trigger_under_resistance_reads_full_a_little_before_its_end() {
+    fn a_trigger_reads_full_a_little_before_its_end() {
         use super::super::PadState;
-        use super::{Triggers, effect_off, full_press_under_resistance};
-        let mut feedback = [0u8; 11];
-        feedback[..7].copy_from_slice(&[0x21, 0xFF, 0x03, 0xFF, 0xFF, 0xFF, 0x3F]);
-        let mut weapon = [0u8; 11];
-        weapon[..4].copy_from_slice(&[0x25, 0x44, 0x00, 0x07]);
-        let mut vibration = [0u8; 11];
-        vibration[0] = 0x26;
-        vibration[9] = 40;
-        let read = |left: u8, right: u8, sent: Triggers| {
+        use super::full_press_short_of_end;
+        let read = |left: u8, right: u8| {
             let mut state = PadState {
                 left_trigger: f32::from(left) / 255.0,
                 right_trigger: f32::from(right) / 255.0,
                 ..PadState::default()
             };
-            full_press_under_resistance(&mut state, &sent);
+            full_press_short_of_end(&mut state);
             (state.left_trigger, state.right_trigger)
         };
 
-        // The held L2 that stalled the title's prompt (243-249 of 255).
-        let both = Triggers {
-            left: feedback,
-            right: feedback,
-        };
-        assert_eq!(read(243, 255, both), (1.0, 1.0));
-        assert_eq!(read(249, 243, both), (1.0, 1.0));
+        // The L2 that stalled the title's prompts (243-249 of 255), and the
+        // trigger's own end.
+        assert_eq!(read(243, 255), (1.0, 1.0));
+        assert_eq!(read(249, 243), (1.0, 1.0));
         // Proportional below the full point, and at rest stays at rest.
-        let (short, rest) = read(242, 0, both);
+        let (short, rest) = read(242, 0);
         assert!(
             short < 1.0 && (short - 242.0 / 255.0 / 0.95).abs() < 1e-6,
             "{short}"
         );
-        let (half, _) = read(121, 0, both);
-        assert!((half - 121.0 / 255.0 / 0.95).abs() < 1e-6, "{half}");
         assert_eq!(rest, 0.0);
-        // Weapon resists too; each trigger follows its own effect.
-        let weapon_left = Triggers {
-            left: weapon,
-            right: [0; 11],
-        };
-        let (left, right) = read(243, 243, weapon_left);
-        assert_eq!(left, 1.0);
-        assert!((right - 243.0 / 255.0).abs() < 1e-6);
-        // No resistance: untouched.
-        for sent in [
-            Triggers::default(),
-            Triggers {
-                left: vibration,
-                right: vibration,
-            },
-            Triggers {
-                left: effect_off(),
-                right: effect_off(),
-            },
-            // The reader's state before its first report goes out.
-            Triggers {
-                left: [0xFF; 11],
-                right: [0xFF; 11],
-            },
-        ] {
-            let (left, right) = read(243, 200, sent);
-            assert!((left - 243.0 / 255.0).abs() < 1e-6);
-            assert!((right - 200.0 / 255.0).abs() < 1e-6);
-        }
+        let (half, _) = read(121, 0);
+        assert!((half - 121.0 / 255.0 / 0.95).abs() < 1e-6, "{half}");
     }
 
     /// An effect the title keeps on one trigger leaves the other trigger
