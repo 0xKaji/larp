@@ -355,15 +355,14 @@ unsafe fn call_stub_in(
     old: &[u8],
     stub: &[u8],
 ) -> Result<(), DetourError> {
-    let len = old.len();
-    if !(5..=MAX_DISPLACED).contains(&len) {
-        return Err(DetourError::Length(len));
+    if !(5..=MAX_DISPLACED).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
     }
     if stub.is_empty() || stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
     }
     // SAFETY: mapped code, by contract.
-    if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != old {
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
         return Err(DetourError::OtherCode(target));
     }
     let mut pages = pages_pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -381,30 +380,22 @@ unsafe fn call_stub_in(
     let (page, used) = pages[index];
     let at = page + used;
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
-    let mut new = [0x90u8; MAX_DISPLACED];
+    let mut new = vec![0x90u8; old.len()];
     new[0] = 0xE8;
     new[1..5].copy_from_slice(&to.to_le_bytes());
-    // SAFETY: `target` is mapped code by contract (made writable for the call
-    // and restored), and `page` is our allocated stub page.
+    // SAFETY: our page, executable whenever code in it can run.
     unsafe {
-        let mut target_old = 0u32;
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut target_old) == 0 {
-            return Err(DetourError::Protect(target));
-        }
-        let mut page_old = 0u32;
-        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut page_old) == 0 {
-            VirtualProtect(target as *const _, len, target_old, &mut target_old);
+        let mut was = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
             return Err(DetourError::Protect(page));
         }
         std::ptr::copy_nonoverlapping(stub.as_ptr(), at as *mut u8, stub.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut page_old);
+        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
         FlushInstructionCache(GetCurrentProcess(), at as *const _, stub.len());
-
-        pages[index].1 = used + SLOT;
-        std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len);
-        VirtualProtect(target as *const _, len, target_old, &mut target_old);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }?;
+    pages[index].1 = used + SLOT;
     Ok(())
 }
 
