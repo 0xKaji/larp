@@ -107,11 +107,12 @@ Right after the counter reaches 100%, the title lands on its idle screen, which 
 1. Close the game. Find the source profile containing **both** `saves\` and `storage\`. If either folder is missing, stop before moving anything at the destination. Keep the source intact. Common source locations include
    - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
    - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
+   - If an earlier copy created `7952987A\7952987A\saves\`, the inner `7952987A\` is a separate profile. Choose it as the source only if it contains the saves you want and both folders are present.
 2. Locate the destination profile using the launcher you normally use.
    - With the packaged Windows `series-s.cmd` or `series-x.cmd`, open `data\7952987A\` in the `Larp\` folder containing that launcher. If the launcher prints a `log:` path ending in `logs\play.log`, the folder containing `logs` is the package root.
    - With a custom launcher, run `larp.exe config` in its environment and open `7952987A\` under the reported `data_dir`.
 3. If both paths name the same profile, stop here. If the destination already contains `saves\` or `storage\`, move those destination folders to a new backup folder outside both profiles. Leave the destination’s other files in place.
-4. Create the destination `7952987A\` folder if needed. Copy the source `saves\` and `storage\` folders directly into it. If you see `7952987A\7952987A\saves\`, check that the destination folders are backed up as in step 3, then move the inner `saves\` and `storage\` up one level. Wait for both copies to finish without errors before starting the game. If either copy fails, keep the game closed and move the partial copies aside before retrying or restoring the backup.
+4. Create the destination `7952987A\` folder if needed. Once neither destination folder exists, copy `saves\` and `storage\` from the chosen source directly into the destination. For a nested source, this copies both folders up one level and leaves the originals intact. Wait for both copies to finish without errors before starting the game. If either copy fails, keep the game closed and move the partial copies aside before retrying or restoring the backup.
 
 A folder merge can leave two versions of the same save slot together. LARP opens the highest complete numbered version and can remove older versions, including the one just copied. To restore the backup, close the game, move the imported folders aside, and return the backed-up folders to the destination profile.
 
