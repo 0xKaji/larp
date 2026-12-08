@@ -1477,7 +1477,10 @@ mod tests {
 
         let cs_resolve = std::fs::read_to_string(dir.join("c4183d3cbee28e8e.compute.hlsl"))
             .expect("read c4183d3cbee28e8e.compute.hlsl");
-        let (before_has_obj, after_has_obj) = cs_resolve
+        let (_, resolve_main) = cs_resolve
+            .split_once("void main(")
+            .expect("main present in c4183d3c");
+        let (before_has_obj, after_has_obj) = resolve_main
             .split_once("if (has_obj) {")
             .expect("has_obj block present in c4183d3c");
         assert!(!before_has_obj.contains("triangle_indices("));
