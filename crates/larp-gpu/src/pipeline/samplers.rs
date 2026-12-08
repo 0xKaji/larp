@@ -104,6 +104,8 @@ struct Order {
     read: Vec<Words>,
     /// What [`identity`] says.
     identity: Vec<u8>,
+    /// Whether newly met samplers are added to the list ([`Kept`]).
+    listing: bool,
     made: Mutex<Made>,
 }
 
@@ -140,34 +142,33 @@ pub(crate) fn prime(device: &ID3D12Device) {
         let Err(e) = made.make(device, w, method) else {
             continue;
         };
-        let refused = refused(method, at);
-        tracing::warn!(error = %e, sampler = ?w, "static samplers: {}", refused.said());
-        let Some(kept) = kept(refused, &every_run, at) else {
+        let why = refused(method, at);
+        tracing::warn!(error = %e, sampler = ?w, "static samplers: {}", why.said());
+        let Some(order) = kept(why, &every_run, at) else {
             return;
         };
-        made.samplers.clone_from(&kept.every_run);
-        let _ = ORDER.set(Order {
-            method,
-            every_run: kept.every_run,
-            read: every_run,
-            identity: kept.identity,
-            made: Mutex::new(made),
-        });
+        set_order(method, order, every_run, made);
         return;
     }
-    made.samplers.clone_from(&every_run);
     tracing::info!(
         samplers = every_run.len(),
         ?method,
         ms = began.elapsed().as_millis() as u64,
         "static samplers: made first, in a fixed order"
     );
-    let identity = identity_of(&every_run);
+    set_order(method, whole(method, &every_run), every_run, made);
+}
+
+/// Sets this run's [`Order`]: `kept` of the order `read`, with `made` the
+/// objects the driver was given its samplers in.
+fn set_order(method: Method, kept: Kept, read: Vec<Words>, mut made: Made) {
+    made.samplers.clone_from(&kept.every_run);
     let _ = ORDER.set(Order {
         method,
-        every_run: every_run.clone(),
-        read: every_run,
-        identity,
+        every_run: kept.every_run,
+        read,
+        identity: kept.identity,
+        listing: kept.listing,
         made: Mutex::new(made),
     });
 }
@@ -216,6 +217,19 @@ struct Kept {
     every_run: Vec<Words>,
     /// What [`identity`] says.
     identity: Vec<u8>,
+    /// Whether newly met samplers are added to the list: under Wine with
+    /// the order whole. Behind a refused listed sampler one added would
+    /// never get a place.
+    listing: bool,
+}
+
+/// What [`prime`] keeps when the driver took `every_run` whole.
+fn whole(method: Method, every_run: &[Words]) -> Kept {
+    Kept {
+        every_run: every_run.to_vec(),
+        identity: identity_of(every_run),
+        listing: method == Method::Pipeline,
+    }
 }
 
 /// What is kept of `every_run` when its sampler at `at` was `refused`:
@@ -226,10 +240,12 @@ fn kept(refused: Refused, every_run: &[Words], at: usize) -> Option<Kept> {
         Refused::Prefix => Some(Kept {
             every_run: every_run[..at].to_vec(),
             identity: identity_of(&every_run[..at]),
+            listing: false,
         }),
         Refused::RunOwn => Some(Kept {
             every_run: Vec::new(),
             identity: b"this run's places".to_vec(),
+            listing: false,
         }),
     }
 }
@@ -306,10 +322,7 @@ pub(crate) fn places(device: &ID3D12Device, stages: &[&[StaticSampler]]) -> Plac
             Err(e) => tracing::warn!(error = %e, sampler = ?w, "static samplers: refused"),
         }
     }
-    // A list whose order ends at a refused sampler would never give a
-    // sampler added after it a place.
-    let listing = order.method == Method::Pipeline && order.every_run.len() == order.read.len();
-    let unlisted = if listing {
+    let unlisted = if order.listing {
         unlisted(&accepted, &order.read)
     } else {
         Vec::new()
@@ -763,6 +776,7 @@ mod tests {
         assert_eq!(prefix.every_run, [&TITLE[..], &[other(1)]].concat());
         assert_eq!(prefix.identity, identity_of(&prefix.every_run));
         assert_ne!(prefix.identity, identity_of(&read));
+        assert!(!prefix.listing, "nothing listed behind a refused one");
         let named = name_places(
             &prefix.every_run,
             &mut prefix.every_run.clone(),
@@ -777,6 +791,19 @@ mod tests {
         let run_own = kept(Refused::RunOwn, &read, 3).expect("an order");
         assert!(run_own.every_run.is_empty());
         assert_eq!(run_own.identity, b"this run's places");
+        assert!(!run_own.listing);
+    }
+
+    /// A whole order is kept as it is; only under Wine are new samplers
+    /// listed.
+    #[test]
+    fn a_whole_order_lists_new_samplers_under_wine_only() {
+        let read = every_run(&[other(1)]);
+        let wine = whole(Method::Pipeline, &read);
+        assert_eq!(wine.every_run, read);
+        assert_eq!(wine.identity, identity_of(&read));
+        assert!(wine.listing);
+        assert!(!whole(Method::RootSignature, &TITLE).listing);
     }
 
     /// Only a sampler the driver took that the list and the title lack is
