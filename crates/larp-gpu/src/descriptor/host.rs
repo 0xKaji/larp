@@ -5229,7 +5229,7 @@ mod tests {
     /// debug layer on: the fault this guards against.) The host is made with
     /// the debug layer on, in this test's own process.
     #[test]
-    #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools)"]
     fn a_sampler_record_in_a_heap_of_views_makes_no_sampler() {
         // The last step has the layer remove this process's device on
         // purpose, which every later hardware test of the binary then shares
