@@ -26,7 +26,7 @@
 //! What is kept, and what is guaranteed:
 //! - A region is what `VirtualQuery` answered: `[BaseAddress, BaseAddress +
 //!   RegionSize)`, its protection and its type. Only committed, readable
-//!   regions are kept, for [`TTL_MS`] (200 ms), at most [`MOST_REGIONS`],
+//!   regions are kept, for [`TTL_MS`] (5 s), at most [`MOST_REGIONS`],
 //!   shared by every thread.
 //! - A copy starts only on a range that was committed, of the right
 //!   protection and inside one region when it was checked, never a guard
@@ -55,8 +55,13 @@ use windows_sys::Win32::System::Memory::{
     PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
 };
 
-/// How long a region stays kept, in ms.
-pub const TTL_MS: u64 = 200;
+/// How long a region stays kept, in ms. At 200 ms the input hooks asked the
+/// kernel again ~440-860 times every 5 s in play (~32 regions, each
+/// `VirtualQuery` 1-2 ms on the title's threads): periodic 80-120 ms frames.
+/// A region freed since makes a watched copy fault and fail, as before; what
+/// lives at an address was never checked (see the module docs), so the
+/// longer keep weakens no guarantee listed there.
+pub const TTL_MS: u64 = 5_000;
 /// Regions kept at most.
 pub const MOST_REGIONS: usize = 64;
 
