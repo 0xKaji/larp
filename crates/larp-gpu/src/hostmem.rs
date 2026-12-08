@@ -406,7 +406,7 @@ pub(crate) fn second() {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    let passed = PASS_UNSAID.swap(false, Ordering::Relaxed);
+    let passed = take_pass(over, &PASS_UNSAID);
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     line(groups, over, passed);
 }
@@ -419,6 +419,15 @@ pub(crate) fn second() {
 fn wanted(over: bool, debug: bool, now: u64, written: u64) -> bool {
     let due = written == 0 || now >= written + EVERY.as_millis() as u64;
     (over || debug) && due
+}
+
+/// Whether the line written now says the use passed the budget: a pass
+/// not said yet (`unsaid`), while the use is still over it. Any line
+/// clears the pass: one that use went back under before a line was due
+/// is not said on a line under the budget, and a new pass sets it again.
+fn take_pass(over: bool, unsaid: &AtomicBool) -> bool {
+    let pending = unsaid.swap(false, Ordering::Relaxed);
+    over && pending
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
@@ -541,7 +550,8 @@ fn continued(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVERY, MOST, continued, wanted};
+    use super::{EVERY, MOST, continued, take_pass, wanted};
+    use std::sync::atomic::AtomicBool;
 
     const E: u64 = EVERY.as_millis() as u64;
 
@@ -583,6 +593,23 @@ mod tests {
             }
         }
         assert_eq!(lines, [10_000, 10_000 + E, 10_000 + 2 * E, 10_000 + 3 * E]);
+    }
+
+    #[test]
+    fn a_pass_the_use_went_back_under_from_is_not_said_under_the_budget() {
+        // Over at 10 s inside the window (no line due), under again by the
+        // next debug line: that line is under the budget and says no pass.
+        let unsaid = AtomicBool::new(true);
+        assert!(!take_pass(false, &unsaid));
+        // Nor does a later line over the budget without a new pass.
+        assert!(!take_pass(true, &unsaid));
+    }
+
+    #[test]
+    fn the_first_line_over_the_budget_after_a_pass_says_it_once() {
+        let unsaid = AtomicBool::new(true);
+        assert!(take_pass(true, &unsaid));
+        assert!(!take_pass(true, &unsaid));
     }
 
     #[test]
