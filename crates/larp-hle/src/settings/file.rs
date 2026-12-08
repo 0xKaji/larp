@@ -16,25 +16,37 @@ pub(super) struct Entry<'a> {
     pub(super) value: &'a str,
 }
 
-/// Where the inline comment in a `key = value` line's value (the text after
-/// `=`) starts: the first `;` or `#` that opens the value or follows a space
-/// or tab. One inside a word stays part of the value, so a folder such as
-/// `D:\C# games\cache` or `E:\a;b` is read whole; `x ; note` and `x #note`
-/// are still `x` and a comment.
-fn comment_start(value: &str) -> Option<usize> {
-    let mut after_space = true;
-    for (i, c) in value.char_indices() {
-        if after_space && (c == ';' || c == '#') {
-            return Some(i);
-        }
-        after_space = c == ' ' || c == '\t';
+/// A `key = value` line's value (the text after `=`) split into the value
+/// and where its inline comment starts, if it has one.
+///
+/// As before, a `;` or `#` anywhere in a plain value starts a comment
+/// (`x;note`, `x ; note`). A value in double quotes is read up to the closing
+/// quote, so it can hold either: `"D:\My #1 games\cache" ; mine` is the
+/// folder and a comment. A value with no closing quote is read the plain
+/// way. The menu's save writes quotes itself when a value needs them
+/// ([`written`]).
+fn split_value(value: &str) -> (&str, Option<usize>) {
+    let start = value.len() - value.trim_start().len();
+    if let Some(rest) = value[start..].strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        let after = start + 1 + end + 1;
+        let comment = value[after..].find([';', '#']).map(|at| after + at);
+        return (&rest[..end], comment);
     }
-    None
+    let comment = value.find([';', '#']);
+    (value[..comment.unwrap_or(value.len())].trim(), comment)
 }
 
-/// A `key = value` line's value with its inline comment left out.
-fn without_comment(value: &str) -> &str {
-    &value[..comment_start(value).unwrap_or(value.len())]
+/// `value` as the menu's save writes it: in double quotes when, written
+/// plain, it would not read back as itself (a `;` or `#` in it, spaces at
+/// either end, or a leading quote).
+fn written(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.contains([';', '#']) || value.trim() != value || value.starts_with('"') {
+        format!("\"{value}\"").into()
+    } else {
+        value.into()
+    }
 }
 
 /// A line's key and value, if it is a `key = value` line.
@@ -44,14 +56,14 @@ fn entry(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (key, value) = t.split_once('=')?;
-    Some((key.trim(), without_comment(value).trim()))
+    Some((key.trim(), split_value(value).0))
 }
 
 /// A `key = value` line's inline comment, from its `;` or `#` on (what
 /// [`entry`] leaves out of the value), trailing spaces left out.
 fn inline_comment(line: &str) -> Option<&str> {
     let (_, value) = line.split_once('=')?;
-    let at = comment_start(value)?;
+    let at = split_value(value).1?;
     Some(value[at..].trim_end())
 }
 
@@ -106,7 +118,7 @@ impl File {
     /// at the end of the file. The replaced line's inline comment stays
     /// after the new value.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
-        let line = format!("{key} = {value}");
+        let line = format!("{key} = {}", written(value));
         if let Some(i) = self
             .lines
             .iter()
@@ -287,24 +299,53 @@ mod tests {
     }
 
     #[test]
-    fn a_hash_or_semicolon_inside_a_folder_is_part_of_the_value() {
-        let file = File::parse(
-            "[untested]\npipeline_cache_dir = D:\\C# games\\cache\nother = E:\\a;b ; mine\nnote = x #boost\nempty = ; nothing\n",
-        );
+    fn a_plain_value_ends_at_its_first_semicolon_or_hash_as_before() {
+        let file = File::parse("[picture]\na = x;note\nb = x#note\nc = x ; note\nd = ; nothing\ne = D:\\C# games\n");
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(
-            entries,
-            [("pipeline_cache_dir", "D:\\C# games\\cache"), ("other", "E:\\a;b"), ("note", "x"), ("empty", "")]
-        );
+        assert_eq!(entries, [("a", "x"), ("b", "x"), ("c", "x"), ("d", ""), ("e", "D:\\C")]);
     }
 
     #[test]
-    fn a_folder_with_a_hash_saved_from_the_menu_reads_back_whole() {
-        let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
-        file.set("pipeline_cache_dir", "D:\\C# games\\cache", Page::Untested);
-        assert_eq!(file.text(), "[untested]\npipeline_cache_dir = D:\\C# games\\cache ; moved\n");
+    fn a_quoted_value_keeps_its_semicolons_and_hashes() {
+        let file = File::parse(concat!(
+            "[untested]\n",
+            "a = \"D:\\My #1 games\\cache\" ; mine\n",
+            "b = \"E:\\a ; b\"#note\n",
+            "c = \"D:\\C# games\"\n",
+            "d = \" padded \"\n",
+            "e = \"no end ; cut\n",
+        ));
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("pipeline_cache_dir", "D:\\C# games\\cache")]);
+        assert_eq!(
+            entries,
+            [
+                ("a", "D:\\My #1 games\\cache"),
+                ("b", "E:\\a ; b"),
+                ("c", "D:\\C# games"),
+                ("d", " padded "),
+                ("e", "\"no end"),
+            ]
+        );
+        let comments: Vec<Option<&str>> = file.lines.iter().skip(1).map(|l| inline_comment(l)).collect();
+        assert_eq!(comments, [Some("; mine"), Some("#note"), None, None, Some("; cut")]);
+    }
+
+    #[test]
+    fn a_folder_saved_from_the_menu_reads_back_whole() {
+        for folder in ["D:\\My #1 games\\cache", "D:\\My ; archive\\cache", "D:\\C# games", "E:\\a;b"] {
+            let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
+            file.set("pipeline_cache_dir", folder, Page::Untested);
+            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
+            let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+            assert_eq!(entries, [("pipeline_cache_dir", folder)], "{folder}");
+            // Saved again, the comment is still found after the quotes.
+            file.set("pipeline_cache_dir", folder, Page::Untested);
+            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
+        }
+        // A value that needs no quotes is written plain, as before.
+        let mut file = File::parse("[untested]\npipeline_cache_dir = \"D:\\x #1\"\n");
+        file.set("pipeline_cache_dir", "D:\\larp cache", Page::Untested);
+        assert_eq!(file.text(), "[untested]\npipeline_cache_dir = D:\\larp cache\n");
     }
 
     #[test]
