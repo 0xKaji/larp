@@ -5,7 +5,7 @@
 //! A list may also hold the title's samplers, which [`super::every_run`]
 //! passes over; lines that are not a sampler are skipped.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::Words;
@@ -54,26 +54,33 @@ fn read_list(path: &Path) -> Vec<Words> {
 }
 
 /// The samplers of the list's `text`, in its order; lines that are not a
-/// sampler (a torn last line) are passed over.
+/// sampler, and a last line without its end (cut short by a run killed
+/// while it wrote, so possibly another sampler's prefix), are passed over.
 fn listed(text: &str) -> Vec<Words> {
-    text.lines().filter_map(parse).collect()
+    text.split_inclusive('\n')
+        .filter(|l| l.ends_with('\n'))
+        .filter_map(parse)
+        .collect()
 }
 
-/// Appends `text` to the file at `path`, on a line of its own.
+/// Appends `text` to the file at `path`, in place of a last line without
+/// its end: [`listed`] never reads that one, and the next sampler must not
+/// be glued to it.
 fn append_to(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // A list cut short in the middle of a line (a run killed while it wrote)
-    // must not glue the next sampler to it.
-    let torn = std::fs::read(path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n'));
     let mut file = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
         .open(path)?;
-    if torn {
-        file.write_all(b"\n")?;
-    }
+    let mut old = Vec::new();
+    file.read_to_end(&mut old)?;
+    let whole = old.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    file.set_len(whole as u64)?;
+    file.seek(SeekFrom::Start(whole as u64))?;
     file.write_all(text.as_bytes())
 }
 
@@ -134,19 +141,27 @@ mod tests {
         let path = scratch("bytes");
         std::fs::write(
             &path,
-            [line(&w(1)).as_bytes(), b"\n\xff\n", line(&w(2)).as_bytes()].concat(),
+            [line(&w(1)).as_bytes(), b"\n\xff\n", line(&w(2)).as_bytes(), b"\n"].concat(),
         )
         .unwrap();
         assert_eq!(read_list(&path), [w(1), w(2)]);
         assert!(read_list(&path.with_extension("missing")).is_empty());
     }
 
+    /// A last line cut short inside its last word still has ten words: it
+    /// is no sampler, and an append replaces it.
     #[test]
-    fn an_append_after_a_torn_line_starts_a_line_of_its_own() {
+    fn a_torn_last_line_is_not_read_and_an_append_replaces_it() {
         let path = scratch("torn");
-        std::fs::write(&path, format!("{}\n15 3 3", line(&w(1)))).unwrap();
+        let torn = format!("{}\n15 3 3 3 0 1 1 0 0 4140", line(&w(1)));
+        std::fs::write(&path, &torn).unwrap();
+        assert_eq!(read_list(&path), [w(1)]);
         append_to(&path, &(line(&w(2)) + "\n")).unwrap();
         assert_eq!(read_list(&path), [w(1), w(2)]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n{}\n", line(&w(1)), line(&w(2)))
+        );
         // Control: a whole list gets no empty line.
         std::fs::write(&path, line(&w(1)) + "\n").unwrap();
         append_to(&path, &(line(&w(2)) + "\n")).unwrap();
