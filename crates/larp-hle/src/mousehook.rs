@@ -220,6 +220,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // In `Auto` mode, pause direct 1:1 mouse look for 300 ms while recent pad
+    // activity above the 0.25 deadzone is registered so mouse and stick never fight.
     if !mouse::mouse_captured()
         || !mouse::mnk_enabled()
         || !crate::modules::gameinput::maps_keys_active()

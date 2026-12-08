@@ -284,6 +284,9 @@ fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
+/// Whether keyboard/mouse mapping is currently active (always `true` in `Mnk`,
+/// paused for 300 ms after gamepad activity above the 0.25 deadzone in `Auto`,
+/// and restricted to the pre-first-press keyboard stand-in in `Pad`).
 pub(crate) fn maps_keys_active() -> bool {
     maps_keys()
 }
