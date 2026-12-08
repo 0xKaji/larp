@@ -74,7 +74,7 @@ These steps apply when the unhandled exception in `crashes.log` names `amdxc64.d
 
 Look for an unhandled exception at `larp-image-b99f876b74d4a77f.dll+0x56edab` reading `0xe`. The RX 6600 and RX 9070 XT reports share the next two title frames, `+0x258e252` and `+0x1def3d3`. On the RX 9070 XT, the startup pipeline queue had already drained. [RX 6600 report](https://github.com/larpcity/larp/issues/1618) · [RX 9070 XT logs](https://github.com/larpcity/larp/issues/2559#issuecomment-7488571634)
 
-On `v1.2.3-amd.2`, the startup message ending in `(LARP_COMPILER_GUARD=0: not)` means the guard setting is on. It handles near-null access violations in `amdxc64.dll` while a pipeline worker is compiling. For a matching title-image read, attach the output of `bin\larp.exe zip-logs` to the existing report with the build commit and the point at which the crash occurred. The cause is still under investigation.
+On `v1.2.3-amd.2`, the startup message ending in `(LARP_COMPILER_GUARD=0: not)` means the guard setting is on. It handles near-null access violations in `amdxc64.dll` while a pipeline worker is compiling. For a matching title-image read, attach the output of `bin\larp.exe zip-logs` to [tracking issue #2801](https://github.com/larpcity/larp/issues/2801) with the build commit and the point at which the crash occurred. The cause is still under investigation.
 
 ---
 
