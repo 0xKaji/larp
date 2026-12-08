@@ -16,6 +16,27 @@ pub(super) struct Entry<'a> {
     pub(super) value: &'a str,
 }
 
+/// Where the inline comment in a `key = value` line's value (the text after
+/// `=`) starts: the first `;` or `#` that opens the value or follows a space
+/// or tab. One inside a word stays part of the value, so a folder such as
+/// `D:\C# games\cache` or `E:\a;b` is read whole; `x ; note` and `x #note`
+/// are still `x` and a comment.
+fn comment_start(value: &str) -> Option<usize> {
+    let mut after_space = true;
+    for (i, c) in value.char_indices() {
+        if after_space && (c == ';' || c == '#') {
+            return Some(i);
+        }
+        after_space = c == ' ' || c == '\t';
+    }
+    None
+}
+
+/// A `key = value` line's value with its inline comment left out.
+fn without_comment(value: &str) -> &str {
+    &value[..comment_start(value).unwrap_or(value.len())]
+}
+
 /// A line's key and value, if it is a `key = value` line.
 fn entry(line: &str) -> Option<(&str, &str)> {
     let t = line.trim();
@@ -23,15 +44,14 @@ fn entry(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (key, value) = t.split_once('=')?;
-    let value = value.split([';', '#']).next().unwrap_or("");
-    Some((key.trim(), value.trim()))
+    Some((key.trim(), without_comment(value).trim()))
 }
 
 /// A `key = value` line's inline comment, from its `;` or `#` on (what
 /// [`entry`] leaves out of the value), trailing spaces left out.
 fn inline_comment(line: &str) -> Option<&str> {
     let (_, value) = line.split_once('=')?;
-    let at = value.find([';', '#'])?;
+    let at = comment_start(value)?;
     Some(value[at..].trim_end())
 }
 
@@ -264,6 +284,27 @@ mod tests {
             file.text(),
             "[untested]\ntexture_distance_buildings = 1 ; mine\nobject_detail_distance = 2\n"
         );
+    }
+
+    #[test]
+    fn a_hash_or_semicolon_inside_a_folder_is_part_of_the_value() {
+        let file = File::parse(
+            "[untested]\npipeline_cache_dir = D:\\C# games\\cache\nother = E:\\a;b ; mine\nnote = x #boost\nempty = ; nothing\n",
+        );
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(
+            entries,
+            [("pipeline_cache_dir", "D:\\C# games\\cache"), ("other", "E:\\a;b"), ("note", "x"), ("empty", "")]
+        );
+    }
+
+    #[test]
+    fn a_folder_with_a_hash_saved_from_the_menu_reads_back_whole() {
+        let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
+        file.set("pipeline_cache_dir", "D:\\C# games\\cache", Page::Untested);
+        assert_eq!(file.text(), "[untested]\npipeline_cache_dir = D:\\C# games\\cache ; moved\n");
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("pipeline_cache_dir", "D:\\C# games\\cache")]);
     }
 
     #[test]
