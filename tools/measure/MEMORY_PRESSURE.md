@@ -12,9 +12,9 @@ python tools\measure\sample_memory.py --pid $gamePid --duration-sec 300 `
 
 The sampler writes a CSV and a sibling `town.memory.summary.json`. The CSV
 contains process working set/private bytes/private working set/page-fault
-count, system physical availability and commit usage/headroom, plus optional PDH rates
-for hard-page
-input, page reads, disk read throughput and disk read latency. These PDH
+count, system physical availability and commit usage/headroom, plus optional
+PDH rates for hard-page input, page reads, disk read throughput and disk read
+latency. These PDH
 counters are system-wide, not attributed to the process or specifically to
 the pagefile volume. Optional PDH counters remain `null` when Windows does
 not expose them; they are never reported as zero. The first rate sample is
