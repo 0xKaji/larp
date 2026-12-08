@@ -316,7 +316,11 @@ pub(crate) fn places(device: &ID3D12Device, stages: &[&[StaticSampler]]) -> Plac
 /// the title at the start: a refused one is never listed, so that a later
 /// start does not stop its order at it.
 fn unlisted(accepted: &[Words], read: &[Words]) -> Vec<Words> {
-    accepted.iter().filter(|w| !read.contains(w)).copied().collect()
+    accepted
+        .iter()
+        .filter(|w| !read.contains(w))
+        .copied()
+        .collect()
 }
 
 /// What [`name_places`] gives.
@@ -575,7 +579,8 @@ fn pipeline_with(
         let mut blob: Option<ID3DBlob> = None;
         D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pipeline_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
@@ -711,7 +716,10 @@ mod tests {
     #[test]
     fn after_a_wine_refusal_the_titles_places_are_kept_past_a_listed_one() {
         assert_eq!(refused(Method::Pipeline, 0), Refused::Unordered);
-        assert_eq!(refused(Method::Pipeline, TITLE.len() - 1), Refused::Unordered);
+        assert_eq!(
+            refused(Method::Pipeline, TITLE.len() - 1),
+            Refused::Unordered
+        );
         assert_eq!(refused(Method::Pipeline, TITLE.len()), Refused::Prefix);
         let read = every_run(&[other(1), other(2)]);
         let kept = &read[..TITLE.len()];
@@ -726,7 +734,10 @@ mod tests {
     #[test]
     fn only_new_samplers_are_listed() {
         let read = every_run(&[other(1)]);
-        assert_eq!(unlisted(&[other(2), other(1), TITLE[0], other(3)], &read), [other(2), other(3)]);
+        assert_eq!(
+            unlisted(&[other(2), other(1), TITLE[0], other(3)], &read),
+            [other(2), other(3)]
+        );
         assert!(unlisted(&[], &read).is_empty());
     }
 

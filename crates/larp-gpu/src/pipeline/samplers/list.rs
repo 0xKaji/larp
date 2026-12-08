@@ -141,7 +141,13 @@ mod tests {
         let path = scratch("bytes");
         std::fs::write(
             &path,
-            [line(&w(1)).as_bytes(), b"\n\xff\n", line(&w(2)).as_bytes(), b"\n"].concat(),
+            [
+                line(&w(1)).as_bytes(),
+                b"\n\xff\n",
+                line(&w(2)).as_bytes(),
+                b"\n",
+            ]
+            .concat(),
         )
         .unwrap();
         assert_eq!(read_list(&path), [w(1), w(2)]);
