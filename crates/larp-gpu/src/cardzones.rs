@@ -1435,3 +1435,75 @@ mod owner_landed_tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod bench_support {
+    use super::*;
+
+    pub(crate) struct BenchLayer(Layer);
+
+    pub(crate) fn make_bench_layer(mark_bytes: usize) -> BenchLayer {
+        let zones = OnList::default();
+        let count = mark_bytes / std::mem::size_of::<Mark>();
+        {
+            let mut m = zones.marks();
+            m.marks.reserve_exact(count);
+            m.marks.resize_with(count, || Mark {
+                scope: None,
+                name: Cow::Borrowed("bench"),
+            });
+        }
+        BenchLayer(Layer {
+            list: 0,
+            zones,
+            queue: 0,
+            ahead: false,
+            at: None,
+            sent: Sending::default(),
+        })
+    }
+
+    pub(crate) struct BenchSpareBounded(SpareLayers);
+
+    impl BenchSpareBounded {
+        pub(crate) const fn new() -> Self {
+            Self(SpareLayers::new())
+        }
+
+        pub(crate) fn return_layers(&mut self, layers: Vec<BenchLayer>) {
+            let raw: Vec<Layer> = layers.into_iter().map(|l| l.0).collect();
+            for layer in &raw {
+                layer.zones.clear_marks();
+            }
+            let excess = self.0.extend(raw);
+            drop(excess);
+        }
+
+        pub(crate) fn stats(&self) -> (usize, usize) {
+            (self.0.layers.len(), self.0.bytes)
+        }
+    }
+
+    pub(crate) struct BenchSpareUnbounded(Vec<Layer>);
+
+    impl BenchSpareUnbounded {
+        pub(crate) const fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        pub(crate) fn return_layers(&mut self, layers: Vec<BenchLayer>) {
+            let raw: Vec<Layer> = layers.into_iter().map(|l| l.0).collect();
+            for layer in &raw {
+                layer.zones.clear_marks();
+            }
+            self.0.extend(raw);
+        }
+
+        pub(crate) fn stats(&self) -> (usize, usize) {
+            (
+                self.0.len(),
+                self.0.iter().map(layer_retained_bytes).sum(),
+            )
+        }
+    }
+}

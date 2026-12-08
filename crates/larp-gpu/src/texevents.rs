@@ -5094,3 +5094,112 @@ pub mod mips {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod burst_bench_support {
+    use super::*;
+
+    thread_local! {
+        static BASE_READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn bench_with_runs<R>(
+        src: &[u8],
+        bounded: bool,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> R {
+        if bounded {
+            return with_runs(
+                src.as_ptr() as u64,
+                src.len(),
+                &[(0, src.len() as u64)],
+                Reader::Thread,
+                f,
+            )
+            .0;
+        }
+        BASE_READ.with(|read| {
+            let mut read = read.borrow_mut();
+            let size = src.len();
+            if read.len() < size {
+                read.resize(size, 0);
+            }
+            let bytes = &mut read[..size];
+            let _ = crate::host::read_title(src.as_ptr(), bytes);
+            f(bytes)
+        })
+    }
+
+    pub(crate) fn bench_read_cap(bounded: bool) -> usize {
+        if bounded {
+            READ.with(|r| r.borrow().capacity())
+        } else {
+            BASE_READ.with(|r| r.borrow().capacity())
+        }
+    }
+
+    pub(crate) struct BenchObjects(BenchObjectsInner);
+
+    enum BenchObjectsInner {
+        Bounded(Objects),
+        Unbounded {
+            filled: BTreeMap<u64, Filled>,
+            last_set: crate::host::FastMap<usize, u32>,
+        },
+    }
+
+    impl BenchObjects {
+        pub(crate) fn new(bounded: bool) -> Self {
+            Self(if bounded {
+                BenchObjectsInner::Bounded(Objects::default())
+            } else {
+                BenchObjectsInner::Unbounded {
+                    filled: BTreeMap::new(),
+                    last_set: crate::host::FastMap::default(),
+                }
+            })
+        }
+
+        pub(crate) fn populate_and_release(&mut self, total: usize, release_count: usize) {
+            const BASE_ADDR: u64 = 0x1_0000_0000;
+            const STRIDE: u64 = 0x10_000;
+            for p in 0..total {
+                let addr = BASE_ADDR + (p as u64) * STRIDE;
+                let filled = Filled {
+                    runs: vec![(0, 4096); 64],
+                    size: 4096,
+                    frame: p as u64,
+                    ..Default::default()
+                };
+                match &mut self.0 {
+                    BenchObjectsInner::Bounded(o) => {
+                        o.filled.insert(addr, filled);
+                        let _ = o.record_video_set(
+                            p,
+                            (p & 3) as u32,
+                            p as u64,
+                            [addr, addr + 0x1000],
+                        );
+                    }
+                    BenchObjectsInner::Unbounded { filled: f, last_set } => {
+                        f.insert(addr, filled);
+                        let _ = last_set.insert(p, (p & 3) as u32);
+                    }
+                }
+            }
+            if let BenchObjectsInner::Bounded(o) = &mut self.0 {
+                let end = BASE_ADDR + (release_count as u64) * STRIDE;
+                o.forget_range(BASE_ADDR, end);
+            }
+        }
+
+        pub(crate) fn counts(&self) -> (usize, usize) {
+            match &self.0 {
+                BenchObjectsInner::Bounded(o) => (o.filled.len(), o.last_set.len()),
+                BenchObjectsInner::Unbounded { filled, last_set } => {
+                    (filled.len(), last_set.len())
+                }
+            }
+        }
+    }
+}

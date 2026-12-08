@@ -949,3 +949,47 @@ mod scratch_tests {
         assert!(big.capacity() <= MAX_RETAINED_SCRATCH);
     }
 }
+
+#[cfg(test)]
+pub(crate) fn bench_title_hash(buf: &[u8], bounded: bool) -> Option<[u8; 32]> {
+    if bounded {
+        let rb = Readback {
+            start: buf.as_ptr() as usize,
+            len: buf.len(),
+            #[cfg(feature = "diagnostics")]
+            coherent: true,
+            alive: Mutex::new(true),
+            #[cfg(feature = "diagnostics")]
+            copy: Mutex::new(Weak::new()),
+            buffers: Mutex::default(),
+            in_air: Mutex::default(),
+            landed_sent: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+            hash: Mutex::new(None),
+            #[cfg(feature = "diagnostics")]
+            landings: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            reads: [const { AtomicU64::new(0) }; FOUND],
+            #[cfg(feature = "diagnostics")]
+            cpu_writes: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            verify: Mutex::new(None),
+            #[cfg(feature = "diagnostics")]
+            verified: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            checked: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            said: AtomicBool::new(false),
+        };
+        return title_hash(&rb);
+    }
+    thread_local! {
+        static BASE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BASE_SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        s.resize(buf.len(), 0);
+        crate::host::read_title(buf.as_ptr(), &mut s).then(|| *blake3::hash(&s).as_bytes())
+    })
+}
