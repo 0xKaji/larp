@@ -2570,12 +2570,8 @@ pub(crate) struct ForStreamline {
     pub vectors: ID3D12Resource,
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
-    /// Whether the camera came from the title's viewport record (else a
-    /// projection of the dispatch's planes and field of view, the camera's
-    /// motion left to the motion vectors, as Darner does).
-    pub camera: bool,
-    view: View,
-    earlier: View,
+    projection: StreamlineProjection,
+    clip_views: Option<(View, View)>,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     reset: bool,
@@ -2585,9 +2581,18 @@ pub(crate) struct ForStreamline {
     pub keep: Box<dyn std::any::Any + Send>,
 }
 
-/// The view of the last frame given to Streamline, and whether it was the
-/// title's camera.
-static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
+struct StreamlineProjection {
+    to_clip: [[f32; 4]; 4],
+    from_clip: [[f32; 4]; 4],
+    near: f32,
+    far: f32,
+    fov: f32,
+    aspect: f32,
+}
+
+/// Streamline's remembered previous view when opt-in clip matrices are enabled
+/// (`LARP_SLFG_CLIP_MATRICES=1`).
+static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 
 /// Clears Streamline's remembered previous view and any pending/submitted
 /// frame inputs when Streamline is active (`crate::slfg::live()`).
@@ -2696,19 +2701,16 @@ pub(crate) fn seed_inputs_for_test() -> TestInputsGuard {
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    *held(&SL_EARLIER) = Some((
-        View {
-            to_world: identity,
-            from_world: identity,
-            to_clip: identity,
-            from_clip: identity,
-            near: 0.1,
-            far: 1000.0,
-            fov: 1.0,
-            aspect: 16.0 / 9.0,
-        },
-        false,
-    ));
+    *held(&SL_EARLIER) = Some(View {
+        to_world: identity,
+        from_world: identity,
+        to_clip: identity,
+        from_clip: identity,
+        near: 0.1,
+        far: 1000.0,
+        fov: 1.0,
+        aspect: 16.0 / 9.0,
+    });
     TestInputsGuard { _lock: lock }
 }
 
@@ -2723,71 +2725,129 @@ pub(crate) fn input_counts_for_test() -> (usize, bool, bool, bool, bool) {
     )
 }
 
-impl View {
-    /// No camera record: the camera at the origin looking down its negative
-    /// third axis, with the dispatch's planes, field of view and the render
-    /// size's aspect.
-    fn projection_only(inputs: &Inputs) -> Option<View> {
-        let (near, far) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let fov = f64::from(inputs.fov);
-        let aspect = f64::from(inputs.render[0].max(1)) / f64::from(inputs.render[1].max(1));
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1) {
+impl StreamlineProjection {
+    fn new(planes: [f32; 2], fov: f32, render: [u32; 2], depth_inverted: bool) -> Option<Self> {
+        const FAR_LIMIT: f32 = 1e30;
+        // The title can list the two planes in reverse order. Keep the
+        // far-plane constant finite when the projection extends to infinity.
+        let near = planes[0].min(planes[1]);
+        let far = planes[0].max(planes[1]);
+        if planes.iter().any(|plane| plane.is_nan())
+            || !(0.0 < near && near < far.min(FAR_LIMIT) && 0.01 < fov && fov < 3.1)
+            || render.contains(&0)
+        {
             return None;
         }
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
-            (near / (far - near), near * far / (far - near))
-        } else {
-            (far / (near - far), near * far / (near - far))
+        // Left-handed perspective in Streamline's row-vector layout.
+        // Keep intermediate calculations in f64 for close or large planes.
+        let aspect = f64::from(render[0]) / f64::from(render[1]);
+        let y = 1.0 / (f64::from(fov) * 0.5).tan();
+        let x = y / aspect;
+        let (n, f) = (f64::from(near), f64::from(far));
+        let (a, b) = match (far >= FAR_LIMIT, depth_inverted) {
+            (false, false) => (f / (f - n), -n * f / (f - n)),
+            (false, true) => (-n / (f - n), n * f / (f - n)),
+            (true, false) => (1.0, -n),
+            (true, true) => (0.0, n),
         };
-        let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
-        let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
-        Some(View {
-            to_world: identity,
-            from_world: identity,
-            to_clip,
-            from_clip,
-            near: near as f32,
-            far: far as f32,
-            fov: fov as f32,
-            aspect: aspect as f32,
-        })
+        let to_clip = single(&[[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]]);
+        let from_clip = single(&[[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]]);
+        if !to_clip.iter().chain(&from_clip).flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(Self { to_clip, from_clip, near, far: far.min(FAR_LIMIT), fov, aspect: aspect as f32 })
     }
 }
 
+#[cfg(test)]
+#[test]
+fn streamline_projection_maps_depth_and_inverts_clip_space() {
+    let near = 0.2;
+    for far in [900.0, f32::INFINITY, f32::MAX] {
+        for inverted in [false, true] {
+            let planes = if inverted { [far, near] } else { [near, far] };
+            let projection = StreamlineProjection::new(planes, 1.0, [2560, 1080], inverted).unwrap();
+            let m = projection.to_clip;
+            let depth = |z: f32| m[2][2] + m[3][2] / z;
+            let near_depth = if inverted { 1.0 } else { 0.0 };
+            assert!((depth(near) - near_depth).abs() < 1e-6);
+            assert!((depth(far) - (1.0 - near_depth)).abs() < 1e-6);
+            assert!((m[1][1] / m[0][0] - 2560.0 / 1080.0).abs() < 1e-6);
+            assert!(projection.far.is_finite());
+
+            let to_double = |m: [[f32; 4]; 4]| m.map(|row| row.map(f64::from));
+            let round_trip = mul(&to_double(m), &to_double(projection.from_clip));
+            for (i, row) in round_trip.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
+                    assert!((value - f64::from(i == j)).abs() < 1e-6);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_projection_rejects_invalid_inputs() {
+    for planes in [[f32::NAN, 20.0], [1.0, f32::NAN], [1.0, 1.0], [0.0, 20.0], [f32::INFINITY; 2]] {
+        assert!(StreamlineProjection::new(planes, 1.0, [1280, 720], true).is_none());
+    }
+    assert!(StreamlineProjection::new([1.0, 20.0], f32::INFINITY, [1280, 720], true).is_none());
+    assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
+}
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
-/// Streamline's frame generation; `None` without one or without a usable
-/// camera.
-pub(crate) fn for_streamline() -> Option<ForStreamline> {
+/// Streamline's frame generation. Consume the frame even with generation off.
+pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     let Some(inputs) = held(&SUBMITTED).take() else {
         *held(&SL_EARLIER) = None;
         return None;
     };
-    let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
-    let camera = recorded.is_some();
-    let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
-        NO_CAMERA.fetch_add(1, Relaxed);
+    if !enabled {
         *held(&SL_EARLIER) = None;
         return None;
+    }
+    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
+        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+            *held(&SL_EARLIER) = None;
+            return None;
+        }
+    }
+    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
+        *held(&SL_EARLIER) = None;
+        return None;
+    }
+    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
+        *held(&SL_EARLIER) = None;
+        NO_CAMERA.fetch_add(1, Relaxed);
+        return None;
     };
-    let mut earlier_slot = held(&SL_EARLIER);
-    // A change between the title's camera and none starts anew.
-    let earlier = earlier_slot.filter(|(_, was)| *was == camera).map(|(v, _)| v);
-    *earlier_slot = Some((view, camera));
-    drop(earlier_slot);
+    let clip_views = if use_clip_matrices() {
+        let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+        let mut earlier_slot = held(&SL_EARLIER);
+        if let Some(view) = recorded {
+            let earlier = if inputs.reset { view } else { earlier_slot.unwrap_or(view) };
+            *earlier_slot = Some(view);
+            Some((view, earlier))
+        } else {
+            *earlier_slot = None;
+            None
+        }
+    } else {
+        *held(&SL_EARLIER) = None;
+        None
+    };
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
         vectors: inputs.copies.vectors.clone(),
         render: inputs.render,
         vectors_size: inputs.vectors_size,
-        camera,
-        view,
-        earlier: earlier.unwrap_or(view),
+        projection,
+        clip_views,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || earlier.is_none(),
+        reset: inputs.reset,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -2795,9 +2855,8 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
 }
 
 struct StreamlineFrameMeta<'a> {
-    view: &'a View,
-    earlier: &'a View,
-    render: [u32; 2],
+    projection: &'a StreamlineProjection,
+    clip_views: Option<(&'a View, &'a View)>,
     vectors_size: [u32; 2],
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
@@ -2826,8 +2885,6 @@ fn streamline_constants(meta: &StreamlineFrameMeta<'_>, clip_matrices: bool) -> 
     use crate::slfg::abi;
     let scale = |v: f32| if v.is_finite() && v != 0.0 { v } else { 1.0 };
     let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let (near, far) = (meta.view.near, meta.view.far);
-    let fov = meta.view.fov;
     let (
         to_clip,
         from_clip,
@@ -2837,53 +2894,40 @@ fn streamline_constants(meta: &StreamlineFrameMeta<'_>, clip_matrices: bool) -> 
         camera_up,
         camera_right,
         camera_fwd,
+        near,
+        far,
+        fov,
         aspect,
-    ) = if clip_matrices {
-        let [right, up, forward, at] = meta.view.axes();
+    ) = if clip_matrices && let Some((view, earlier)) = meta.clip_views {
+        let [right, up, forward, at] = view.axes();
         (
-            single(&meta.view.to_clip),
-            single(&meta.view.from_clip),
-            single(&meta.view.clip_to_clip_of(meta.earlier)),
-            single(&meta.earlier.clip_to_clip_of(meta.view)),
+            single(&view.to_clip),
+            single(&view.from_clip),
+            single(&view.clip_to_clip_of(earlier)),
+            single(&earlier.clip_to_clip_of(view)),
             at,
             up,
             right,
             forward,
-            meta.view.aspect,
+            view.near,
+            view.far,
+            view.fov,
+            view.aspect,
         )
     } else {
-        // A left-handed projection in Streamline's layout (row vectors, rows
-        // as stored): depth 0 at the near plane and 1 at the far one, or
-        // reversed; a far plane past 1e30 is at infinity. The aspect is the
-        // render size's, as Darner's.
-        let aspect = meta.render[0].max(1) as f32 / meta.render[1].max(1) as f32;
-        let y = 1.0 / (fov * 0.5).tan();
-        let x = y / aspect;
-        let infinite = !far.is_finite() || far > 1e30 || far <= near;
-        let (a, b) = match (infinite, meta.depth_inverted) {
-            (false, false) => (far / (far - near), -near * far / (far - near)),
-            (false, true) => (near / (near - far), far * near / (far - near)),
-            (true, false) => (1.0, -near),
-            (true, true) => (0.0, near),
-        };
-        let to_clip = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
-        // Its inverse by the matrix's shape: b is the planes' product over
-        // their distance, never 0 where a finite near plane was taken.
-        let from_clip = if b == 0.0 {
-            identity
-        } else {
-            [[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]]
-        };
         (
-            to_clip,
-            from_clip,
+            meta.projection.to_clip,
+            meta.projection.from_clip,
             identity,
             identity,
             [0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0],
-            aspect,
+            meta.projection.near,
+            meta.projection.far,
+            meta.projection.fov,
+            meta.projection.aspect,
         )
     };
     abi::Constants {
@@ -2922,15 +2966,19 @@ impl ForStreamline {
     /// pixels as the title's upscaler takes it, and the motion vector scale
     /// to normalised screen space (FidelityFX's scale over the vectors'
     /// size).
-    pub(crate) fn constants(&self) -> crate::slfg::abi::Constants {
+    pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
+        let reset = self.reset || reset_history;
+        let clip_views = self
+            .clip_views
+            .as_ref()
+            .map(|(view, earlier)| if reset_history { (view, view) } else { (view, earlier) });
         let meta = StreamlineFrameMeta {
-            view: &self.view,
-            earlier: &self.earlier,
-            render: self.render,
+            projection: &self.projection,
+            clip_views,
             vectors_size: self.vectors_size,
             jitter: self.jitter,
             vectors_scale: self.vectors_scale,
-            reset: self.reset,
+            reset,
             depth_inverted: self.depth_inverted,
             vectors_jittered: self.vectors_jittered,
         };
@@ -2941,9 +2989,10 @@ impl ForStreamline {
 #[cfg(test)]
 mod streamline_handoff_tests {
     use super::{
-        Generator, StreamlineFrameMeta, View, asks_dlss_for, clear_streamline_history,
-        clear_streamline_history_unconditional, input_counts_for_test, seed_inputs_for_test,
-        set_ngx_clip_matrices, single, streamline_constants, use_clip_matrices_from, wanted_for,
+        Generator, StreamlineFrameMeta, StreamlineProjection, View, asks_dlss_for,
+        clear_streamline_history, clear_streamline_history_unconditional, input_counts_for_test,
+        seed_inputs_for_test, set_ngx_clip_matrices, single, streamline_constants,
+        use_clip_matrices_from, wanted_for,
     };
 
     #[test]
@@ -2992,6 +3041,7 @@ mod streamline_handoff_tests {
             aspect: 4.0 / 3.0,
         };
         let earlier = View { to_world: identity_f64, ..view };
+        let projection = StreamlineProjection::new([0.1, 1000.0], 1.0, [1920, 1080], true).unwrap();
         let identity_f32 = [
             [1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
@@ -3001,9 +3051,8 @@ mod streamline_handoff_tests {
 
         for bad in [0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let meta = StreamlineFrameMeta {
-                view: &view,
-                earlier: &earlier,
-                render: [1920, 1080],
+                projection: &projection,
+                clip_views: Some((&view, &earlier)),
                 vectors_size: [1280, 720],
                 jitter: [0.25, -0.25],
                 vectors_scale: [bad, -2.0],
@@ -3112,10 +3161,10 @@ mod streamline_handoff_tests {
         );
 
         // Streamline defaults to identity unless LARP_SLFG_CLIP_MATRICES=1.
+        let projection = StreamlineProjection::new([0.1, 1000.0], 1.0, [1920, 1080], true).unwrap();
         let meta = StreamlineFrameMeta {
-            view: &view,
-            earlier: &earlier,
-            render: [1920, 1080],
+            projection: &projection,
+            clip_views: Some((&view, &earlier)),
             vectors_size: [1920, 1080],
             jitter: [0.0, 0.0],
             vectors_scale: [1.0, 1.0],
