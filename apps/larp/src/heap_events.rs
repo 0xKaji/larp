@@ -137,7 +137,7 @@ mod tests {
         assert_eq!(pool.marks[0].load(Ordering::Relaxed), 0x1010);
         assert_eq!(pool.marks[1].load(Ordering::Relaxed), 0x1120);
 
-        for address in [0x0f00, 0x1001, 0x11ff, 0x1200] {
+        for address in [0x0f00, 0x0fff, 0x1001, 0x11ff, 0x1200] {
             assert!(pool.mark(address).is_none(), "{address:#x}");
         }
     }
