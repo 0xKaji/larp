@@ -63,20 +63,27 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    // bar_u_scale > 1: a 16:9 interface plane over a wider native output,
-    // drawn over the whole width; its own area is the middle, and past it
-    // only the interface's opaque black rows (a cinematic's bars) go on,
-    // from its edge column, so the bars span the output (issue #1266).
+    // bar_u_scale != 0: a 16:9 interface plane over a native output of
+    // another aspect, drawn over the whole width. The plane's 16:9 area is
+    // the middle: on a taller output (16:10) its sides are cropped; on a
+    // wider one (21:9, 32:9), past it only the rows that are opaque black at
+    // both of the plane's edges (a cinematic's bars) go on, so the bars span
+    // the output (issue #1266). A row black at one edge only is left out, so
+    // a dark texel at one edge cannot paint a line across that side.
     float2 uv = c.uv;
-    bool side = false;
-    if (bar_u_scale > 1.0) {
+    if (bar_u_scale != 0.0) {
         uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
-        side = uv.x < 0.0 || uv.x > 1.0;
-        uv.x = saturate(uv.x);
     }
-    float4 col = plane.Sample(stretch, uv);
-    if (side && (col.a < 0.98 || max(col.r, max(col.g, col.b)) > 0.03)) {
-        discard;
+    float4 col = plane.Sample(stretch, saturate(uv));
+    if (uv.x < 0.0 || uv.x > 1.0) {
+        float4 l = plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
+        float4 r = plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
+        float a = min(l.a, r.a);
+        float m = max(max(l.r, max(l.g, l.b)), max(r.r, max(r.g, r.b)));
+        if (a < 0.90 || m > 0.03) {
+            discard;
+        }
+        col = float4(0.0, 0.0, 0.0, a);
     }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
@@ -354,22 +361,29 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
-/// For a 16:9 interface plane (`plane`, its size) blended over a wider
-/// native output of `size`: how many times wider the output is than the
-/// plane's centred 16:9 area, the factor the pass's shader maps the plane
-/// with when it draws over the whole width (it keeps the interface in the
-/// middle and carries only its opaque black rows, a cinematic's bars, out
-/// to the sides; issue #1266). 0 (the plane over the whole target, as
-/// before) for an output not wider than 16:9 or a plane that is not 16:9.
+/// For a 16:9 interface plane (`plane`, its size) blended over a native
+/// output of `size`: the output's width over the width of its 16:9 area,
+/// the factor the pass's shader maps the plane's u with when it draws over
+/// the whole width. Above 1 (21:9, 32:9) the interface stays in the middle
+/// and only its opaque black rows, a cinematic's bars, go on to the sides
+/// (issue #1266); below 1 (16:10) the plane's sides are cropped, as the
+/// widened viewport this replaces did. 0 (the plane over the whole target)
+/// for a 16:9 output, a plane that is not 16:9, or an empty size.
 fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
     if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
         return 0.0;
     }
-    let width = size[1] as f32 * 16.0 / 9.0;
-    if width >= size[0] as f32 {
+    if u64::from(size[0]) * 9 == u64::from(size[1]) * 16 {
         return 0.0;
     }
-    size[0] as f32 / width
+    size[0] as f32 / (size[1] as f32 * 16.0 / 9.0)
+}
+
+/// Whether the interface plane is mapped with [`interface_u_scale`]: a
+/// blended (interface) plane, no HUD layout of the user's, and the back
+/// buffer at the native output size larp chose (`LARP_RESOLUTION`).
+fn maps_interface(blend: bool, hud_layout: bool, native: Option<(u32, u32)>, size: [u32; 2]) -> bool {
+    blend && !hud_layout && native == Some((size[0], size[1]))
 }
 
 pub(crate) fn record(
@@ -425,8 +439,7 @@ pub(crate) fn record(
             MaxDepth: 1.0,
         });
         let mut bar_u_scale = 0.0f32;
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+        if maps_interface(blend, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
             let source = plane.GetDesc();
             bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
         }
@@ -453,14 +466,28 @@ mod tests {
         // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
         assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
         assert!((interface_u_scale([3440, 1440], [3840, 2160]) - 3440.0 / 2560.0).abs() < 1e-6);
-        // 16:9 and taller outputs keep the plane over the whole target.
+        // 16:9 outputs keep the plane over the whole target.
         assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
         assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
-        assert_eq!(interface_u_scale([1920, 1200], [3840, 2160]), 0.0);
+        // A 16:10 output crops the plane's sides, as the widened viewport did.
+        assert!((interface_u_scale([1920, 1200], [3840, 2160]) - 0.9).abs() < 1e-6);
+        assert!((interface_u_scale([2560, 1600], [3840, 2160]) - 0.9).abs() < 1e-6);
         // A plane that is not 16:9, or an empty size, is left alone.
         assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
         assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
         assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
+    }
+
+    #[test]
+    fn maps_interface_only_for_the_blended_plane_at_the_native_output() {
+        let native = Some((5120, 1440));
+        assert!(maps_interface(true, false, native, [5120, 1440]));
+        // the scene plane, a HUD layout of the user's, no native output, or
+        // a back buffer of another size (a resize in flight) is left alone
+        assert!(!maps_interface(false, false, native, [5120, 1440]));
+        assert!(!maps_interface(true, true, native, [5120, 1440]));
+        assert!(!maps_interface(true, false, None, [5120, 1440]));
+        assert!(!maps_interface(true, false, native, [3440, 1440]));
     }
 
     #[test]
