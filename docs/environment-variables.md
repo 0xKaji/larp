@@ -23,7 +23,7 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 
 The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
 
-Folder variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_STREAMLINE_DIR`, `LARP_CAPTURE`) may be quoted, as cmd keeps the quotes of `set LARP_DLSS_PATH="D:\My Games\dlss"`. The quotes and surrounding spaces are left out, and a value with nothing left counts as unset.
+Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_STREAMLINE_DIR`, `LARP_CAPTURE`, `LARP_CONTROLS_INI`, `LARP_SDL_PATH`, `LARP_MFG_UNLOCKER_DLL`) may be quoted, as cmd keeps the quotes of `set LARP_DLSS_PATH="D:\My Games\dlss"`. The quotes and surrounding spaces are left out, and a value with nothing left counts as unset.
 
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |

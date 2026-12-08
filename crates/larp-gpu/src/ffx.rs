@@ -365,7 +365,7 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
 
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
-    library_path_in(library, |var| larp_core::config::env_path(var).map(|p| p.display().to_string()))
+    library_path_in(library, |var| larp_core::config::env_path(var).and_then(|p| p.to_str().map(str::to_owned)))
 }
 
 /// [`library_path`] with the folder variables read by `named` (none for
