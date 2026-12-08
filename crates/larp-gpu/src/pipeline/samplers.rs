@@ -159,16 +159,16 @@ pub(crate) fn prime(device: &ID3D12Device) {
     set_order(method, whole(method, &every_run), every_run, made);
 }
 
-/// Sets this run's [`Order`]: `kept` of the order `read`, with `made` the
+/// Sets this run's [`Order`]: `keep` of the order `read`, with `made` the
 /// objects the driver was given its samplers in.
-fn set_order(method: Method, kept: Kept, read: Vec<Words>, mut made: Made) {
-    made.samplers.clone_from(&kept.every_run);
+fn set_order(method: Method, keep: Kept, read: Vec<Words>, mut made: Made) {
+    made.samplers.clone_from(&keep.every_run);
     let _ = ORDER.set(Order {
         method,
-        every_run: kept.every_run,
+        every_run: keep.every_run,
         read,
-        identity: kept.identity,
-        listing: kept.listing,
+        identity: keep.identity,
+        listing: keep.listing,
         made: Mutex::new(made),
     });
 }
@@ -210,7 +210,7 @@ fn refused(method: Method, at: usize) -> Refused {
     }
 }
 
-/// The order [`prime`] keeps after a refusal.
+/// The order [`prime`] keeps: [`whole`]'s or [`kept`]'s.
 #[derive(Debug, PartialEq, Eq)]
 struct Kept {
     /// The samplers in the places every run gives them.
@@ -218,8 +218,8 @@ struct Kept {
     /// What [`identity`] says.
     identity: Vec<u8>,
     /// Whether newly met samplers are added to the list: under Wine with
-    /// the order whole. Behind a refused listed sampler one added would
-    /// never get a place.
+    /// the order whole. After a refusal a sampler added would sit past the
+    /// refused one and never get a place.
     listing: bool,
 }
 
