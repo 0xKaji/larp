@@ -288,7 +288,7 @@ pub(super) fn untested_order(key: &str) -> usize {
     for (_, sections) in UNTESTED_LAYOUT {
         for (_, keys) in *sections {
             for &k in *keys {
-                if !k.starts_with('+') {
+                if !k.starts_with(['+', '*']) {
                     if k == key {
                         return idx;
                     }
@@ -312,6 +312,21 @@ fn untested_tab(key: &str) -> usize {
     0
 }
 
+fn star_item(k: &str) -> Option<Item> {
+    match k {
+        "*style" => Some(Item::Style),
+        "*see" => Some(Item::See),
+        "*text" => Some(Item::Text),
+        "*heap" => Some(Item::Heap),
+        "*restart" => Some(Item::Restart),
+        "*export" => Some(Item::Export),
+        "*import" => Some(Item::Import),
+        "*keyboard_driving" => Some(Item::KeyboardDriving),
+        "*console" => Some(Item::Console),
+        _ => None,
+    }
+}
+
 fn push_layout_item(
     k: &str,
     page: Page,
@@ -319,36 +334,18 @@ fn push_layout_item(
     find: &impl Fn(&str) -> Option<usize>,
     placed: &mut [bool],
 ) -> Option<Item> {
-    if k == "*style" {
-        return Some(Item::Style);
-    }
-    if k == "*see" {
-        return Some(Item::See);
-    }
-    if k == "*text" {
-        return Some(Item::Text);
-    }
-    if k == "*heap" {
-        return Some(Item::Heap);
-    }
-    if k == "*restart" {
-        return Some(Item::Restart);
-    }
-    if k == "*export" {
-        return Some(Item::Export);
-    }
-    if k == "*import" {
-        return Some(Item::Import);
-    }
-    if k == "*keyboard_driving" {
-        return Some(Item::KeyboardDriving);
+    if let Some(item) = star_item(k) {
+        return Some(item);
     }
     if let Some(key) = k.strip_prefix('+') {
-        return super::extra::start(key).map(Item::Start);
+        let idx = super::extra::start(key);
+        debug_assert!(
+            idx.is_some() && larp_game::settings::SETTINGS.iter().all(|s| s.key != key),
+            "unknown or non-marker start key {k}"
+        );
+        return idx.map(Item::Start);
     }
-    if k == "*console" {
-        return Some(Item::Console);
-    }
+    debug_assert!(!k.starts_with('*'), "unknown marker {k}");
     let o = find(k).filter(|&o| s.opts[o].def.page == page)?;
     placed[o] = true;
     Some(Item::Opt(o))
@@ -1944,62 +1941,125 @@ mod tests {
         assert_eq!(untested_tab("lighting_quality"), 0);
     }
 
-    #[test]
-    fn every_untested_setting_is_explicitly_placed_once_in_untested_layout() {
+    fn validate_layout_table(
+        layout_name: &str,
+        layout: &[(&str, &[(&str, &[&str])])],
+        expected_page: Page,
+    ) -> Vec<&'static str> {
         let mut seen = Vec::new();
         let mut seen_markers = Vec::new();
-        for (_, sections) in UNTESTED_LAYOUT {
+        for (_, sections) in layout {
             for (_, keys) in *sections {
                 for &k in *keys {
                     if let Some(start_key) = k.strip_prefix('+') {
                         assert!(
                             super::super::extra::start(start_key).is_some(),
-                            "unknown start marker {k} in UNTESTED_LAYOUT"
+                            "unknown start marker {k} in {layout_name}"
+                        );
+                        assert!(
+                            larp_game::settings::SETTINGS.iter().all(|s| s.key != start_key),
+                            "marker {k} in {layout_name} points to non-marker setting {start_key}"
                         );
                         assert!(
                             !seen_markers.contains(&k),
-                            "marker {k} placed twice in UNTESTED_LAYOUT"
+                            "marker {k} placed twice in {layout_name}"
                         );
                         seen_markers.push(k);
                         continue;
                     }
-                    if matches!(
-                        k,
-                        "*style"
-                            | "*see"
-                            | "*text"
-                            | "*heap"
-                            | "*restart"
-                            | "*export"
-                            | "*import"
-                            | "*keyboard_driving"
-                            | "*console"
-                    ) {
+                    if k.starts_with('*') {
+                        assert!(
+                            star_item(k).is_some(),
+                            "unknown marker {k} in {layout_name}"
+                        );
                         assert!(
                             !seen_markers.contains(&k),
-                            "marker {k} placed twice in UNTESTED_LAYOUT"
+                            "marker {k} placed twice in {layout_name}"
                         );
                         seen_markers.push(k);
                         continue;
                     }
-                    assert!(!seen.contains(&k), "untested setting {k} placed twice in UNTESTED_LAYOUT");
+                    assert!(!seen.iter().any(|&s| s == k), "setting {k} placed twice in {layout_name}");
                     let setting = larp_game::settings::SETTINGS
                         .iter()
                         .find(|s| s.key == k)
-                        .unwrap_or_else(|| panic!("unknown key {k} in UNTESTED_LAYOUT"));
+                        .unwrap_or_else(|| panic!("unknown key {k} in {layout_name}"));
                     assert_eq!(
-                        setting.page,
-                        Page::Untested,
-                        "key {k} in UNTESTED_LAYOUT belongs to {:?}, expected Page::Untested",
-                        setting.page
+                        setting.page, expected_page,
+                        "key {k} in {layout_name} belongs to {:?}, expected {:?}",
+                        setting.page, expected_page
                     );
-                    seen.push(k);
+                    seen.push(setting.key);
                 }
             }
         }
+        seen
+    }
+
+    #[test]
+    fn every_tested_key_in_layout_resolves_to_a_picture_setting_or_marker() {
+        validate_layout_table("LAYOUT", LAYOUT, Page::Picture);
+    }
+
+    #[test]
+    fn every_untested_setting_is_explicitly_placed_once_in_untested_layout() {
+        let seen = validate_layout_table("UNTESTED_LAYOUT", UNTESTED_LAYOUT, Page::Untested);
         for s in larp_game::settings::SETTINGS.iter().filter(|s| s.page == Page::Untested) {
             assert!(seen.contains(&s.key), "untested setting {} missing from UNTESTED_LAYOUT", s.key);
         }
+    }
+
+    #[test]
+    fn tabs_place_all_layout_and_untested_items() {
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts,
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let built = tabs(&s);
+        let placed_opts: usize = built
+            .iter()
+            .flat_map(|t| t.sections.iter())
+            .flat_map(|sec| sec.items.iter())
+            .filter(|item| matches!(item, Item::Opt(_)))
+            .count();
+        assert_eq!(placed_opts, larp_game::settings::SETTINGS.len());
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown key bogus_setting_key in TEST_LAYOUT")]
+    fn layout_validator_rejects_unknown_setting_key() {
+        let bad: &[(&str, &[(&str, &[&str])])] = &[("look.tab.display", &[("look.section.output", &["bogus_setting_key"])])];
+        validate_layout_table("TEST_LAYOUT", bad, Page::Picture);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown start marker +nonexistent_preset in TEST_LAYOUT")]
+    fn layout_validator_rejects_unknown_plus_marker() {
+        let bad: &[(&str, &[(&str, &[&str])])] = &[("look.tab.quality", &[("look.section.presets", &["+nonexistent_preset"])])];
+        validate_layout_table("TEST_LAYOUT", bad, Page::Untested);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown start marker +taa in TEST_LAYOUT")]
+    fn layout_validator_rejects_plus_marker_for_non_marker_setting() {
+        let bad: &[(&str, &[(&str, &[&str])])] = &[("look.tab.upscaling", &[("look.section.detail", &["+taa"])])];
+        validate_layout_table("TEST_LAYOUT", bad, Page::Picture);
     }
 
     #[test]
