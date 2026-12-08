@@ -1194,4 +1194,336 @@ mod tests {
             assert_eq!(regions.find(start + 0x100), Some(start + 0x2000));
         }
     }
+
+    #[test]
+    #[ignore = "isolated synthetic console_insn A/B benchmark; run in --release -- --ignored --nocapture"]
+    fn bench_decoded_cache_ab_isolated() {
+        use std::cell::{Cell, RefCell};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        #[derive(Clone, Copy)]
+        struct BaseRegions4 {
+            slots: [(u64, u64, u32); 4],
+            next: usize,
+        }
+        impl BaseRegions4 {
+            const EMPTY: Self = Self {
+                slots: [(0, 0, 0); 4],
+                next: 0,
+            };
+            fn find(&mut self, at: u64) -> Option<u64> {
+                let slot = self
+                    .slots
+                    .iter_mut()
+                    .find(|(start, end, uses)| *uses > 0 && *start <= at && at < *end)?;
+                slot.2 -= 1;
+                Some(slot.1)
+            }
+            fn remember(&mut self, start: u64, end: u64) {
+                let i = self
+                    .slots
+                    .iter()
+                    .position(|s| s.2 == 0)
+                    .unwrap_or(self.next % 4);
+                self.slots[i] = (start, end, REGION_USES);
+                self.next = (i + 1) % 4;
+            }
+        }
+
+        fn make_window(seq: &[u8]) -> [u8; WINDOW] {
+            let mut buf = [0x90u8; WINDOW];
+            buf[..seq.len()].copy_from_slice(seq);
+            buf
+        }
+
+        fn pct(sorted: &[f64], p: usize) -> f64 {
+            let idx = ((sorted.len() - 1) * p) / 100;
+            sorted[idx]
+        }
+
+        fn run_ab(
+            name: &str,
+            rounds: usize,
+            ops_per_round: usize,
+            mut base_round: impl FnMut(),
+            mut head_round: impl FnMut(),
+        ) {
+            for _ in 0..10 {
+                base_round();
+                head_round();
+            }
+            let mut base_samples = Vec::with_capacity(rounds);
+            let mut head_samples = Vec::with_capacity(rounds);
+            for r in 0..rounds {
+                if r % 2 == 0 {
+                    let t0 = Instant::now();
+                    base_round();
+                    base_samples.push(t0.elapsed().as_nanos() as f64 / ops_per_round as f64);
+                    let t1 = Instant::now();
+                    head_round();
+                    head_samples.push(t1.elapsed().as_nanos() as f64 / ops_per_round as f64);
+                } else {
+                    let t1 = Instant::now();
+                    head_round();
+                    head_samples.push(t1.elapsed().as_nanos() as f64 / ops_per_round as f64);
+                    let t0 = Instant::now();
+                    base_round();
+                    base_samples.push(t0.elapsed().as_nanos() as f64 / ops_per_round as f64);
+                }
+            }
+            base_samples.sort_by(f64::total_cmp);
+            head_samples.sort_by(f64::total_cmp);
+            let b50 = pct(&base_samples, 50);
+            let b95 = pct(&base_samples, 95);
+            let b99 = pct(&base_samples, 99);
+            let h50 = pct(&head_samples, 50);
+            let h95 = pct(&head_samples, 95);
+            let h99 = pct(&head_samples, 99);
+            println!(
+                "{name}: base p50={b50:.2} p95={b95:.2} p99={b99:.2} ns/op | head p50={h50:.2} p95={h95:.2} p99={h99:.2} ns/op | speedup_p50={:.2}x",
+                b50 / h50
+            );
+        }
+
+        const RDPID_RCX: [u8; 4] = [0xf3, 0x0f, 0xc7, 0xf9];
+        const MONITORX: [u8; 3] = [0x0f, 0x01, 0xfa];
+        const EXTRQ_IMM: [u8; 6] = [0x66, 0x0f, 0x78, 0xc0, 0x08, 0x04];
+        const INSERTQ_IMM: [u8; 6] = [0xf2, 0x0f, 0x78, 0xc1, 0x08, 0x04];
+        const CLZERO_NONLOOP: [u8; 4] = [0x0f, 0x01, 0xfc, 0x90];
+        const CLWB_RAX: [u8; 4] = [0x66, 0x0f, 0xae, 0x30];
+
+        assert_eq!(classify(&ZERO_LOOP, 0x1000).op, Some(Op::ZeroLoop { limit: 1 }));
+        assert_eq!(classify(&RDPRU, 0x1020).op, Some(Op::Rdpru));
+        assert_eq!(classify(&MWAITX, 0x1040).op, Some(Op::Mwaitx));
+        assert_eq!(classify(&MONITORX, 0x1060).op, Some(Op::Monitorx));
+        assert_eq!(classify(&RDPID_RCX, 0x1080).op, Some(Op::Rdpid { reg: 1 }));
+        assert!(matches!(classify(&EXTRQ_IMM, 0x10a0).op, Some(Op::Extrq { .. })));
+        assert!(matches!(classify(&INSERTQ_IMM, 0x10c0).op, Some(Op::Insertq { .. })));
+        assert_eq!(classify(&CLZERO_NONLOOP, 0x10e0).op, Some(Op::Clzero { addr32: false }));
+        assert_eq!(classify(&CLWB_RAX, 0x1100).op, Some(Op::Clwb { plain: true }));
+
+        let zero_loop_win = make_window(&ZERO_LOOP);
+        let clzero_win = make_window(&CLZERO_NONLOOP);
+        let rdpru_win = make_window(&RDPRU);
+        let hot_stream: [([u8; WINDOW], u64); 8] = [
+            (zero_loop_win, 0x1_0000),
+            (rdpru_win, 0x1_0040),
+            (make_window(&MWAITX), 0x1_0080),
+            (make_window(&MONITORX), 0x1_00c0),
+            (make_window(&RDPID_RCX), 0x1_0100),
+            (make_window(&EXTRQ_IMM), 0x1_0140),
+            (make_window(&INSERTQ_IMM), 0x1_0180),
+            (zero_loop_win, 0x1_01c0),
+        ];
+
+        const ROUNDS: usize = 101;
+        const OPS: usize = 50_000;
+
+        thread_local! {
+            static BENCH_CACHE: RefCell<DecodedCache> = const { RefCell::new(DecodedCache::EMPTY) };
+            static BASE_REGIONS: Cell<BaseRegions4> = const { Cell::new(BaseRegions4::EMPTY) };
+            static BASE_ANSWERS: Cell<Answers> = const { Cell::new(Answers::EMPTY) };
+            static HEAD_REGIONS: RefCell<Regions> = const { RefCell::new(Regions::EMPTY) };
+            static HEAD_ANSWERS: RefCell<Answers> = const { RefCell::new(Answers::EMPTY) };
+        }
+
+        let cache_decode = |bytes: &[u8; WINDOW], rip: u64| -> Decoded {
+            let cached = BENCH_CACHE
+                .try_with(|c| c.try_borrow().ok()?.lookup(rip, bytes))
+                .ok()
+                .flatten();
+            if let Some(d) = cached {
+                return d;
+            }
+            let d = classify(bytes, rip);
+            let _ = BENCH_CACHE.try_with(|c| {
+                if let Ok(mut c) = c.try_borrow_mut() {
+                    c.insert(rip, bytes, d);
+                }
+            });
+            d
+        };
+
+        // 1. Repeated ZeroLoop hit at one hot RIP.
+        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
+        let _ = cache_decode(&zero_loop_win, 0x1_0000);
+        run_ab(
+            "zeroloop_hit",
+            ROUNDS,
+            OPS,
+            || {
+                for _ in 0..OPS {
+                    let bytes = black_box(&zero_loop_win);
+                    let rip = black_box(0x1_0000u64);
+                    black_box(classify(bytes, rip));
+                }
+            },
+            || {
+                for _ in 0..OPS {
+                    let bytes = black_box(&zero_loop_win);
+                    let rip = black_box(0x1_0000u64);
+                    black_box(cache_decode(bytes, rip));
+                }
+            },
+        );
+
+        // 2. 8-RIP cacheable hot stream hit.
+        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
+        for &(ref win, rip) in &hot_stream {
+            let _ = cache_decode(win, rip);
+        }
+        run_ab(
+            "hot_rip_stream_hit",
+            ROUNDS,
+            OPS,
+            || {
+                for i in 0..OPS {
+                    let (ref win, rip) = hot_stream[i & 7];
+                    black_box(classify(black_box(win), black_box(rip)));
+                }
+            },
+            || {
+                for i in 0..OPS {
+                    let (ref win, rip) = hot_stream[i & 7];
+                    black_box(cache_decode(black_box(win), black_box(rip)));
+                }
+            },
+        );
+
+        // 3. Modified-bytes invalidation at the same RIP (alternating ZeroLoop <-> Rdpru).
+        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
+        let mut alt_variants = [zero_loop_win, rdpru_win];
+        alt_variants[1][0..3].copy_from_slice(&RDPRU);
+        run_ab(
+            "modified_bytes_invalidation",
+            ROUNDS,
+            OPS,
+            || {
+                for i in 0..OPS {
+                    let win = black_box(&alt_variants[i & 1]);
+                    black_box(classify(win, black_box(0x2_0000)));
+                }
+            },
+            || {
+                for i in 0..OPS {
+                    let win = black_box(&alt_variants[i & 1]);
+                    black_box(cache_decode(win, black_box(0x2_0000)));
+                }
+            },
+        );
+
+        // 4. Uncacheable Clzero fallback alongside an 8-entry live cache.
+        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
+        for &(ref win, rip) in &hot_stream {
+            let _ = cache_decode(win, rip);
+        }
+        run_ab(
+            "clzero_uncacheable_fallback",
+            ROUNDS,
+            OPS,
+            || {
+                for _ in 0..OPS {
+                    black_box(classify(black_box(&clzero_win), black_box(0x3_0000)));
+                }
+            },
+            || {
+                for _ in 0..OPS {
+                    black_box(cache_decode(black_box(&clzero_win), black_box(0x3_0000)));
+                }
+            },
+        );
+
+        // 5. Mixed stream: 15 hot cacheable hits + 1 uncacheable Clzero fallback.
+        BENCH_CACHE.with(|c| *c.borrow_mut() = DecodedCache::EMPTY);
+        for &(ref win, rip) in &hot_stream {
+            let _ = cache_decode(win, rip);
+        }
+        run_ab(
+            "mixed_15_hot_1_clzero",
+            ROUNDS,
+            OPS,
+            || {
+                for i in 0..OPS {
+                    if i & 15 == 15 {
+                        black_box(classify(black_box(&clzero_win), black_box(0x3_0000)));
+                    } else {
+                        let (ref win, rip) = hot_stream[i & 7];
+                        black_box(classify(black_box(win), black_box(rip)));
+                    }
+                }
+            },
+            || {
+                for i in 0..OPS {
+                    if i & 15 == 15 {
+                        black_box(cache_decode(black_box(&clzero_win), black_box(0x3_0000)));
+                    } else {
+                        let (ref win, rip) = hot_stream[i & 7];
+                        black_box(cache_decode(black_box(win), black_box(rip)));
+                    }
+                }
+            },
+        );
+
+        // 6. Regions + Answers: 4-slot Cell copy (thrashing across 8 regions) vs 16-slot RefCell.
+        BASE_ANSWERS.with(|a| {
+            let mut ans = a.get();
+            ans.put(0x1ff8, true);
+            a.set(ans);
+        });
+        HEAD_ANSWERS.with(|a| a.borrow_mut().put(0x1ff8, true));
+        HEAD_REGIONS.with(|r| {
+            let mut reg = r.borrow_mut();
+            for i in 0..8 {
+                let s = 0x1_0000_0000 + (i as u64) * 0x10_0000;
+                reg.remember(s, s + 0x10_000);
+            }
+        });
+        const REG_OPS: usize = 200_000;
+        run_ab(
+            "regions4_cell_vs_regions16_refcell",
+            ROUNDS,
+            REG_OPS,
+            || {
+                for i in 0..REG_OPS {
+                    let s = 0x1_0000_0000 + ((i & 7) as u64) * 0x10_0000;
+                    let end = BASE_REGIONS
+                        .try_with(|r| {
+                            let mut reg = r.get();
+                            let found = reg.find(black_box(s + 0x100)).unwrap_or_else(|| {
+                                reg.remember(s, s + 0x10_000);
+                                s + 0x10_000
+                            });
+                            r.set(reg);
+                            found
+                        })
+                        .ok();
+                    let ans = BASE_ANSWERS
+                        .try_with(|a| a.get().get(black_box(0x1ff8)))
+                        .ok();
+                    black_box((end, ans));
+                }
+            },
+            || {
+                for i in 0..REG_OPS {
+                    let s = 0x1_0000_0000 + ((i & 7) as u64) * 0x10_0000;
+                    let end = HEAD_REGIONS
+                        .try_with(|r| {
+                            let mut reg = r.try_borrow_mut().ok()?;
+                            Some(reg.find(black_box(s + 0x100)).unwrap_or_else(|| {
+                                reg.remember(s, s + 0x10_000);
+                                s + 0x10_000
+                            }))
+                        })
+                        .ok()
+                        .flatten();
+                    let ans = HEAD_ANSWERS
+                        .try_with(|a| a.try_borrow().ok()?.get(black_box(0x1ff8)))
+                        .ok()
+                        .flatten();
+                    black_box((end, ans));
+                }
+            },
+        );
+    }
 }
