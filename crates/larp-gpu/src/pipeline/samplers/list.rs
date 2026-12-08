@@ -2,9 +2,8 @@
 //! the cached blobs ([`FILE`], one line each, in the order first met), so
 //! that the next start makes them in that order after the title's.
 //!
-//! The format and the lenient reading are larpcity/larp #1008's: a list
-//! written by it holds the title's samplers too, which
-//! [`super::every_run`] passes over.
+//! A list may also hold the title's samplers, which [`super::every_run`]
+//! passes over; lines that are not a sampler are skipped.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -157,8 +156,8 @@ mod tests {
         );
     }
 
-    /// What a list written by larpcity/larp #1008 holds reads back for the
-    /// order of every run: the title's samplers stay in the title's places.
+    /// A list that holds the title's samplers too reads back for the order
+    /// of every run: the title's samplers stay in the title's places.
     #[test]
     fn an_older_list_reads_into_the_title_then_its_others() {
         let path = scratch("older");

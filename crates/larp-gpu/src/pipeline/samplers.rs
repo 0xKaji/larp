@@ -1,47 +1,42 @@
 //! Static samplers given to the host's driver in one order in every run.
 //!
-//! NVIDIA's driver gives each distinct static sampler a place in a table of the
-//! device's, first come first served, and a compiled pipeline holds its
-//! samplers' places. So does its cached blob (`super::blobs`). The pipeline
-//! workers' order differs from run to run, and so did the places:
+//! The driver gives each distinct static sampler a place in a table of the
+//! device's when a root signature with it is made, first come first served,
+//! and a compiled pipeline holds its samplers' places. So does its cached
+//! blob (`super::blobs`), and the driver takes the blob in a later run
+//! whatever the places are then: the pipeline samples through other samplers,
+//! with no error. The pipeline workers' order differs from run to run, so a
+//! first start was right and the next ones showed blocky shadows and dark
+//! skin (gamingwithhomie/larp #1554, #1607; Linux: #1007).
 //!
-//! - On native Windows a sampler gets its place when a root signature with
-//!   it is made, and the driver takes a blob whatever the places are then:
-//!   the pipeline samples through other samplers, with no error. A first
-//!   start was right and the next ones showed blocky shadows and dark skin
-//!   (gamingwithhomie/larp #1554, #1607; Linux: #1007). Measured on an RTX
-//!   5080, driver 617.42: a compute pipeline loaded from its blob read 0.800
-//!   for 0.500 with one to thirty other samplers made before its own, and
-//!   0.500 with its samplers made first in a fixed order.
-//! - Under Wine, vkd3d-proton's descriptor-heap path (its default on NVIDIA)
-//!   only describes a root signature's static samplers to the driver
-//!   (`libs/vkd3d/state.c`, `d3d12_root_signature_init_static_samplers`), which
-//!   gives a sampler its place when the first pipeline that samples through
-//!   it is compiled. A blob or a driver cache entry made with other places is
-//!   compiled again: a start took 10 minutes where one with the places fixed
-//!   took 10 to 12 seconds (larpcity/larp #1008, RTX 4070 SUPER, NVIDIA
-//!   620.85.02). Root signatures alone did not fix the places there. The
-//!   order is kept on every GPU under Wine, as #1008 does: only NVIDIA was
-//!   measured.
+//! Measured on an RTX 5080, driver 617.42: a compute pipeline loaded from its
+//! blob read 0.800 for 0.500 with one to thirty other samplers made before
+//! its own, and 0.500 with its samplers made first in a fixed order.
+//!
+//! Under Wine, vkd3d-proton's descriptor-heap path (its default on NVIDIA)
+//! only describes a root signature's static samplers to the driver, which
+//! gives a sampler its place when the first pipeline that samples through it
+//! is compiled, so root signatures do not fix the places there. A blob or a
+//! driver cache entry made with other places is compiled again. The order is
+//! kept there on every GPU.
 //!
 //! So the samplers are made right after the device, before anything else has
 //! one, in one order, and kept ([`prime`]): the title's ([`TITLE`]), then
 //! under Wine those met outside it in earlier runs, in the order of a list
 //! kept beside the blobs ([`list`]). On native Windows (NVIDIA only) each is
-//! made in a root signature, under Wine in a compute pipeline of its own. A sampler's place
-//! is its index in that order, and the places are part of a blob's name
-//! ([`places`]): blobs written in another order are not read. A sampler met
-//! later gets a place of this run's own, and so do the names of its
-//! pipelines; under Wine it is added to the list and has its place from the
-//! next start on.
+//! made in a root signature, under Wine in a compute pipeline of its own. A
+//! sampler's place is its index in that order, and the places are part of a
+//! blob's name ([`places`]): blobs written in another order are not read. A
+//! sampler met later gets a place of this run's own, and so do the names of
+//! its pipelines; under Wine it is added to the list and has its place from
+//! the next start on.
 //!
 //! The layer's own static samplers (`crate::sharpen`, `crate::mvfg`,
 //! `crate::planes`) are made after [`prime`] and never named by place: they
 //! come after the ordered ones and move none of them.
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
-//! GPL-3.0-or-later). The pipelines under Wine and the list are larpcity/larp
-//! #1008's, by janvitos.
+//! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -140,8 +135,8 @@ pub(crate) fn prime(device: &ID3D12Device) {
         if let Err(e) = made.make(device, w, method) {
             tracing::warn!(error = %e, sampler = ?w, ?method, "static samplers: one was refused, pipelines with any are not kept");
             if method == Method::Pipeline {
-                // Places taken in another order only cost compiles there:
-                // names without places, as before the order.
+                // Places taken in another order only cost compiles there,
+                // never wrong sampling: blobs are named without places.
                 return;
             }
             // The places after it would be off: [`places`] then names
@@ -176,8 +171,8 @@ pub(crate) fn prime(device: &ID3D12Device) {
 }
 
 /// How the samplers are given to the driver: in pipelines under Wine on
-/// every GPU (#1008), in root signatures on native Windows with NVIDIA's
-/// driver (#1858); `None` where the order is not kept.
+/// every GPU, in root signatures on native Windows with NVIDIA's driver;
+/// `None` where the order is not kept.
 fn method(wine: bool, nvidia: impl FnOnce() -> bool) -> Option<Method> {
     if wine {
         Some(Method::Pipeline)
@@ -566,7 +561,7 @@ mod tests {
     #[test]
     fn every_run_is_the_title_then_the_lists_others_each_once() {
         assert_eq!(every_run(&[]), TITLE);
-        // An older list holds the title's samplers too, in the order met.
+        // A list may hold the title's samplers too, in the order met.
         let listed = [other(1), TITLE[3], other(2), TITLE[0], other(1)];
         assert_eq!(
             every_run(&listed),
@@ -626,7 +621,7 @@ mod tests {
     }
 
     /// A refused order leaves nothing made: every place is met in this run.
-    /// One met where the order has it keeps its name (#1858's rule).
+    /// One met at the place the order gives it keeps its every-run name.
     #[test]
     fn after_a_refusal_places_are_this_runs_own() {
         let order = every_run(&[]);
