@@ -32,13 +32,19 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Shader, Term, V, Why, pred};
 use crate::native::RootType;
 
-/// Maximum `rayQuery_Proceed` iterations per query without a candidate body.
+/// Emergency TDR guard on `rayQuery_Proceed` iterations per `body: None` query.
 ///
-/// All `body: None` sites in [`sites`] carry `FORCE_OPAQUE` and we also set
-/// [`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`], so hardware DXR traversal resolves every opaque
-/// triangle inside the first `rayQuery_Proceed` call. `65_536` matches the title's `0xFFFF`
-/// step cap (`sites/table.rs`) while halting infinite driver/BLAS traversal loops well
-/// before TDR, and DXIL `rayQuery_Abort` preserves any already-committed hit read in `done`.
+/// All `body: None` sites in [`sites`] carry `FORCE_OPAQUE` and `emit_ray_query` adds
+/// [`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`], so hardware DXR traversal resolves opaque
+/// triangles inside a single `rayQuery_Proceed` call (`<= 1` step on normal scenes).
+/// `65_536` (16x above the original `4_096` guard) gives generous headroom past the
+/// title's `0xfffe` / `65_535`-step software traversal ceiling (`sites/table.rs`
+/// `LaserLightShadowRaytracing`) while breaking pathological driver/BLAS hang loops
+/// before Windows TDR (`2s`). Reaching the limit emits `rayQuery_Abort` and still
+/// reads `CommittedStatus` / `CommittedRayT` in `done` rather than forcing a miss:
+/// under the DXIL RayQuery contract, `rayQuery_Abort` halts traversal while
+/// preserving any triangle hit already committed (`COMMITTED_TRIANGLE_HIT` = `1`),
+/// whereas an uncommitted query keeps `COMMITTED_NOTHING` (`0`, clean miss).
 const RAY_PROCEED_LIMIT: u32 = 65_536;
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
@@ -569,8 +575,10 @@ fn emit_ray_query(
     s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
     s.m.terminate(abort, Term::Br(done));
     s.m.set_phi(iter, vec![(zero, trace), (next, check)]);
-    // Under DXIL semantics `rayQuery_Abort` preserves any already-committed hit, so
-    // `done` reads `CommittedStatus` (184) and `CommittedRayT` (200) safely after abort.
+    // Per the DXIL RayQuery spec contract, `rayQuery_Abort` (181) stops further traversal
+    // while keeping committed hit state intact: `done` reads `CommittedStatus` (`184`,
+    // `COMMITTED_TRIANGLE_HIT = 1`) and `CommittedRayT` (`200`) safely after abort so any
+    // already-committed hit is preserved rather than forced into a synthetic miss.
     let status = s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
     // (COMMITTED_TRIANGLE_HIT)
     let hit = s.m.cmp(done, pred::EQ, status, one);
