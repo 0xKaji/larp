@@ -92,6 +92,9 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_SHADER_FAST_LEGACY_MUL",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SHADER_OPT_V2",
+    "LARP_SHADER_OPT_V2_MASK",
 ];
