@@ -2,8 +2,9 @@
 """Sample Windows process and system memory pressure during a larp run.
 
 The CSV is intended to be captured beside a tools/measure PresentMon run.
-It records process private bytes, total and private working-set bytes, system commit and physical-memory
-headroom, process page faults, hard-page-in rate, and disk read latency. It
+It records process private bytes, total and private working-set bytes,
+system commit and physical-memory headroom, process page faults,
+hard-page-in rate, and disk read latency. It
 never starts or controls the target process.
 
 Windows 10+; Python 3.10+; standard library only.
