@@ -1995,6 +1995,14 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+fn reset_look_filter() {
+    let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+    f.vx = 0.0;
+    f.vy = 0.0;
+    f.last = None;
+    f.last_motion = None;
+}
+
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
@@ -2003,12 +2011,10 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+    *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     crate::mousehook::clear_motion();
-    let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
-    f.vx = 0.0;
-    f.vy = 0.0;
-    f.last = None;
-    f.last_motion = None;
+    reset_look_filter();
 }
 
 /// The saved look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`;
@@ -2952,7 +2958,16 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
+/// Whether a Windows Alt system chord (`Alt+Enter`, `Alt+Tab`, `Alt+F4`) is
+/// currently held, so those keys do not leak into gameplay bindings or stick drags.
+fn is_alt_system_chord(keys: &[KeyState]) -> bool {
+    key_held(keys, 0x12) && (key_held(keys, 0x0D) || key_held(keys, 0x09) || key_held(keys, 0x73))
+}
+
 fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
+    if matches!(vk, 0x09 | 0x0D | 0x12 | 0x73 | 0xA4 | 0xA5) && is_alt_system_chord(keys) {
+        return false;
+    }
     match vk {
         0x01 => mb & MB_LEFT != 0,
         0x02 => mb & MB_RIGHT != 0,
@@ -2975,6 +2990,26 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
+
+fn mouse_stick_holds(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    direct_active: bool,
+    captured: bool,
+    map_open: bool,
+) -> (bool, bool, bool) {
+    let alt_chord = is_alt_system_chord(keys);
+    let rs_mouse_held = direct_active
+        && captured
+        && !alt_chord
+        && cfg.right_stick_mouse_vk != 0
+        && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk);
+    let drag_ok = captured && !map_open && !alt_chord;
+    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
+    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    (rs_mouse_held, left_drag_held, right_drag_held)
+}
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
@@ -3027,7 +3062,7 @@ fn eval_buttons(
         buttons |= A;
     }
 
-    if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
+    if any_bound_vk_held(keys, mb, &cfg.focus_vks) {
         buttons |= LEFT_STICK | RIGHT_STICK;
     }
 
@@ -3299,25 +3334,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
-    // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
-    // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
-    // steers the 360-degree analog right stick directly with the mouse.
-    let rs_mouse_held = direct_active
-        && captured
-        && cfg.right_stick_mouse_vk != 0
-        && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
-        && !key_held(keys, 0x0D) // don't collide with Alt+Enter
-        && !key_held(keys, 0x09); // don't collide with Alt+Tab
-    // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
-    // mouse places that stick, and it stays where the mouse leaves it.
-    let drag_ok = captured && !map_open;
-    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    // Right-Stick mouse hold (default Alt) and puzzle drag (`left_stick_drag` / `right_stick_drag`):
+    // temporarily pause direct camera look and steer the analog stick directly with the mouse,
+    // yielding to Windows Alt system chords (`Alt+Enter`, `Alt+Tab`, `Alt+F4`).
+    let (rs_mouse_held, left_drag_held, right_drag_held) =
+        mouse_stick_holds(&cfg, keys, mb, direct_active, captured, map_open);
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
-    if mouse_on_pad && !was_on_pad {
+    static WAS_WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
+    let was_wheel = WAS_WHEEL_OPEN.swap(wheel_open, Ordering::Relaxed);
+    if mouse_on_pad != was_on_pad || wheel_open != was_wheel {
         crate::mousehook::clear_motion();
+        reset_look_filter();
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
@@ -5391,5 +5420,69 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[test]
+    fn alt_system_chords_do_not_leak_into_buttons_or_stick_drag() {
+        let mut map = preset_entries(Profile::Classic);
+        map.insert("dpad_up".to_owned(), "F4".to_owned());
+        map.insert("right_stick_mouse".to_owned(), "ALT".to_owned());
+        map.insert("left_stick_drag".to_owned(), "ALT".to_owned());
+        map.insert("right_stick_drag".to_owned(), "ALT".to_owned());
+        let cfg = build_bindings(&map);
+
+        for (chord_vk, standalone_button) in [(0x0D, A), (0x09, LEFT_SHOULDER), (0x73, UP)] {
+            // Left/right Alt + Enter/Tab/F4 suppress both pad buttons and stick holds/drags.
+            for alt_vk in [0xA4, 0xA5] {
+                let chord = [ks(alt_vk), ks(chord_vk)];
+                assert_eq!(eval_buttons(&cfg, &chord, 0, false, false, true), 0);
+                assert_eq!(
+                    mouse_stick_holds(&cfg, &chord, 0, true, true, false),
+                    (false, false, false),
+                );
+            }
+            // Standalone Enter / Tab / F4 still emit their bound pad button.
+            assert_eq!(
+                eval_buttons(&cfg, &[ks(chord_vk)], 0, false, false, true),
+                standalone_button,
+            );
+        }
+
+        // Standalone Left/Right Alt activates right-stick mouse and stick drags normally.
+        for alt_vk in [0xA4, 0xA5] {
+            assert_eq!(
+                mouse_stick_holds(&cfg, &[ks(alt_vk)], 0, true, true, false),
+                (true, true, true),
+            );
+        }
+
+        // Non-Alt drag bindings (e.g. MOUSE4 / R) also yield while an Alt system chord is held.
+        let mut non_alt_drag = preset_entries(Profile::Classic);
+        non_alt_drag.insert("left_stick_drag".to_owned(), "MOUSE4".to_owned());
+        non_alt_drag.insert("right_stick_drag".to_owned(), "R".to_owned());
+        let cfg_non_alt = build_bindings(&non_alt_drag);
+        assert_eq!(
+            mouse_stick_holds(&cfg_non_alt, &[ks(b'R')], MB_X1, true, true, false),
+            (false, true, true),
+        );
+        for chord_vk in [0x0D, 0x09, 0x73] {
+            assert_eq!(
+                mouse_stick_holds(&cfg_non_alt, &[ks(0xA4), ks(chord_vk), ks(b'R')], MB_X1, true, true, false),
+                (false, false, false),
+            );
+        }
+    }
+
+    #[test]
+    fn discard_motion_clears_drag_state_and_right_stick_mouse_flag() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        RIGHT_STICK_MOUSE_ACTIVE.store(true, Ordering::Relaxed);
+        *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks {
+            left: Some((0.5, -0.5)),
+            right: Some((-0.8, 0.4)),
+        };
+        discard_motion();
+        assert!(!RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed));
+        assert_eq!(*DRAG.lock().unwrap_or_else(|e| e.into_inner()), DragSticks::default());
     }
 }
