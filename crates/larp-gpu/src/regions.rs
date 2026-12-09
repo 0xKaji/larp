@@ -886,6 +886,17 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// Holds off ownership changes during a diagnostic preview of CPU bytes.
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn guard_untaken(at: usize, len: usize) -> Option<impl Drop> {
+    let end = at.checked_add(len)?;
+    let owned = owned_map();
+    if meeting(&owned.map, at, end).any(|(_, _, owner)| owner == Owner::Taken) {
+        return None;
+    }
+    Some(owned)
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
