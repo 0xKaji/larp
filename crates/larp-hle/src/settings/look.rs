@@ -1829,14 +1829,33 @@ mod tests {
 
     #[test]
     fn moving_up_from_the_bottom_moves_the_highlight_inside_the_list() {
-        let lines = vec![row("option", Control::Choice); 20];
-        let last = ListLayout::new(&lines, 19, 0.0);
-        assert_eq!(last.bounds[19].1 - last.scroll, LIST_BOTTOM);
-        let up = ListLayout::new(&lines, 18, last.scroll);
-        assert_eq!(up.scroll, last.scroll);
-        assert_eq!(up.bounds[18].1 - up.scroll, LIST_BOTTOM - 68.0);
-        let first = ListLayout::new(&lines, 0, up.scroll);
-        assert_eq!(first.scroll, 0.0);
+        use crate::settings::{Opt, SETTINGS, file};
+        let mut state = State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt {
+                def, wanted: None, running: None, queued: None, title: None, env: None,
+            }).collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        // Up on the first Display option wraps to the last one.
+        act_on(&mut state, UP);
+        let last = view(&mut state);
+        assert_eq!(last.layout.bounds[last.picked].1 - last.layout.scroll, LIST_BOTTOM);
+        act_on(&mut state, UP);
+        let up = view(&mut state);
+        assert!(up.picked < last.picked);
+        assert_eq!(up.layout.scroll, last.layout.scroll);
+        assert!(up.layout.bounds[up.picked].1 - up.layout.scroll < LIST_BOTTOM);
+
+        act_on(&mut state, NEXT_PAGE);
+        assert_eq!(view(&mut state).layout.scroll, 0.0);
+        act_on(&mut state, PREV_PAGE);
+        let back = view(&mut state);
+        assert_eq!((back.picked, back.layout.scroll), (up.picked, up.layout.scroll));
     }
 
     #[test]
