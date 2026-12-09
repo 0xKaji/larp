@@ -22,30 +22,28 @@ pub(super) struct Entry<'a> {
 /// As before, a `;` or `#` anywhere in a plain value starts a comment
 /// (`x;note`, `x ; note`). A value in double quotes is read up to its
 /// closing quote, so it can hold either: `"D:\My #1 games\cache" ; mine` is
-/// the folder and a comment. The closing quote is the last quote followed
-/// only by spaces or a comment, so a value may hold quotes itself
-/// (`""a" b"` is `"a" b`). A value with no such quote (`"a"junk`, `"no end`)
-/// is read the plain way, whole up to its comment. The menu's save writes
-/// quotes itself when a value needs them ([`written`]), and what it writes
-/// always reads back.
+/// the folder and a comment. The closing quote is the first quote followed
+/// by spaces and then a comment, or, with none, the last quote followed only
+/// by spaces; so a value may hold quotes itself (`""a" b"` is `"a" b`), and
+/// a comment that holds or ends in a quote stays a comment (`"b" ; x"` is
+/// `b`). A value with no such quote (`"a"junk`, `"no end`) is read the plain
+/// way, whole up to its comment. The menu's save writes quotes itself when a
+/// value needs them ([`written`]), and what it writes reads back, except a
+/// value holding a quote then spaces and a `;` or `#`, which no line can
+/// tell from a value and a comment (a Windows path holds no quote).
 fn split_value(value: &str) -> (&str, Option<usize>) {
     let start = value.len() - value.trim_start().len();
-    if let Some(rest) = value[start..].strip_prefix('"')
-        && let Some(end) = rest.rmatch_indices('"').map(|(at, _)| at).find(|&at| ends_value(&rest[at + 1..]))
-    {
-        let after = start + 1 + end + 1;
-        let comment = value[after..].find([';', '#']).map(|at| after + at);
-        return (&rest[..end], comment);
+    if let Some(rest) = value[start..].strip_prefix('"') {
+        let mut quotes = rest.match_indices('"').map(|(at, _)| at);
+        let end = quotes.clone().find(|&at| rest[at + 1..].trim_start().starts_with([';', '#'])).or_else(|| quotes.next_back().filter(|&at| rest[at + 1..].trim().is_empty()));
+        if let Some(end) = end {
+            let after = start + 1 + end + 1;
+            let comment = value[after..].find([';', '#']).map(|at| after + at);
+            return (&rest[..end], comment);
+        }
     }
     let comment = value.find([';', '#']);
     (value[..comment.unwrap_or(value.len())].trim(), comment)
-}
-
-/// Whether `after`, the text after a quote, lets that quote close a quoted
-/// value: nothing but spaces, or spaces and then a comment.
-fn ends_value(after: &str) -> bool {
-    let t = after.trim_start();
-    t.is_empty() || t.starts_with([';', '#'])
 }
 
 /// `value` as the menu's save writes it: in double quotes when, written
@@ -327,6 +325,9 @@ mod tests {
             "f = \"\"a\" b\" ; q\n",
             "g = \"a\"junk ; j\n",
             "h = a\"b\n",
+            "i = \"b\" ; x\"\n",
+            "j = \"b\" ; x\"y\n",
+            "k = \"D:\\games\" ; \"old\"\n",
         ));
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
         assert_eq!(
@@ -340,15 +341,33 @@ mod tests {
                 ("f", "\"a\" b"),
                 ("g", "\"a\"junk"),
                 ("h", "a\"b"),
+                ("i", "b"),
+                ("j", "b"),
+                ("k", "D:\\games"),
             ]
         );
         let comments: Vec<Option<&str>> = file.lines.iter().skip(1).map(|l| inline_comment(l)).collect();
-        assert_eq!(comments, [Some("; mine"), Some("#note"), None, None, Some("; cut"), Some("; q"), Some("; j"), None]);
+        assert_eq!(
+            comments,
+            [
+                Some("; mine"),
+                Some("#note"),
+                None,
+                None,
+                Some("; cut"),
+                Some("; q"),
+                Some("; j"),
+                None,
+                Some("; x\""),
+                Some("; x\"y"),
+                Some("; \"old\""),
+            ]
+        );
     }
 
     #[test]
     fn a_folder_saved_from_the_menu_reads_back_whole() {
-        for folder in ["D:\\My #1 games\\cache", "D:\\My ; archive\\cache", "D:\\C# games", "E:\\a;b", "\"foo", "\"a\" ; b\"", " x\" "] {
+        for folder in ["D:\\My #1 games\\cache", "D:\\My ; archive\\cache", "D:\\C# games", "E:\\a;b", "\"foo", "\"a\" b\"", " x\" "] {
             let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
             file.set("pipeline_cache_dir", folder, Page::Untested);
             assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
