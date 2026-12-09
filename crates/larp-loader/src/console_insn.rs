@@ -710,7 +710,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         // Bytes read while another thread patched them may be a mix of old
         // and new: resume at the same address, to fault again on the old
         // instruction or run the new one.
-        if PATCHING.load(Relaxed) && REPLACING.load(std::sync::atomic::Ordering::Acquire) {
+        let replacing = REPLACING.load(std::sync::atomic::Ordering::Acquire);
+        // The site is remembered before `REPLACING` clears, so a patch that
+        // finished after the bytes were read still shows here.
+        if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
             return -1;
         }
         return 0;
@@ -746,6 +749,13 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         );
     }
     -1
+}
+
+/// Whether an instruction that did not decode should be run again rather
+/// than left to crash: while patching is on, when a patch is under way or
+/// the site was patched (its bytes may have been read mid-patch).
+fn retry_undecoded(patching: bool, replacing: bool, site: Option<bool>) -> bool {
+    patching && (replacing || site == Some(true))
 }
 
 /// Does `op`'s work on `ctx`, `next` the address after it. False when it
@@ -1172,7 +1182,7 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 mod tests {
     use super::{
         MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SITES, Sites, Span, Splice,
-        classify, span, splice, wait_patch,
+        classify, retry_undecoded, span, splice, wait_patch,
     };
 
     /// A span's bytes as the value [`splice`] takes.
@@ -1325,5 +1335,16 @@ mod tests {
         assert!(!sites.put(0x9000, true));
         assert_eq!(sites.find(0x1000 + SITES as u64 - 1), Some(false));
         assert_eq!(sites.find(0x9000), None);
+    }
+
+    #[test]
+    fn undecoded_bytes_retry_when_their_patch_finished_after_the_read() {
+        // Mid-patch, or patched since the bytes were read: run it again.
+        assert!(retry_undecoded(true, true, None));
+        assert!(retry_undecoded(true, false, Some(true)));
+        // Refused, never tried, or patching off: an undecodable instruction.
+        assert!(!retry_undecoded(true, false, Some(false)));
+        assert!(!retry_undecoded(true, false, None));
+        assert!(!retry_undecoded(false, true, Some(true)));
     }
 }
