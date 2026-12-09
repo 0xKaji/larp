@@ -73,16 +73,18 @@ def windows(lines, start=None, end=None):
                 raise ValueError(f"line {lineno}: {exc}") from exc
             if (start is not None and instant < start) or (end is not None and instant >= end):
                 continue
-            count = number(line, r"presents over (\d+)")
-            if not count or any(number(line, key + r" ([\d.]+)") is None
+            timing, _, changes = line.partition("; change from one to the next:")
+            count = number(timing, r"presents over (\d+)")
+            if not count or any(number(timing, key + r" ([\d.]+)") is None
                                 for key in ("median", "95th percentile", "longest")):
                 continue
             row = dict(
                 utc=instant.isoformat().replace("+00:00", "Z"),
                 frames=int(count),
-                p50=number(line, r"median ([\d.]+)"),
-                p95=number(line, r"95th percentile ([\d.]+)"),
-                worst=number(line, r"longest ([\d.]+)"),
+                interval_change_p95_ms=number(changes, r"95th percentile ([\d.]+)"),
+                p50=number(timing, r"median ([\d.]+)"),
+                p95=number(timing, r"95th percentile ([\d.]+)"),
+                worst=number(timing, r"longest ([\d.]+)"),
             )
         elif row and "dropped per frame:" in line and "ms" not in row:
             row.update({k: number(line, p) for k, p in HOST.items()})
@@ -119,6 +121,7 @@ def summarize(rows):
         ]
         return round(max(ratios), 2) if ratios else None
 
+    changes = [r["interval_change_p95_ms"] for r in rows if r.get("interval_change_p95_ms") is not None]
     metrics = {k: average(k) for k in (*HOST, *CARD)}
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
@@ -133,12 +136,13 @@ def summarize(rows):
         frames=sum(r["frames"] for r in rows),
         fps=round(1000 / metrics["ms"], 2),
         median_window_p95=statistics.median(r["p95"] for r in rows),
+        median_window_interval_change_p95_ms=statistics.median(changes) if changes else None,
         worst=max(r["worst"] for r in rows),
         **metrics,
         **memory,
         coverage={
             k: sum(r.get(k) is not None for r in rows)
-            for k in (*metrics, *MEMORY)
+            for k in (*metrics, *MEMORY, "interval_change_p95_ms")
         },
     )
 
