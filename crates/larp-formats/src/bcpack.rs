@@ -117,10 +117,10 @@ impl Reader<'_> {
     fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Error> {
         let (head, rest) = self
             .0
-            .split_at_checked(N)
+            .split_first_chunk::<N>()
             .ok_or(Error("table file ends early"))?;
         self.0 = rest;
-        Ok(head.try_into().unwrap_or([0; N]))
+        Ok(*head)
     }
     fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.bytes::<1>()?[0])
@@ -1265,6 +1265,9 @@ mod tests {
         assert!(r.u16().is_err());
     }
 
+    /// Pins the size gate in `parse_with` that keeps every slice reaching
+    /// the `Reader` exactly `TABLES_SIZE` long (this passed before the
+    /// `Reader` became fallible too).
     #[test]
     fn parse_with_rejects_wrong_size() {
         assert!(Tables::parse_with(&BUILTIN[..BUILTIN.len() - 1], false).is_err());
