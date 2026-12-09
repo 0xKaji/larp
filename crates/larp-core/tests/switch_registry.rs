@@ -1,5 +1,6 @@
 //! The switch registry: every `LARP_*` name `docs/environment-variables.md`
-//! promises must be read somewhere in the code.
+//! promises must be mentioned somewhere in the code. This is a drift check on
+//! source mentions, not a proof that a switch is consumed (see below).
 //!
 //! The docs file is the registry of the layer's environment switches: what a
 //! person may set, what values it takes and what it does. A row for a switch
@@ -108,20 +109,21 @@ fn this_file() -> PathBuf {
         .expect("this test's own file resolves")
 }
 
-/// Every name the registry promises is read in the code.
+/// Every name the registry promises is mentioned in the code: a drift check on
+/// source text, not proof of an environment read.
 #[test]
-fn every_documented_switch_is_read_in_the_code() {
+fn every_documented_switch_is_mentioned_in_the_code() {
     let workspace = root();
     let registry = workspace.join("docs/environment-variables.md");
     let documented = names(&std::fs::read_to_string(&registry).expect("the switch registry is readable"));
     assert!(!documented.is_empty(), "the registry names no switch at all: something is wrong here");
 
-    let read = read_names(&[workspace.join("crates"), workspace.join("apps")], &this_file());
-    let missing: Vec<&str> = documented.difference(&read).map(String::as_str).collect();
+    let mentioned = read_names(&[workspace.join("crates"), workspace.join("apps")], &this_file());
+    let missing: Vec<&str> = documented.difference(&mentioned).map(String::as_str).collect();
     assert!(
         missing.is_empty(),
-        "{} documented switch(es) are read nowhere in the Rust sources: {}\nA row that no code reads tells someone to set something \
-         that changes nothing. Document the switch's reading, or drop the row.",
+        "{} documented switch(es) are mentioned nowhere in the code of the Rust sources: {}\nA row that no code reads tells someone \
+         to set something that changes nothing. Document the switch's reading, or drop the row.",
         missing.len(),
         missing.join(", ")
     );
