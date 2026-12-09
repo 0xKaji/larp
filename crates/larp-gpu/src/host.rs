@@ -14151,10 +14151,13 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 pub(crate) fn constant_preview(at: usize) -> Option<[f32; 4]> {
     let mut words = [[0u8; 4]; 4];
     let bytes = words.as_flattened_mut();
-    let _ownership = crate::regions::guard_untaken(at, bytes.len())?;
+    let ownership = crate::regions::guard_cpu_read(at, bytes.len())?;
     if !read_through_kernel(at as *const u8, bytes.as_mut_ptr(), bytes.len()) {
         return None;
     }
+    drop(ownership);
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(at, bytes.len());
     Some(words.map(f32::from_le_bytes))
 }
 
