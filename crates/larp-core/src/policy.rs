@@ -75,7 +75,15 @@ const MAX_SYMLINK_HOPS: u32 = 40;
 /// not exist yet can still be compared.
 fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
     let mut hops = MAX_SYMLINK_HOPS;
-    resolve_inner(path, &mut hops)
+    // Errors deep in a link chain name the link target being resolved;
+    // report the path the caller asked about instead.
+    resolve_inner(path, &mut hops).map_err(|err| match err {
+        PolicyError::Io { source, .. } => PolicyError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => other,
+    })
 }
 
 fn resolve_inner(path: &Path, hops: &mut u32) -> Result<PathBuf, PolicyError> {
@@ -149,7 +157,15 @@ fn expand_tail(
             Ok(metadata) => metadata.file_type().is_symlink(),
             // Not there yet (or under a missing/file component): the
             // plain missing-tail case, appended lexically as before.
-            Err(_) => false,
+            Err(err) if is_absent(&err) => false,
+            // Permission denied, I/O failure, ...: the component could not
+            // be inspected, so it may be a link into the repo. Fail closed.
+            Err(source) => {
+                return Err(PolicyError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
         };
         if !is_symlink {
             current = candidate;
@@ -177,6 +193,19 @@ fn expand_tail(
         current = resolve_inner(&target, hops)?;
     }
     Ok(current)
+}
+
+/// Whether a `symlink_metadata` failure means there is no entry at the path.
+///
+/// `NotFound` is the plain missing component. `NotADirectory` means an
+/// earlier component is a regular file, so nothing can exist below it and
+/// there is no link to follow. Every other error means the entry could not
+/// be inspected, which the guard must not treat as "not a symlink".
+fn is_absent(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 #[cfg(test)]
@@ -210,6 +239,23 @@ mod tests {
             ),
             "expected non-existing path resolving inside repo to return InsideRepo: {path:?}"
         );
+    }
+
+    #[test]
+    fn only_missing_entries_count_as_absent() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::NotFound, ErrorKind::NotADirectory] {
+            assert!(is_absent(&Error::from(kind)), "{kind:?} should be absent");
+        }
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidInput,
+            ErrorKind::InvalidData,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            assert!(!is_absent(&Error::from(kind)), "{kind:?} must fail closed");
+        }
     }
 
     /// Symlink tests need real symlinks; gated to Unix (the host here is
@@ -320,6 +366,60 @@ mod tests {
         }
 
         #[test]
+        fn uninspectable_tail_component_fails_closed() {
+            use std::os::unix::fs::PermissionsExt;
+
+            /// Gives the directory its permissions back so `TempDir` can
+            /// remove it, even if an assertion below panics.
+            struct Restore(PathBuf);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let base = TempDir::new("denied");
+            let locked = base.path().join("locked");
+            std::fs::create_dir_all(&locked).expect("create locked dir");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("lock dir");
+            let _restore = Restore(locked.clone());
+
+            let requested = locked.join("sub").join("deep");
+            // Root (and some sandboxes) ignore the mode bits; nothing to test.
+            if std::fs::symlink_metadata(locked.join("sub"))
+                .err()
+                .is_none_or(|err| err.kind() != std::io::ErrorKind::PermissionDenied)
+            {
+                eprintln!("skipping: mode 000 does not deny lookups here");
+                return;
+            }
+
+            match ensure_outside_repo(&requested) {
+                Err(PolicyError::Io { path, source }) => {
+                    assert_eq!(path, requested, "error should name the requested path");
+                    assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                other => panic!("expected PermissionDenied Io error, got {other:?}"),
+            }
+
+            // Same through a dangling link: the denial is hit while resolving
+            // the link's target, and still names the path the caller passed.
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
+            symlink(locked.join("x"), cache.join("link")).expect("create link");
+            let requested = cache.join("link").join("sub");
+            match ensure_outside_repo(&requested) {
+                Err(PolicyError::Io { path, source }) => {
+                    assert_eq!(path, requested, "error should name the requested path");
+                    assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                other => panic!("expected PermissionDenied Io error, got {other:?}"),
+            }
+        }
+
+        #[test]
         fn plain_tail_behaviour_unchanged() {
             let base = TempDir::new("plain");
             let repo = marked_repo(base.path());
@@ -349,37 +449,37 @@ mod tests {
             );
         }
 
-    #[test]
-    fn dotdot_after_dangling_symlink_uses_expanded_path() {
-        let base = TempDir::new("dotdot");
-        let repo = marked_repo(base.path());
-        let cache = base.path().join("cache");
-        std::fs::create_dir_all(&cache).expect("create cache dir");
+        #[test]
+        fn dotdot_after_dangling_symlink_uses_expanded_path() {
+            let base = TempDir::new("dotdot");
+            let repo = marked_repo(base.path());
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
 
-        // `link` dangles into the repo; kernel semantics resolve the rest
-        // against the target: link/.. is the repo root, not `cache`.
-        symlink(repo.join("newdir"), cache.join("link")).expect("create dangling link");
-        assert!(
-            matches!(
-                ensure_outside_repo(&cache.join("link").join("../evil")),
-                Err(PolicyError::InsideRepo { .. })
-            ),
-            "expected link/../evil to resolve inside the repo and be rejected"
-        );
+            // `link` dangles into the repo; kernel semantics resolve the rest
+            // against the target: link/.. is the repo root, not `cache`.
+            symlink(repo.join("newdir"), cache.join("link")).expect("create dangling link");
+            assert!(
+                matches!(
+                    ensure_outside_repo(&cache.join("link").join("../evil")),
+                    Err(PolicyError::InsideRepo { .. })
+                ),
+                "expected link/../evil to resolve inside the repo and be rejected"
+            );
 
-        // Same shape outside any repo stays allowed: link -> outside/newdir,
-        // so link/../back is outside/back.
-        let outside = base.path().join("outside");
-        std::fs::create_dir_all(&outside).expect("create outside dir");
-        symlink(outside.join("newdir"), cache.join("outlink")).expect("create outside link");
-        assert!(
-            ensure_outside_repo(&cache.join("outlink").join("../back")).is_ok(),
-            "expected outside link/../back to be allowed"
-        );
-    }
+            // Same shape outside any repo stays allowed: link -> outside/newdir,
+            // so link/../back is outside/back.
+            let outside = base.path().join("outside");
+            std::fs::create_dir_all(&outside).expect("create outside dir");
+            symlink(outside.join("newdir"), cache.join("outlink")).expect("create outside link");
+            assert!(
+                ensure_outside_repo(&cache.join("outlink").join("../back")).is_ok(),
+                "expected outside link/../back to be allowed"
+            );
+        }
 
-    #[test]
-    fn symlink_loop_tail_is_rejected_not_hang() {
+        #[test]
+        fn symlink_loop_tail_is_rejected_not_hang() {
             let base = TempDir::new("loop");
             let cache = base.path().join("cache");
             std::fs::create_dir_all(&cache).expect("create cache dir");
