@@ -29,7 +29,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
     *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
 - **NVIDIA, removal minutes into play with the shader heap already set:** the log line `no breadcrumbs (... 0x887A0004)` in older builds is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, run one change at a time from a `cmd` window in the `Larp` folder, each until it crashes or clearly outlasts the usual time:
-  1. `set LARP_D3D12_DRED=1` — no change in behaviour; the log then names the command and faulting address. Attach that `play.log` to the issue. If it says no list was in flight and no page fault, the device was removed outside larp's command lists: check the shader heap above first.
+  1. Enable `LARP_D3D12_DRED=1` and confirm that `play.log` says `device-removed data on`. Attach that log, including the submission count, breadcrumbs and any fault address. If the breadcrumbs are `[]` and no address is reported, the cause is still unknown. On NVIDIA, include the shader heap size reported at startup.
   2. `set LARP_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set LARP_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
@@ -97,7 +97,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:**
   1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `Larp\data\7952987A\settings.ini` to reset to console default.
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
-  3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
+  3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)). Use one or the other, not both: with one of these resolutions larp patches the game's display mode itself, and it exits with `unexpected SDR mode` if another mod such as VI-Ultrawide has already changed it.
 
 ### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
 - **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
