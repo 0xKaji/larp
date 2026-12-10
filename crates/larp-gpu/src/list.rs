@@ -167,16 +167,32 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+/// is a host GPU, marking the draw state dirty unless `reset` is skipping
+/// a redundant clear on a recycled spare.
+#[inline]
+fn with_state_raw(
+    this: This,
+    mark_used: bool,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if mark_used {
+        guard.mark_used();
+    }
+    f(list, &mut guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Runs `f` with the host list and draw state of a title list, if there
+/// is a host GPU.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_raw(this, true, f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -254,6 +270,7 @@ pub(crate) fn with_recording<R>(
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.mark_used();
     Some(f(host, &mut state))
 }
 
@@ -332,7 +349,11 @@ fn fresh_list() -> Option<crate::host::HostList> {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| {
+            let mut list = h.new_list().ok()?;
+            list.mark_title();
+            Some(list)
+        }),
     }
 }
 
@@ -341,7 +362,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
 fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
+    idle_list().or_else(|| {
+        crate::host::host().and_then(|h| {
+            let mut list = h.new_closed_list().ok()?;
+            list.mark_title();
+            Some(list)
+        })
+    })
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -357,7 +384,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear();
+                state.clear_for_recycle();
                 states.push(state);
             }
             drop(_uploads);
@@ -404,7 +431,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear();
+            state.clear_for_recycle();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < IDLE_MOST.0 {
                 spare.push(state);
@@ -902,7 +929,10 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(mut list) => {
+                list.mark_title();
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
                 None
@@ -980,7 +1010,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    with_state(this, |host, state| {
+    with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
@@ -1092,6 +1122,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
