@@ -318,6 +318,7 @@ struct Fixed<'a> {
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
+    color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
     def_block: HashMap<Value, usize>,
     round16: Vec<Option<u8>>,
@@ -328,6 +329,44 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     writes_uavs: bool,
+}
+
+/// DXIL signature element for each hardware color export. The full-width
+/// patches can number EXPs densely across the nonzero CB_SHADER_MASK nibbles.
+/// Decide for the whole program: a compact slot can itself be a valid row.
+///
+/// The compact mapping is taken only when the exports cover exactly
+/// `mrt0..mrtN-1` for the N enabled rows. A program that exports a strict
+/// subset of its enabled rows (e.g. the mask enables rows 0 and 2 but only
+/// `mrt0` is written) deliberately keeps the direct mapping: such slots fit
+/// either numbering, and the direct one is what every program used before,
+/// so an ambiguous program translates as it always did.
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return direct;
+    };
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16 && let Some(row @ 0..=7) = output.row {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, id) in direct.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(n @ 0..=7) = export.target {
+            slots |= 1 << n;
+        }
+    }
+    if slots == (1 << count) - 1 { compact } else { direct }
 }
 
 impl<'a> Fixed<'a> {
@@ -353,6 +392,7 @@ impl<'a> Fixed<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
                 let mut m: HashMap<Site, &Interp> =
                     x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -628,6 +668,7 @@ struct Lower<'a> {
     descriptors: &'a HashMap<(Site, bool), &'a Source>,
     scalar: &'a HashMap<Site, Address>,
     exports: &'a HashMap<Site, &'a Export>,
+    color_outputs: &'a [Option<usize>; 8],
     interps: &'a HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
@@ -5287,6 +5328,7 @@ impl<'a> Lower<'a> {
             descriptors: &fixed.descriptors,
             scalar: &fixed.scalar,
             exports: &fixed.exports,
+            color_outputs: &fixed.color_outputs,
             interps: &fixed.interps,
             handles: HashMap::new(),
             strides: HashMap::new(),
@@ -11195,6 +11237,23 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // The console's range check gives zero for the bytes past the
+            // title's view; the whole-heap form of a table entry
+            // (`BYTES_IN_HEAP`) keeps the view's start but not its end. For
+            // the programs `by_hash::BOUNDED_SCALAR_READS` names (the mirror
+            // makeup's blur reads seven weight pairs, by a count from its
+            // constants, from a view of two), a read at an offset the code
+            // computes takes its entry as a slot alone: the host binds a raw
+            // view with the title's bounds, and D3D12 gives zero past it, also
+            // for single dwords of a wider load across its end. A read at an
+            // offset fixed in the code keeps the heap form: such offsets lie
+            // in the layout the title declared for the view. Every other
+            // program keeps the heap form.
+            if super::by_hash::current_lowering().bounded_scalar_reads
+                && !matches!(addr, V::Const(_))
+            {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift_bounded(src, true)?;
@@ -16469,6 +16528,78 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27) rounds
+            // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction;
+            // the host's (D3D's) truncates. Mesa's RADV reads the bit so (commit 58f25098), but its
+            // message's 1/64 grid does not fit the hardware: PC RDNA2 (gfx1036) point samples read
+            // back a grid of 1/256 of a texel, D3D's 8 subtexel bits, and (5 - 1/128) / 32 reads
+            // texel 4 there, which a 1/64 grid would round to 5. On NVIDIA, u = n * (1 / w) a few
+            // ULPs above an edge reads the texel before it, where the console rounds to the one
+            // after.
+            //
+            // For the programs `by_hash::ROUNDED_POINT_SAMPLES` names (each entry says which of its
+            // samples read at edges and what the texel before breaks), the coordinates move up by
+            // 1/512 of a texel of the level the host reads, half that grid step. That moves only
+            // coordinates within 1/512 of a texel below an edge, which a rounding grid of 1/256 or
+            // coarser sends to the texel after it; a coordinate further below reads what it read
+            // before. Every other program truncates as the host does: the grid of the console's own
+            // part is not measured. Unnormalised coordinates, implicit levels, cubes, gathers,
+            // samplers with a linear mip filter, and samplers from the heap or chosen by control
+            // flow are left alone.
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && kind != 5
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                // The level the host's sampler reads: the named one (0 for `_lz`) plus the
+                // sampler's bias, within the sampler's levels, rounded half up (D3D's point mip
+                // filter), within the view's. It is level 0, with nothing to compute, when the
+                // sampler's levels are 0 to 0 (as without a mip filter) or for `_lz` with no
+                // bias up and no least level above 0.
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    // The sampler's bounds are nonnegative, so conversion floors the level.
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
+                }
+            }
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
@@ -17639,10 +17770,8 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(n) => self.color_outputs.get(usize::from(n))
+                    .and_then(|&id| id.map(|id| (id, ch))),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
@@ -18670,6 +18799,15 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
+/// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
+/// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
+/// filter or none (word 2, bits 26-27): a linear one blends two levels, and the move is sized
+/// for one.
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
@@ -18743,6 +18881,72 @@ mod rcp_tests {
         let a = 1.5 * 2.0f32.powi(125);
         let r = rounded(a) + 1;
         assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
+    }
+}
+
+#[cfg(test)]
+mod color_output_tests {
+    use super::*;
+
+    fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
+        let stage = StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask,
+            patches: vec![],
+        };
+        // Put a non-color element first so an element ID cannot be mistaken for a row.
+        let output = |kind, row: Option<u32>| SigElement {
+            name: String::new(), index: row.unwrap_or(0), kind, comp: 9, interp: 0,
+            row, col: 0, cols: 4, usage: 0, half: false,
+        };
+        let outputs: Vec<_> = std::iter::once(output(17, None))
+            .chain(rows.iter().map(|&row| output(16, Some(row))))
+            .collect();
+        let exports: Vec<_> = slots.iter().copied().map(Target::Color)
+            .chain([Target::Depth, Target::Null])
+            .map(|target| Export {
+                site: (0, 0), target, values: [None; 4], compressed: false, done: false,
+            })
+            .collect();
+        color_outputs(&stage, &outputs, &exports)
+    }
+
+    #[test]
+    fn compact_and_direct_exports_for_every_target_mask() {
+        for mask in 0u16..256 {
+            // Deliberately reverse the signature and instruction order. Only the
+            // hardware slot number and the logical target's row determine routing.
+            let rows: Vec<u32> = (0..8).rev().filter(|r| mask & (1 << r) != 0).collect();
+            let channels = rows.iter().fold(0, |m, r| m | (0x5 << (4 * r)));
+            let count = rows.len();
+            let dense: Vec<_> = (0..count as u8).rev().collect();
+            let direct: Vec<_> = rows.iter().map(|&row| row as u8).collect();
+            let compact_routes = routes(&rows, channels, &dense);
+            let direct_routes = routes(&rows, channels, &direct);
+            for (n, &row) in rows.iter().rev().enumerate() {
+                assert_eq!(compact_routes[n], Some(count - n), "compact {mask:#x}");
+                assert_eq!(direct_routes[row as usize], Some(count - n), "direct {mask:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_exports_keep_direct_rows() {
+        let rows = [0, 2, 4];
+        for (mask, slots) in [(0xf0f0f, &[0, 2][..]), (0xf000f0f, &[0, 1, 2])] {
+            let map = routes(&rows, mask, slots);
+            assert_eq!(map, [Some(1), None, Some(2), None, Some(3), None, None, None]);
+        }
+        // A dual-source PS exposes two output semantics for one blended attachment.
+        assert_eq!(&routes(&[0, 1], 0xf, &[0, 1])[..2], &[Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn repeated_exports_and_declared_but_disabled_rows() {
+        let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
+        assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
     }
 }
 
@@ -18822,6 +19026,10 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_with(&[], load, body)
+    }
+
+    fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -18831,7 +19039,8 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
+        words.extend_from_slice(prelude);
+        words.extend_from_slice(&image);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
@@ -18913,6 +19122,42 @@ mod int_image_load_tests {
         .expect("lower")
     }
 
+    /// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per
+    /// spatial coordinate (the move toward the texel after an edge) only in a program
+    /// `by_hash::ROUNDED_POINT_SAMPLES` names and only when the sampler rounds its point samples,
+    /// so on any host, without a GPU.
+    #[test]
+    fn only_rounding_point_samplers_move_both_coordinates() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let divisions = |listed: bool, word0, word2| {
+            let lowering = Lowering { rounded_points: listed, ..Lowering::default() };
+            let _lowering = enter_lowering(lowering);
+            let mut sampler = Vec::new();
+            for (reg, word) in [(24, word0), (25, 0), (26, word2), (27, 0)] {
+                sampler.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            // image_sample_lz v5, v[1:2], s[16:23], s[24:27] dmask:0x1
+            let sample = [0x3C << 26 | 0x27 << 18 | 1 << 8 | 1 << 3, 6 << 21 | 4 << 16 | 5 << 8 | 1];
+            let lowered = lower_image_cs_with(&sampler, sample, &[vop1(0x001, 0, 256 + 5)]);
+            let mut count = 0;
+            dxil_records(&lowered.dxil, |block, code, operands| {
+                // LLVM function block, BINOP record, fdiv of a spatial coordinate.
+                if block == Some(12) && code == 2 && operands.get(2) == Some(&4) {
+                    count += 1;
+                }
+            });
+            count
+        };
+        let clamp = 2 | 2 << 3 | 2 << 6;
+        assert_eq!(divisions(true, clamp, 0), 2);
+        assert_eq!(divisions(false, clamp, 0), 0, "program not listed");
+        assert_eq!(divisions(true, clamp | 1 << 27, 0), 0, "truncating sampler");
+        assert_eq!(divisions(true, clamp, 1 << 20), 0, "linear magnification");
+        assert_eq!(divisions(true, clamp, 1 << 22), 0, "linear minification");
+        assert_eq!(divisions(true, clamp, 2 << 26), 0, "linear mip filter");
+    }
+
     /// The program's user data and DXIL, lowered with user-data rows adding the host's zero
     /// (`wanted`) or not.
     fn lower_with_user_zero(wanted: bool) -> (Vec<super::UserData>, Vec<u8>) {
@@ -18961,6 +19206,7 @@ mod int_image_load_tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -19248,6 +19494,7 @@ mod int_image_load_tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -19344,6 +19591,7 @@ mod int_image_load_tests {
                 // PERSP_CENTER_ENA: i and j in v0 and v1.
                 input_addr: 1 << 1,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
