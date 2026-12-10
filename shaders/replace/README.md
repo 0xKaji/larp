@@ -280,7 +280,9 @@ and `.interface` files there (`apps/larp/build.rs`, which says when a file is co
 dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch
 refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and
-reflection stripped). A container compiled without
+reflection stripped). The build compiles with `-enable-16bit-types`: a replacement that uses `float16_t` (or another
+16-bit type) needs the device's native 16-bit shader operations (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`),
+and on a device without them it is refused at its program's first use and the translation runs. A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
 
@@ -298,7 +300,9 @@ log line.
 - `shader does not translate: its replacement's interface is made from the console layout and its .interface
   file`, with that interface, before `shader replaced`, for a program that does not translate.
 - `shader replacement refused: it binds <binding>, which the host does not declare` at the program's first
-  use, or `it declares structure view k at ..., the translation at ...`: the translation runs instead.
+  use, or `it declares structure view k at ..., the translation at ...`, or `it uses native 16-bit types (float16_t)
+  and the host device has no native 16-bit shader operations` (after the startup warning `host device: no native
+  16-bit shader operations`): the translation runs instead.
 - Diagnostics report: in `host ray tracing, query programs per frame`, per program
   with declared views, `(a replacement with declared structure views)` and its views bound to a host top level,
   to the empty one, and its dispatches dropped before the host side was ready.
