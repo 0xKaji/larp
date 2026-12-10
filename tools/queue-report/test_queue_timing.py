@@ -35,6 +35,19 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(lines, "2026", "2026-01-01T12:00:00")
 
+    def test_a_zoned_interval_is_moved_to_utc(self):
+        # frame_report takes these bounds; the same ones must select the same lines here.
+        lines = [histogram(2, "1", "1")]  # at 12:00:00 UTC
+        for start, end in (
+            ("2026-01-01T09:00:00-03:00", "2026-01-01T09:00:01-03:00"),
+            ("2026-01-01T12:00:00Z", "2026-01-01T12:00:01Z"),
+            ("2026-01-01T13:00:00+01:00", "2026-01-01T13:00:00.5+01:00"),
+        ):
+            with self.subTest(start=start, end=end):
+                self.assertEqual(summarize(lines, start, end)["histogram_frames"], 2)
+        with self.assertRaises(ValueError):
+            summarize(lines, "2026-01-01T12:00:00-03:00", "2026-01-01T12:00:01-03:00")
+
     def test_changed_layout(self):
         with self.assertRaises(ValueError):
             summarize([histogram(2, "1 " * 49, "0")], "2026", "2027")
