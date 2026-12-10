@@ -652,6 +652,11 @@ static WAIT_SITES: Sites = Sites::new();
 static SITES_PATCHED: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static SITES_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Wait exceptions at a site never tried because every one of the [`SITES`]
+/// was taken: each is emulated, as without the patch (diagnostics; the first
+/// is logged as a warning, so that a partial patch shows).
+#[cfg(windows)]
+static SITES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
 #[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
@@ -752,6 +757,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             other = kind(3),
             wait_sites_patched = SITES_PATCHED.load(Relaxed),
             wait_sites_refused = SITES_REFUSED.load(Relaxed),
+            wait_sites_full = SITES_FULL.load(Relaxed),
             memory_queries = QUERIES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
@@ -896,7 +902,16 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
 /// `at` is the address of code of the process.
 #[cfg(windows)]
 unsafe fn patch_wait(at: u64, op: Op) {
-    if !PATCHING.load(Relaxed) || WAIT_SITES.find(at).is_some() || WAIT_SITES.full() {
+    if !PATCHING.load(Relaxed) || WAIT_SITES.find(at).is_some() {
+        return;
+    }
+    if WAIT_SITES.full() {
+        if SITES_FULL.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                "console instructions: all {SITES} wait sites are taken; waits at other sites are emulated at every execution"
+            );
+        }
         return;
     }
     let Some((old, new)) = wait_patch(op) else {
@@ -905,9 +920,11 @@ unsafe fn patch_wait(at: u64, op: Op) {
     if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    // Another thread may have tried the site meanwhile; sites are
-    // remembered only by the thread that patches.
-    if WAIT_SITES.find(at).is_none() {
+    // Another thread may have tried the site, or taken the last slot,
+    // meanwhile; sites are remembered only by the thread that patches, and
+    // a site is patched only where it can be remembered (a patched site
+    // that faults mid-patch is told apart by it, see `retry_undecoded`).
+    if WAIT_SITES.find(at).is_none() && !WAIT_SITES.full() {
         let tried = match span(at, new.len()) {
             None => Err("crosses a 16-byte boundary"),
             Some(span) => match crate::threads::in_title_code(at as usize, new.len() as u32) {
