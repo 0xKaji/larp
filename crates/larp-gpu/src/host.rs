@@ -4599,23 +4599,37 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// oscillation right at `target()` with [`give_chunks`].
 const SCRATCH_TARGET_HYSTERESIS: u64 = 64 << 20;
 
-/// Whether a new list scratch buffer should attempt a card-mapped
-/// (`GPU_UPLOAD` / CVV) allocation rather than PC upload memory. Only queries
-/// `fits_target` when the host supports card-mapped buffers so non-ReBAR
-/// adapters do not charge PC upload bytes against `cardmem`'s placed budget.
-fn should_place_scratch_on_card(card_mapped_supported: bool, fits_target: impl FnOnce() -> bool) -> bool {
-    card_mapped_supported && fits_target()
+/// Attempts to place a new list scratch buffer in card-mapped memory
+/// (`GPU_UPLOAD` / CVV) when supported and permitted by `reserve`. Commits the
+/// reservation only if `allocate` succeeds, rolling it back automatically on
+/// failure so failed allocations never leave phantom pressure in `PLACED_SINCE`.
+fn try_alloc_scratch_on_card<G, R>(
+    card_mapped_supported: bool,
+    reserve: impl FnOnce() -> Option<G>,
+    allocate: impl FnOnce() -> Option<R>,
+    commit: impl FnOnce(G),
+) -> Option<R> {
+    if !card_mapped_supported {
+        return None;
+    }
+    let guard = reserve()?;
+    let res = allocate()?;
+    commit(guard);
+    Some(res)
 }
 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host supports it and the card's memory use
-/// stays under target (`crate::cardmem::may_fit_target`), else upload memory.
+/// stays under target (`crate::cardmem::reserve_under_target`), else upload
+/// memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if should_place_scratch_on_card(host.card_mapped_supported(), || {
-        crate::cardmem::may_fit_target(size, SCRATCH_TARGET_HYSTERESIS)
-    }) && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
-    {
+    if let Some((buffer, data)) = try_alloc_scratch_on_card(
+        host.card_mapped_supported(),
+        || crate::cardmem::reserve_under_target(size, SCRATCH_TARGET_HYSTERESIS),
+        || host.card_mapped_buffer(Pool::Bind, size),
+        crate::cardmem::PlacedGuard::commit,
+    ) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -21223,7 +21237,7 @@ enum CardMappedKind {
 
 #[cfg(test)]
 mod scratch_vram_budget_tests {
-    use super::{Spare, return_chunks, should_place_scratch_on_card};
+    use super::{Spare, return_chunks, try_alloc_scratch_on_card};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct FakeChunk {
@@ -21232,16 +21246,51 @@ mod scratch_vram_budget_tests {
     }
 
     #[test]
-    fn scratch_placement_skips_may_place_when_card_mapped_is_unsupported() {
-        let mut queried = false;
-        assert!(!should_place_scratch_on_card(false, || {
-            queried = true;
-            true
-        }));
-        assert!(!queried, "non-ReBAR hosts must not charge PLACED_SINCE");
+    fn scratch_placement_skips_reservation_when_unsupported_and_rolls_back_on_failure() {
+        let mut reserved = false;
+        let mut committed = false;
+        assert!(try_alloc_scratch_on_card(
+            false,
+            || {
+                reserved = true;
+                Some(())
+            },
+            || Some(42),
+            |()| committed = true,
+        )
+        .is_none());
+        assert!(!reserved, "non-ReBAR hosts must not charge PLACED_SINCE");
+        assert!(!committed);
 
-        assert!(should_place_scratch_on_card(true, || true));
-        assert!(!should_place_scratch_on_card(true, || false));
+        // Reservation rolls back (not committed) when D3D12 allocation fails.
+        struct DropFlag<'a>(&'a mut bool);
+        impl Drop for DropFlag<'_> {
+            fn drop(&mut self) {
+                *self.0 = true;
+            }
+        }
+        let mut rolled_back = false;
+        let mut was_committed = false;
+        assert!(try_alloc_scratch_on_card(
+            true,
+            || Some(DropFlag(&mut rolled_back)),
+            || None::<u32>,
+            |g| {
+                was_committed = true;
+                std::mem::forget(g);
+            },
+        )
+        .is_none());
+        assert!(rolled_back, "failed card allocation must roll back reservation");
+        assert!(!was_committed);
+
+        // Reservation commits when allocation succeeds.
+        let mut committed_ok = false;
+        assert_eq!(
+            try_alloc_scratch_on_card(true, || Some(7u32), || Some(99u32), |_| committed_ok = true),
+            Some(99)
+        );
+        assert!(committed_ok);
     }
 
     #[test]
@@ -21320,9 +21369,39 @@ mod scratch_vram_budget_tests {
     fn live_host_scratch_buffer_and_spare_respect_card_budget_on_hardware() {
         let host = super::host().expect("D3D12 host");
         let supported = host.card_mapped_supported();
+
+        // 1. Under normal budget: capture expected decision BEFORE allocating so
+        //    the allocation's own `PLACED_SINCE` update cannot skew the check.
+        crate::cardmem::ask(None);
+        crate::cardmem::refresh_for_test();
+        let expected_card = supported && crate::cardmem::would_fit_target(super::SCRATCH_FIRST, super::SCRATCH_TARGET_HYSTERESIS);
         let (_, _, card) = super::scratch_buffer(host, super::SCRATCH_FIRST).expect("scratch_buffer failed");
-        assert_eq!(card, supported && crate::cardmem::may_fit_target(0, super::SCRATCH_TARGET_HYSTERESIS));
+        assert_eq!(card, expected_card);
+
+        // Seed `SPARE` with a chunk while under target.
         let chunk = super::take_chunk(host, super::SCRATCH_FIRST).expect("take_chunk failed");
         super::give_chunks(vec![(chunk, super::SCRATCH_FIRST)]);
+
+        // 2. Force an over-target state via `--card-budget` (1 byte -> target 0)
+        //    and verify both admission spill to PC upload memory and idle card
+        //    spare shedding on live hardware.
+        crate::cardmem::ask(Some(1));
+        crate::cardmem::refresh_for_test();
+        if crate::cardmem::figures().is_some() {
+            assert!(crate::cardmem::over_target(), "1-byte asked budget must report over_target");
+            let (_, _, card_over) = super::scratch_buffer(host, super::SCRATCH_FIRST).expect("upload fallback failed");
+            assert!(!card_over, "over-target scratch_buffer must spill to PC upload memory");
+            let upload_chunk = super::take_chunk(host, super::SCRATCH_FIRST).expect("take_chunk over target failed");
+            super::give_chunks(vec![(upload_chunk, super::SCRATCH_FIRST)]);
+            let spare = super::SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                spare.kept.iter().all(|(c, _)| !c.card),
+                "give_chunks while over_target must shed all idle card-resident chunks from SPARE"
+            );
+        }
+
+        // Restore default budget.
+        crate::cardmem::ask(None);
+        crate::cardmem::refresh_for_test();
     }
 }
