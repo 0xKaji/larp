@@ -410,6 +410,36 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
     ]
 }
 
+/// The two compute-scoped texture barriers that take subresources `sub` of
+/// `texture` from `LAYOUT_UNORDERED_ACCESS` to `LAYOUT_SHADER_RESOURCE` for a
+/// compute read and back to `LAYOUT_UNORDERED_ACCESS` (e.g. DLSS writing our
+/// scratch texture in UAV, NIS reading it in compute SRV, then returning it to
+/// UAV for the next frame). Avoids `SYNC_ALL` / `SYNC_COPY` pipeline drains.
+pub(crate) fn uav_to_compute_srv(texture: &ID3D12Resource, sub: [u32; 6]) -> [Texture; 2] {
+    uav_to_compute_srv_raw(texture.as_raw(), sub)
+}
+
+fn uav_to_compute_srv_raw(resource: *mut core::ffi::c_void, sub: [u32; 6]) -> [Texture; 2] {
+    [
+        Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource,
+            sub,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub,
+            flags: 0,
+        },
+    ]
+}
+
 /// A global barrier: sync before and after, access before and after
 /// (`D3D12_GLOBAL_BARRIER`'s layout).
 #[repr(C)]
@@ -1837,5 +1867,16 @@ mod tests {
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(r.any_access, 1);
+    }
+
+    #[test]
+    fn uav_to_compute_srv_avoids_sync_all_and_copy_scopes() {
+        let [to_srv, to_uav] = uav_to_compute_srv_raw(std::ptr::null_mut(), [0; 6]);
+        assert_eq!(to_srv.sync, [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(to_srv.access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(to_srv.layout, [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(to_uav.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(to_uav.access, [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS]);
+        assert_eq!(to_uav.layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS]);
     }
 }

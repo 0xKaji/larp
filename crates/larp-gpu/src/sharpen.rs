@@ -11,23 +11,21 @@
 //! FidelityFX (7). Off
 //! by default, as on the console.
 //!
-//! # The pass ([`record`])
+//! # The pass ([`prepare`] + [`record_prepared`])
 //!
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
 //! unchanged, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
 //! sharpening alone on its own cards (DLSS runs on no other), compiled by
-//! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
+//! `D3DCompile` at optimization level 3 (`crate::host::compile`, cs_5_1; NIS's
 //! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
-//! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
-//! title's output, so the output's first subresource is copied into a
-//! texture of ours (made for its size and format, again when they change)
-//! and NIS writes from that back into the output. The output stands in the
-//! unordered access layout the title hands it in (`crate::dlss` `output`):
-//! it is taken to the copy's layout and back around the copy, and NIS
-//! writes it there. Our texture rests in the common layout, which holds
-//! the shader's read, and is taken to the copy's layout and back around
-//! the copy; those barriers order the copy after the previous pass's read
-//! and before this one's. Root
+//! vkd3d-shader). NIS reads one texture and writes another; [`prepare`] hands
+//! DLSS an intermediate UAV texture of ours (resting in
+//! `LAYOUT_UNORDERED_ACCESS`, made for the output's size and format) as its
+//! direct output, and [`record_prepared`] transitions only that intermediate
+//! texture (`UAV -> SRV` before dispatch, `SRV -> UAV` after) while NIS writes
+//! straight into the title's output (which never leaves
+//! `LAYOUT_UNORDERED_ACCESS`), avoiding a full-resolution `CopyTextureRegion`
+//! and `SYNC_ALL` barriers on the title's output. Root
 //! signature, pipeline and the shader-visible heap of the two views are
 //! ours; the title's next draw or dispatch sets its own again
 //! (`crate::draw::State::after_foreign`, as after NGX).
@@ -55,7 +53,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
@@ -339,19 +336,19 @@ impl Pass {
             MipLevels: 1,
             Alignment: 0,
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..*desc
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a texture; the common state is the
-        // common layout.
+        // SAFETY: plain creation of a texture; starts in UNORDERED_ACCESS so
+        // DLSS can write directly into it without a copy or transition.
         let result = unsafe {
             device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &made_desc,
-                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 None,
                 &mut made,
             )
@@ -392,33 +389,85 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
-/// writing `output` (the host texture of the title's output) in linear HDR
-/// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
-/// pass is recorded behind it (module comment), and the title's state is
-/// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+/// Prepared zero-copy sharpening target handed to DLSS before `ngx.evaluate`:
+/// DLSS writes directly into `copy` (resting in `LAYOUT_UNORDERED_ACCESS`),
+/// and [`record_prepared`] then sharpens from `copy` straight into the title's
+/// `output`, eliminating the per-frame full-resolution `CopyTextureRegion` and
+/// both `SYNC_ALL` barrier pairs.
+pub(crate) struct Prepared {
+    pass: &'static Pass,
+    pipeline: &'static ID3D12PipelineState,
+    copy: ID3D12Resource,
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+    strength: f32,
+}
+
+impl Prepared {
+    /// Raw `ID3D12Resource*` of the intermediate UAV texture for DLSS's `Output`
+    /// parameter.
+    pub(crate) fn copy_raw(&self) -> *mut c_void {
+        self.copy.as_raw()
+    }
+
+    /// Keeps the intermediate texture alive for the lifetime of `list`.
+    pub(crate) fn keep_on(&self, list: &HostList) {
+        list.keep(&self.copy);
+    }
+}
+
+/// Checks whether NIS sharpening should run for this DLSS evaluation and, if
+/// so, returns a [`Prepared`] intermediate UAV texture matching `output`'s size
+/// and format so DLSS can write directly into it (zero-copy).
+pub(crate) fn prepare(output: *mut c_void, hdr: bool) -> Option<Prepared> {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
-        return;
+        return None;
     }
+    // SAFETY: the host texture of the title's output, alive while the
+    // title's resource is, through this call.
+    let output = unsafe { ID3D12Resource::from_raw_borrowed(&output) }?;
+    let host = crate::host::host()?;
+    let pass = pass(&host.device)?;
+    let pipeline = pass.pipeline(&host.device, hdr)?;
+    // SAFETY: a live resource.
+    let desc = unsafe { output.GetDesc() };
+    let copy = pass.copy(&host.device, &desc, hdr)?;
+    Some(Prepared {
+        pass,
+        pipeline,
+        copy,
+        format: desc.Format,
+        width: desc.Width as u32,
+        height: desc.Height,
+        strength,
+    })
+}
+
+/// Records the NIS sharpening compute pass directly from `prepared.copy` (just
+/// written by DLSS in `LAYOUT_UNORDERED_ACCESS`) into the title's `output`
+/// (which stays in `LAYOUT_UNORDERED_ACCESS` throughout, requiring zero copies
+/// and zero barriers on `output`).
+pub(crate) fn record_prepared(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    output: *mut c_void,
+    hdr: bool,
+    prepared: Prepared,
+) {
     // SAFETY: the host texture of the title's output, alive while the
     // title's resource is, through this call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
-    // SAFETY: a live resource.
-    let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
-    let (width, height) = (desc.Width as u32, desc.Height);
+    let Prepared { pass, pipeline, copy, format, width, height, strength } = prepared;
     let constants = config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: desc.Format,
+        Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -426,39 +475,31 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         },
     };
     let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: desc.Format,
+        Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
-    let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-    };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    let [copy_to_srv, copy_to_uav] = crate::barriers::uav_to_compute_srv(&copy, FIRST);
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| "NIS sharpening (ours, zero-copy): DLSS wrote scratch UAV, sharpened directly into output".to_owned());
     let l = &list.list;
-    // SAFETY: an open list; slots of our heap; the output, live, and our
-    // texture, which the list keeps; our heap, root signature and pipeline,
-    // live as long as the process; constants of the root signature's count.
+    // SAFETY: an open list; slots of our heap; `output` is live in UAV and
+    // `copy` is kept on `list`; our heap, root signature and pipeline live for
+    // the process; constants match the root signature's count.
     unsafe {
         host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
+        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of DLSS's direct output");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        crate::barriers::record_textures(l, &[copy_to_srv]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        crate::barriers::record_textures(l, &[copy_to_uav]);
     }
     list.keep(&copy);
     state.after_foreign(list);
@@ -502,4 +543,501 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_texture(
+        device: &ID3D12Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        flags: D3D12_RESOURCE_FLAGS,
+        initial: D3D12_RESOURCE_STATES,
+    ) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: flags,
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain texture creation on live device.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial, None, &mut res)
+                .expect("CreateCommittedResource texture");
+        }
+        res.expect("texture")
+    }
+
+    fn make_buffer(device: &ID3D12Device, bytes: u64, heap_type: D3D12_HEAP_TYPE, initial: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain buffer creation on live device.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial, None, &mut res)
+                .expect("CreateCommittedResource buffer");
+        }
+        res.expect("buffer")
+    }
+
+    fn aligned_row_pitch(width: u32, bpp: u32) -> u32 {
+        (width * bpp).div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+    }
+
+    fn upload_rgba8(host: &crate::host::Host, dst: &ID3D12Resource, dst_state: D3D12_RESOURCE_STATES, width: u32, height: u32, data: &[u8]) {
+        let row_pitch = aligned_row_pitch(width, 4);
+        let total = u64::from(row_pitch) * u64::from(height);
+        let upload = make_buffer(&host.device, total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        // SAFETY: valid mapped upload buffer.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut ptr)).expect("map upload");
+            let dst_slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), total as usize);
+            for y in 0..height as usize {
+                let src_row = &data[y * (width as usize * 4)..(y + 1) * (width as usize * 4)];
+                let dst_row = &mut dst_slice[y * row_pitch as usize..y * row_pitch as usize + width as usize * 4];
+                dst_row.copy_from_slice(src_row);
+            }
+            upload.Unmap(0, None);
+        }
+        let list = host.new_list().expect("upload list");
+        let l = &list.list;
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: width,
+                        Height: height,
+                        Depth: 1,
+                        RowPitch: row_pitch,
+                    },
+                },
+            },
+        };
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: valid live resources and command list.
+        unsafe {
+            if dst_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                l.ResourceBarrier(&[crate::host::transition(dst, dst_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            l.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            if dst_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                l.ResourceBarrier(&[crate::host::transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, dst_state)]);
+            }
+            std::mem::ManuallyDrop::drop(&mut { src_loc }.pResource);
+            std::mem::ManuallyDrop::drop(&mut { dst_loc }.pResource);
+        }
+        list.keep(&upload);
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    fn readback_rgba8(host: &crate::host::Host, src: &ID3D12Resource, src_state: D3D12_RESOURCE_STATES, width: u32, height: u32) -> Vec<u8> {
+        let row_pitch = aligned_row_pitch(width, 4);
+        let total = u64::from(row_pitch) * u64::from(height);
+        let rb = make_buffer(&host.device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let list = host.new_list().expect("readback list");
+        let l = &list.list;
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: width,
+                        Height: height,
+                        Depth: 1,
+                        RowPitch: row_pitch,
+                    },
+                },
+            },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(src.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: valid live resources and command list.
+        unsafe {
+            l.ResourceBarrier(&[crate::host::transition(src, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            l.ResourceBarrier(&[crate::host::transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, src_state)]);
+            std::mem::ManuallyDrop::drop(&mut { dst_loc }.pResource);
+            std::mem::ManuallyDrop::drop(&mut { src_loc }.pResource);
+        }
+        list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+
+        let mut out = vec![0u8; (width * height * 4) as usize];
+        // SAFETY: GPU execution finished; valid readback mapping.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut ptr)).expect("map readback");
+            let src_slice = std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize);
+            for y in 0..height as usize {
+                let src_row = &src_slice[y * row_pitch as usize..y * row_pitch as usize + width as usize * 4];
+                let dst_row = &mut out[y * (width as usize * 4)..(y + 1) * (width as usize * 4)];
+                dst_row.copy_from_slice(src_row);
+            }
+            rb.Unmap(0, None);
+        }
+        out
+    }
+
+    fn record_legacy_copy_sharpen(
+        host: &crate::host::Host,
+        list: &HostList,
+        pass: &Pass,
+        pipeline: &ID3D12PipelineState,
+        legacy_copy: &ID3D12Resource,
+        output: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        strength: f32,
+        hdr: bool,
+    ) {
+        use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+        let constants = config(strength, width, height, hdr);
+        let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+        let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
+        let [copy_there, copy_back] = crate::barriers::around(legacy_copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+        let loc = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let l = &list.list;
+        // SAFETY: valid live resources and command list.
+        unsafe {
+            host.device.CreateShaderResourceView(legacy_copy, Some(&read), cpu(0));
+            host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+            crate::barriers::record_textures(l, &[output_there, copy_there]);
+            let dst_loc = loc(legacy_copy);
+            let src_loc = loc(output);
+            l.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            std::mem::ManuallyDrop::drop(&mut { dst_loc }.pResource);
+            std::mem::ManuallyDrop::drop(&mut { src_loc }.pResource);
+            crate::barriers::record_textures(l, &[output_back, copy_back]);
+            l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            l.SetComputeRootSignature(&pass.root);
+            l.SetPipelineState(pipeline);
+            l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+            l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+            l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn live_zerocopy_nis_dispatch_and_readback_on_hardware() {
+        let host = crate::host::host().expect("D3D12 host");
+        ask(0.35);
+
+        // 1. Verify both HDR and SDR NIS pipelines prepare zero-copy UAV and
+        //    execute cleanly at 1920x1080 with narrow compute barriers.
+        let hdr_output = make_texture(
+            &host.device,
+            1920,
+            1080,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        for hdr in [true, false] {
+            let prepared = prepare(hdr_output.as_raw(), hdr).expect("prepare NIS zero-copy");
+            assert_ne!(prepared.copy_raw(), hdr_output.as_raw());
+            // SAFETY: live resource created with ALLOW_UNORDERED_ACCESS.
+            let copy_desc = unsafe { prepared.copy.GetDesc() };
+            assert_ne!(copy_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE);
+
+            let list = host.new_list().expect("host list");
+            let mut state = crate::draw::State::default();
+            record_prepared(&list, &mut state, hdr_output.as_raw(), hdr, prepared);
+            list.close();
+            host.execute(&[&list]);
+        }
+
+        // 2. Output readback equivalence check: synthetic checkerboard+edge image at 256x256
+        //    comparing legacy (CopyTextureRegion + SYNC_ALL) vs zero-copy narrow barriers.
+        let (w, h) = (256u32, 256u32);
+        let mut pattern = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let edge = if ((x / 16) + (y / 16)) % 2 == 0 { 220u8 } else { 40u8 };
+                pattern[i] = edge.wrapping_add((x & 31) as u8);
+                pattern[i + 1] = edge.wrapping_add((y & 31) as u8);
+                pattern[i + 2] = if (x + y) % 7 == 0 { 250 } else { 80 };
+                pattern[i + 3] = 255;
+            }
+        }
+        let sdr_out_pr = make_texture(
+            &host.device,
+            w,
+            h,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let sdr_out_legacy = make_texture(
+            &host.device,
+            w,
+            h,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let legacy_copy = make_texture(
+            &host.device,
+            w,
+            h,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let p = pass(&host.device).expect("NIS pass");
+        let sdr_pso = p.pipeline(&host.device, false).expect("NIS SDR PSO");
+
+        // PR zero-copy path: DLSS writes directly into `prepared.copy`, then NIS sharpens into `sdr_out_pr`.
+        let prepared = prepare(sdr_out_pr.as_raw(), false).expect("prepare SDR NIS");
+        upload_rgba8(host, &prepared.copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, w, h, &pattern);
+        {
+            let list = host.new_list().expect("pr nis list");
+            let mut state = crate::draw::State::default();
+            record_prepared(&list, &mut state, sdr_out_pr.as_raw(), false, prepared);
+            list.close();
+            host.execute(&[&list]);
+        }
+        let pr_pixels = readback_rgba8(host, &sdr_out_pr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, w, h);
+
+        // Legacy path: DLSS writes into `sdr_out_legacy`, then NIS copies to `legacy_copy` and sharpens back.
+        upload_rgba8(host, &sdr_out_legacy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, w, h, &pattern);
+        {
+            let list = host.new_list().expect("legacy nis list");
+            record_legacy_copy_sharpen(
+                host,
+                &list,
+                p,
+                sdr_pso,
+                &legacy_copy,
+                &sdr_out_legacy,
+                w,
+                h,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                0.35,
+                false,
+            );
+            list.close();
+            host.execute(&[&list]);
+        }
+        let legacy_pixels = readback_rgba8(host, &sdr_out_legacy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, w, h);
+
+        assert_ne!(pr_pixels, pattern, "NIS pass must actually sharpen the image");
+        let max_diff = pr_pixels
+            .iter()
+            .zip(legacy_pixels.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        println!("NIS zero-copy readback equivalence (256x256 SDR): max_diff={max_diff}");
+        assert_eq!(max_diff, 0, "zero-copy NIS output diverged from legacy copy path: max_diff={max_diff}");
+    }
+
+    #[test]
+    #[ignore = "manual GPU A/B benchmark"]
+    fn benchmark_nis_zerocopy_ab_on_hardware() {
+        let host = crate::host::host().expect("D3D12 host");
+        let (_, freq) = host.queue_clock(crate::queues::GRAPHICS).expect("GPU timestamp frequency");
+        ask(0.35);
+        let p = pass(&host.device).expect("NIS pass");
+
+        let mut qheap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: plain timestamp query heap.
+        unsafe {
+            host.device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut qheap,
+                )
+                .expect("CreateQueryHeap");
+        }
+        let qheap = qheap.expect("query heap");
+        let qbuf = make_buffer(&host.device, 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        let read_gpu_us = |qbuf: &ID3D12Resource| -> f64 {
+            // SAFETY: GPU finished executing; read two u64 timestamps.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                qbuf.Map(0, None, Some(&mut ptr)).expect("map qbuf");
+                let ts = std::slice::from_raw_parts(ptr.cast::<u64>(), 2);
+                let dt = ts[1].saturating_sub(ts[0]);
+                qbuf.Unmap(0, None);
+                dt as f64 * 1_000_000.0 / freq as f64
+            }
+        };
+
+        for (label, format, hdr) in [
+            ("1920x1080 HDR (R16G16B16A16_FLOAT)", DXGI_FORMAT_R16G16B16A16_FLOAT, true),
+            ("1920x1080 SDR (R8G8B8A8_UNORM)", DXGI_FORMAT_R8G8B8A8_UNORM, false),
+        ] {
+            let (w, h) = (1920u32, 1080u32);
+            let out_pr = make_texture(
+                &host.device,
+                w,
+                h,
+                format,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let out_legacy = make_texture(
+                &host.device,
+                w,
+                h,
+                format,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let legacy_copy = make_texture(&host.device, w, h, format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+            // Verify D3D12 resource accounting: compare driver allocation size of the
+            // legacy `FLAG_NONE` intermediate copy vs the zero-copy `ALLOW_UNORDERED_ACCESS`
+            // intermediate texture to measure any actual VRAM delta directly.
+            let prepared_probe = prepare(out_pr.as_raw(), hdr).expect("prepare VRAM probe");
+            // SAFETY: live D3D12 resources and device.
+            let (leg_alloc, pr_alloc) = unsafe {
+                let d_leg = legacy_copy.GetDesc();
+                let d_pr = prepared_probe.copy.GetDesc();
+                (
+                    host.device.GetResourceAllocationInfo(0, &[d_leg]).SizeInBytes,
+                    host.device.GetResourceAllocationInfo(0, &[d_pr]).SizeInBytes,
+                )
+            };
+            let vram_delta = pr_alloc as i64 - leg_alloc as i64;
+            println!(
+                "NIS {label} intermediate VRAM accounting: legacy={leg_alloc} B vs zero-copy={pr_alloc} B (delta={vram_delta:+} B)"
+            );
+            let pso = p.pipeline(&host.device, hdr).expect("NIS PSO");
+
+            const WARMUP: usize = 10;
+            const ITERS: usize = 60;
+            let (mut leg_cpu, mut pr_cpu) = (Vec::with_capacity(ITERS), Vec::with_capacity(ITERS));
+            let (mut leg_gpu, mut pr_gpu) = (Vec::with_capacity(ITERS), Vec::with_capacity(ITERS));
+
+            for i in 0..(WARMUP + ITERS) {
+                // Interleaved A/B order every iteration to eliminate clock/thermal drift bias.
+                for &run_pr in if i % 2 == 0 { &[false, true] } else { &[true, false] } {
+                    let list = host.new_list().expect("bench list");
+                    let t0 = std::time::Instant::now();
+                    // SAFETY: valid query heap and open command list.
+                    unsafe { list.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
+                    if run_pr {
+                        let prepared = prepare(out_pr.as_raw(), hdr).expect("prepare");
+                        let mut state = crate::draw::State::default();
+                        record_prepared(&list, &mut state, out_pr.as_raw(), hdr, prepared);
+                    } else {
+                        record_legacy_copy_sharpen(
+                            host,
+                            &list,
+                            p,
+                            pso,
+                            &legacy_copy,
+                            &out_legacy,
+                            w,
+                            h,
+                            format,
+                            0.35,
+                            hdr,
+                        );
+                    }
+                    // SAFETY: valid query heap and readback buffer.
+                    unsafe {
+                        list.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        list.list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &qbuf, 0);
+                    }
+                    list.close();
+                    let cpu_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                    host.execute(&[&list]);
+                    let gpu_us = read_gpu_us(&qbuf);
+                    if i >= WARMUP {
+                        if run_pr {
+                            pr_cpu.push(cpu_us);
+                            pr_gpu.push(gpu_us);
+                        } else {
+                            leg_cpu.push(cpu_us);
+                            leg_gpu.push(gpu_us);
+                        }
+                    }
+                }
+            }
+            let stats = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                let n = v.len();
+                let pct = |p: usize| v[(n.saturating_sub(1) * p) / 100];
+                let mean = v.iter().sum::<f64>() / n as f64;
+                (pct(50), pct(25), pct(75), pct(95), mean)
+            };
+            let (lc50, lc25, lc75, lc95, _) = stats(&mut leg_cpu);
+            let (pc50, pc25, pc75, pc95, _) = stats(&mut pr_cpu);
+            let (lg50, lg25, lg75, lg95, lg_mean) = stats(&mut leg_gpu);
+            let (pg50, pg25, pg75, pg95, pg_mean) = stats(&mut pr_gpu);
+            println!(
+                "NIS {label} (N={ITERS} interleaved): CPU p50 {lc50:.1} [p25..p75 {lc25:.1}..{lc75:.1}, p95 {lc95:.1}] -> {pc50:.1} [{pc25:.1}..{pc75:.1}, p95 {pc95:.1}] us ({:+.1}%); GPU p50 {lg50:.1} [{lg25:.1}..{lg75:.1}, p95 {lg95:.1}, mean {lg_mean:.1}] -> {pg50:.1} [{pg25:.1}..{pg75:.1}, p95 {pg95:.1}, mean {pg_mean:.1}] us ({:+.1}%)",
+                (pc50 - lc50) / lc50 * 100.0,
+                (pg50 - lg50) / lg50 * 100.0,
+            );
+        }
+    }
 }
