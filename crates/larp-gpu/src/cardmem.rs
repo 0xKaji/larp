@@ -441,16 +441,31 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
-/// Whether a copy of title memory or list scratch buffer of `bytes` may be
-/// placed in the card's memory instead of the PC's (`crate::shadow`,
-/// `crate::host`): with it the use stays under four fifths of the budget.
-/// Copies are made as the world loads, before its textures and targets are on
-/// the card: the fifth is theirs. With no figures, it may. What was allowed
-/// since the frame's look is counted with the use: a load makes many copies
-/// between two looks.
+/// Whether a copy of title memory of `bytes` may be made in the card's
+/// memory instead of the PC's (`crate::shadow`): with it the use stays
+/// under four fifths of the budget. Copies are made as the world loads,
+/// before its textures and targets are on the card: the fifth is theirs.
+/// With no figures, it may. What was allowed since the frame's look is
+/// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    if may {
+        PLACED_SINCE.fetch_add(bytes, Relaxed);
+    }
+    may
+}
+
+/// Whether a transient card-resident buffer of `bytes` fits within
+/// [`Figures::target`] with `margin` bytes of hysteresis below it
+/// (`crate::host` list scratch chunks). Unlike [`may_place`] (80% of budget),
+/// this keeps hot per-draw scratch buffers in card memory whenever VRAM has
+/// headroom below target, only spilling to PC upload memory near/over target.
+/// With no figures, it returns `true`.
+pub(crate) fn may_fit_target(bytes: u64, margin: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    let ceiling = f.target().saturating_sub(margin);
+    let may = f.used.saturating_add(PLACED_SINCE.load(Relaxed)).saturating_add(bytes) <= ceiling;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }

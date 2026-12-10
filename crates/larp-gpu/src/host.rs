@@ -4593,22 +4593,28 @@ const SPARE_MOST: u64 = 128 << 20;
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Hysteresis margin below `cardmem::Figures::target()` for placing new
+/// card-mapped list scratch chunks. Keeps active scratch buffers in fast VRAM
+/// while there is headroom below target, while preventing allocate/shed
+/// oscillation right at `target()` with [`give_chunks`].
+const SCRATCH_TARGET_HYSTERESIS: u64 = 64 << 20;
+
 /// Whether a new list scratch buffer should attempt a card-mapped
 /// (`GPU_UPLOAD` / CVV) allocation rather than PC upload memory. Only queries
-/// `may_place` when the host supports card-mapped buffers so non-ReBAR
+/// `fits_target` when the host supports card-mapped buffers so non-ReBAR
 /// adapters do not charge PC upload bytes against `cardmem`'s placed budget.
-fn should_place_scratch_on_card(card_mapped_supported: bool, may_place: impl FnOnce() -> bool) -> bool {
-    card_mapped_supported && may_place()
+fn should_place_scratch_on_card(card_mapped_supported: bool, fits_target: impl FnOnce() -> bool) -> bool {
+    card_mapped_supported && fits_target()
 }
 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
-/// ([`SCRATCH_ON_CARD`]) if the host supports it and the card's budget has
-/// room (`crate::cardmem::may_place`, matching `Pool::Bind`'s
-/// `Class::Placeable`), else upload memory.
+/// ([`SCRATCH_ON_CARD`]) if the host supports it and the card's memory use
+/// stays under target (`crate::cardmem::may_fit_target`), else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if should_place_scratch_on_card(host.card_mapped_supported(), || crate::cardmem::may_place(size))
-        && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
+    if should_place_scratch_on_card(host.card_mapped_supported(), || {
+        crate::cardmem::may_fit_target(size, SCRATCH_TARGET_HYSTERESIS)
+    }) && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
     {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
@@ -21315,7 +21321,7 @@ mod scratch_vram_budget_tests {
         let host = super::host().expect("D3D12 host");
         let supported = host.card_mapped_supported();
         let (_, _, card) = super::scratch_buffer(host, super::SCRATCH_FIRST).expect("scratch_buffer failed");
-        assert_eq!(card, supported && crate::cardmem::may_place(0));
+        assert_eq!(card, supported && crate::cardmem::may_fit_target(0, super::SCRATCH_TARGET_HYSTERESIS));
         let chunk = super::take_chunk(host, super::SCRATCH_FIRST).expect("take_chunk failed");
         super::give_chunks(vec![(chunk, super::SCRATCH_FIRST)]);
     }
