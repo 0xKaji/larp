@@ -89,8 +89,6 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
-    /// Native 16-bit types (`half` / `i16`).
-    pub native_16bit: bool,
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -3409,17 +3407,11 @@ impl Module {
                 _ => None,
             }
         };
-        let is_16bit = |t: Ty| matches!(self.types[t.0 as usize], TypeDef::Half | TypeDef::Int(16));
         for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                u.native_16bit |= is_16bit(inst.ty);
-                for_each_operand(&inst.op, |v| {
-                    let vt = self.type_of(v);
-                    u.int64 |= wide(vt);
-                    u.native_16bit |= is_16bit(vt);
-                });
+                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };

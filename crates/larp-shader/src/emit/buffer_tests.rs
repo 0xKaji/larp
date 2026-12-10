@@ -193,6 +193,23 @@ mod gpu {
         build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
     }
 
+    /// Validates `dxil` where a validator loads; a validator named by `LARP_DXIL` that
+    /// does not load fails the test instead of skipping the check.
+    fn validate_dxil(dxil: &[u8], what: &str) {
+        match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            Ok(mut v) => {
+                let mut copy = dxil.to_vec();
+                if let Err(e) = v.validate(&mut copy) {
+                    panic!("{what}: DXIL validation failed: {e}");
+                }
+            }
+            Err(e) => assert!(
+                std::env::var_os("LARP_DXIL").is_none(),
+                "{what}: LARP_DXIL is set but its validator does not load: {e}"
+            ),
+        }
+    }
+
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
@@ -1892,8 +1909,8 @@ mod gpu {
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
     }
 
-    /// Reference CPU model of RDNA2 f32 -> f16 conversion (RTZ or RTNE),
-    /// matching the original software `Lower::f16_bits`.
+    /// Reference CPU model of the console's f32 -> f16 conversion (RTZ or RTNE),
+    /// as `Lower::f16_bits` emits it.
     fn ref_f16_bits(x: u32, rtz: bool) -> u32 {
         let sign = (x >> 16) & 0x8000;
         let a = x & 0x7FFF_FFFF;
@@ -1934,9 +1951,13 @@ mod gpu {
         sign | r
     }
 
+    /// Both console f32 -> f16 roundings come out with the console's bits on every
+    /// backend, the host's own conversion not being used: WARP's `fptrunc` rounds
+    /// toward zero where NVIDIA's rounds to nearest, and NaN payloads are the host's
+    /// choice there.
     #[test]
-    fn a5_hardware_f32_to_f16_rtne_and_rtz_validate_and_match_on_gpu() {
-        // Test cases covering zeros, subnormals, normals, ties, 65504, 65519,
+    fn a5_f32_to_f16_rtne_and_rtz_keep_the_console_bits_on_gpu() {
+        // Cases covering zeros, subnormals, normals, ties, 65504, 65519,
         // 65520, 65536, 1e10, +/-Inf, qNaN.
         let edge_f32: &[u32] = &[
             0x0000_0000, // +0.0
@@ -1965,55 +1986,26 @@ mod gpu {
             0xFFC0_0001, // -qNaN
         ];
         let cases: Vec<[u32; 4]> = edge_f32.iter().map(|&x| [x, 0, 0, 0]).collect();
-
-        // 1. RTNE: `v_cvt_f16_f32 v0, v1` (VOP1 opcode 0x00A) -> SM 6.2 fptrunc float -> half
-        let rtne_body = [vop1(0x00A, 0, 256 + 1)];
-        let rtne_shader = build_valu_cs(&rtne_body);
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-            let mut copy = rtne_shader.dxil.clone();
-            v.validate(&mut copy)
-                .expect("SM 6.2 fptrunc shader must pass DXIL validator");
-        }
         let mut mismatches = Vec::new();
+
+        // 1. To nearest even: `v_cvt_f16_f32 v0, v1` (VOP1 opcode 0x00A).
+        let rtne_shader = build_valu_cs(&[vop1(0x00A, 0, 256 + 1)]);
+        validate_dxil(&rtne_shader.dxil, "v_cvt_f16_f32");
         run_cases(&rtne_shader, &cases, |backend, [x, ..], got| {
-            let want_rtne = ref_f16_bits(x, false);
-            let want_rtz = ref_f16_bits(x, true);
-            if f32::from_bits(x).is_nan() {
-                if !((got & 0x7C00) == 0x7C00 && (got & 0x03FF) != 0) {
-                    mismatches.push(format!("{backend} RTNE NaN ({x:#010x}): got {got:#06x}"));
-                }
-            } else if backend == "warp" {
-                // D3D12 allows `fptrunc float -> half` to round RTNE or RTZ;
-                // WARP implements RTZ while NVIDIA hardware implements IEEE RTNE.
-                if got != want_rtne && got != want_rtz {
-                    mismatches.push(format!(
-                        "{backend} RTNE f16({x:#010x}): got {got:#06x}, want {want_rtne:#06x} or {want_rtz:#06x}"
-                    ));
-                }
-            } else if got != want_rtne {
-                mismatches.push(format!("{backend} RTNE f16({x:#010x}): got {got:#06x}, want {want_rtne:#06x}"));
+            let want = ref_f16_bits(x, false);
+            if got != want {
+                mismatches.push(format!("{backend} RTNE f16({x:#010x}): got {got:#06x}, want {want:#06x}"));
             }
         });
 
-        // 2. RTZ: `v_cvt_pkrtz_f16_f32 v0, v1, v1` (VOP2 opcode 0x2F) -> dx.op.legacyF32ToF16
-        let pkrtz_body = [host_float_tests::vop2(0x2F, 0, 1, 256 + 1)];
-        let rtz_shader = build_valu_cs(&pkrtz_body);
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-            let mut copy = rtz_shader.dxil.clone();
-            v.validate(&mut copy)
-                .expect("legacyF32ToF16 shader must pass DXIL validator");
-        }
+        // 2. Toward zero: `v_cvt_pkrtz_f16_f32 v0, v1, v1` (VOP2 opcode 0x2F), both halves.
+        let rtz_shader = build_valu_cs(&[host_float_tests::vop2(0x2F, 0, 1, 256 + 1)]);
+        validate_dxil(&rtz_shader.dxil, "v_cvt_pkrtz_f16_f32");
         run_cases(&rtz_shader, &cases, |backend, [x, ..], got| {
-            let lo = got & 0xFFFF;
-            let hi = got >> 16;
-            assert_eq!(lo, hi, "{backend} pkrtz lanes must match");
             let want = ref_f16_bits(x, true);
-            if f32::from_bits(x).is_nan() {
-                if !((lo & 0x7C00) == 0x7C00 && (lo & 0x03FF) != 0) {
-                    mismatches.push(format!("{backend} RTZ NaN ({x:#010x}): got {lo:#06x}"));
-                }
-            } else if lo != want {
-                mismatches.push(format!("{backend} RTZ f16({x:#010x}): got {lo:#06x}, want {want:#06x}"));
+            let want = want | want << 16;
+            if got != want {
+                mismatches.push(format!("{backend} RTZ pk f16({x:#010x}): got {got:#010x}, want {want:#010x}"));
             }
         });
         assert!(mismatches.is_empty(), "f16 mismatches:\n{}", mismatches.join("\n"));
