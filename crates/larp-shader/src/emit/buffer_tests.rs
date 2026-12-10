@@ -203,10 +203,10 @@ mod gpu {
     fn build_cs_with_table_entry(
         body: &[u32],
         heap: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, check)
     }
 
     fn build_cs_full(
@@ -215,7 +215,7 @@ mod gpu {
         threads: [u32; 3],
         wave64: bool,
         emitted: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -264,8 +264,8 @@ mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        if let Some(table_offset_dwords) = extra_uav {
-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+        if let Some((table_offset_dwords, kind)) = extra_view {
+            native.used.push(UsedResource { table_offset_dwords, kind, ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -339,6 +339,38 @@ mod gpu {
     }
 
     #[test]
+    fn scalar_table_srv_reads_at_computed_offsets_take_a_bounded_view_by_hash() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 32; // table slot 1, entry 1
+        // s_buffer_load_dwordx2 s[16:17], s[12:15], immediate 8 or register s0.
+        for listed in [false, true] {
+            let _lowering = enter_lowering(Lowering {
+                bounded_scalar_reads: listed,
+                ..Lowering::default()
+            });
+            for (offset, computed) in [((125 << 25) | 8, false), (0, true)] {
+                let mut body = descriptor.to_vec();
+                body.extend([0xf424_0406, offset]);
+                body.push(vop1(0x001, 0, sgpr(17)));
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |lowered| {
+                    // Only a read the code places may pass the view's end, and only a
+                    // program `by_hash` names is bound by it: every other keeps the heap form.
+                    assert_eq!(
+                        lowered.slot_views.contains(&(1, 1)),
+                        listed && computed,
+                        "listed {listed}, computed {computed}"
+                    );
+                });
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Cbv)), |lowered| {
+                    assert!(!lowered.slot_views.contains(&(1, 1)));
+                });
+            }
+        }
+    }
+
+    #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
         use super::super::by_hash::{Lowering, enter_lowering};
 
@@ -354,7 +386,7 @@ mod gpu {
             body.extend(mubuf(0x07, 1, 5, 12, true, 0));
             body.extend(mubuf(0x00, 0, 5, 12, true, 0));
             // Put the next descriptor inside the same declared UAV range; it is not the UINT view.
-            build_cs_with_table_entry(&body, false, Some(480), |lowered| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
                 assert_eq!(
                     lowered.typed_buffer_accesses,
                     [
@@ -588,6 +620,7 @@ mod gpu {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                        (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -1646,6 +1679,7 @@ mod gpu {
             for u in &shader.user_data {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) | (RootType::Table, 1) => 0,
+                    (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
             }
@@ -1822,5 +1856,60 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+    }
+
+    #[test]
+    fn scoped_reachability_witness() {
+        let plain: Vec<u32> = Vec::new();
+        let skip32 = per_lane_skip();
+        let skip64 = per_lane_skip64();
+        // `v_mbcnt_lo_u32_b32 v1, -1, 0`: crosses 32-lane halves so wave64>32 on a
+        // wave32 host enters split-wave lowering and calls `own_bits::find`.
+        let cross_half = [0xD765_0001u32, 193 | (128 << 9)];
+        let mut saw_own_positive = false;
+        for wave64 in [false, true] {
+            let skip = if wave64 { &skip64 } else { &skip32 };
+            let bodies: [(&str, &[u32]); 3] = [
+                ("plain", &plain),
+                ("per_lane_skip", skip),
+                ("cross_half", &cross_half),
+            ];
+            for threads in [32u32, 64, 128] {
+                for host_wave32 in [false, true] {
+                    for (label, body) in bodies {
+                        super::super::own_bits::FIND_HITS.set(0);
+                        super::super::alike::FIND_HITS.set(0);
+                        lower::rayquery::SYNTHETIC_HITS.set(0);
+                        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+                        let _ = build_cs_with(body, false, [threads, 1, 1], wave64, true);
+                        lower::TEST_HOST_WAVE32.set(was);
+
+                        let program = NativeProgram {
+                            stage: HwStage::Cs,
+                            wave64,
+                            vgprs: 8,
+                            layout: Vec::new(),
+                            used: Vec::new(),
+                            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [threads, 1, 1] }),
+                            code: Vec::new(),
+                        };
+                        let gate13 = super::super::by_hash::tag13_gate(&program, host_wave32);
+                        let own_hits = super::super::own_bits::FIND_HITS.get();
+                        let alike_hits = super::super::alike::FIND_HITS.get();
+                        let syn_hits = lower::rayquery::SYNTHETIC_HITS.get();
+                        assert!(
+                            own_hits == 0 || gate13,
+                            "own_bits ran without tag 13 gate ({label}, wave64={wave64}, threads={threads}, host32={host_wave32})"
+                        );
+                        if own_hits > 0 {
+                            saw_own_positive = true;
+                        }
+                        assert_eq!(alike_hits, 0, "alike ran for unlisted shader");
+                        assert_eq!(syn_hits, 0, "synthetic ran for unlisted shader");
+                    }
+                }
+            }
+        }
+        assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
     }
 }
