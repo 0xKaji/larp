@@ -2442,7 +2442,7 @@ mod gpu {
                 kind: 3,
                 comp: 9,
                 interp: 0,
-                row: None,
+                row: Some(0),
                 col: 0,
                 cols: 4,
                 usage: 15,
@@ -2466,11 +2466,7 @@ mod gpu {
 
         // 1. Uniform user-data counts (s8, s9): M1 activates -> deferred dynamic SetMeshOutputCounts!
         let (dyn_mesh, dyn_ops) = lower_mesh(8, 9);
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-            let mut copy = dyn_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("M1 dynamic deferred mesh shader must pass DXIL validator");
-        }
+        validate_dxil(&dyn_mesh.dxil, "M1 dynamic deferred mesh shader must pass DXIL validator");
         let cbuf_pos = dyn_ops
             .iter()
             .position(|o| o == "cbufferLoadLegacy.i32")
@@ -2503,11 +2499,7 @@ mod gpu {
 
         // 2. Non-uniform count (`s3` MergedWaveInfo): M1 MUST reject and fall back to static prologue!
         let (fb_mesh, fb_ops) = lower_mesh(3, 9);
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-            let mut copy = fb_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("M1 fallback mesh shader must pass DXIL validator");
-        }
+        validate_dxil(&fb_mesh.dxil, "M1 fallback mesh shader must pass DXIL validator");
         let fb_counts = fb_ops
             .iter()
             .position(|o| o == "setMeshOutputCounts")
@@ -2523,7 +2515,7 @@ mod gpu {
     }
 
     #[test]
-    fn m1_gta6_mesh_alloc_oob_phase_b_and_lds_broadcast() {
+    fn m1_mesh_alloc_oob_phase_b_and_lds_broadcast() {
         let sop1 = |op: u32, sdst: u8, src0: u8| -> u32 {
             0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(src0)
         };
@@ -2551,9 +2543,9 @@ mod gpu {
             ]
         };
 
-        let lower_gta6_mesh = |non_uniform_counts: bool| -> (lower::Lowered, Vec<String>) {
+        let lower_title_mesh = |non_uniform_counts: bool| -> (lower::Lowered, Vec<String>) {
             let mut w: Vec<u32> = Vec::new();
-            // Compute flat thread ID in v0 (exact GTA 6 wave64 pattern):
+            // Compute flat thread ID in v0 (the title's wave64 pattern):
             //   s_bfe_u32 s10, s3 (MergedWaveInfo), (4 << 16) | 24
             //   v_mbcnt_lo_u32_b32 v0, -1, 0
             //   v_mbcnt_hi_u32_b32 v0, -1, v0
@@ -2566,7 +2558,7 @@ mod gpu {
             // v1 = 1.0 (vertex pos), v3 = 0 (prim indices)
             w.push(vop1(0x001, 1, 242));
             w.push(vop1(0x001, 3, 128));
-            // Read MeshGroup (v5) via v_readfirstlane_b32 s12, v5 (exact GTA 6 pattern).
+            // Read MeshGroup (v5) via v_readfirstlane_b32 s12, v5 (the title's pattern).
             w.push(vop1(0x002, 12, 256 + 5));
             if non_uniform_counts {
                 // Multi-instance style: count cone touches v0 (flat) via v_readfirstlane_b32.
@@ -2574,11 +2566,11 @@ mod gpu {
                 w.push(vop1(0x002, 22, 256 + 2)); // v_readfirstlane_b32 s22, v2
                 w.push(s_mov_b32(28, 9));
             } else {
-                // Standard GTA 6: counts derived from MeshGroup (v5) + user data (s8, s9).
+                // As the title has it: counts derived from MeshGroup (v5) + user data (s8, s9).
                 w.push(sop2(0x10, 22, 8, 12)); // s_or_b32 s22, s8, s12
                 w.push(s_mov_b32(28, 9));
             }
-            // Exact GTA 6 BB_idom `oob` check + (1, 1) workaround + `tid == 0` guard:
+            // The title's BB_idom `oob` check + (1, 1) workaround + `tid == 0` guard:
             //   s_cmp_eq_u32 s22, 0; s_movk_i32 s14, 128; s_cselect_b64 s[0:1], EXEC, 0
             //   s_cmp_eq_u32 s28, 0; s_cselect_b64 s[2:3], EXEC, 0
             //   s_cmp_lt_u32 s14, s22; s_cselect_b64 s[4:5], EXEC, 0
@@ -2611,7 +2603,7 @@ mod gpu {
             let br_skip_alloc = w.len();
             w.push(sopp(0x08, 0)); // s_cbranch_execz BB_join (patched below)
 
-            // Exact GTA 6 BB_alloc 6-inst template:
+            // The title's BB_alloc 6-inst template:
             w.push(sop2(0x1E, 7, 7, 128 + 12)); // s_lshl_b32 s7, s7, 12
             w.push(sop2(0x15, 106, 126, 2)); // s_andn2_b64 vcc, EXEC, s[2:3]
             w.push(sop2(0x10, 6, 7, 6)); // s_or_b32 s6, s7, s6
@@ -2620,13 +2612,13 @@ mod gpu {
             let br_skip_oob = w.len();
             w.push(sopp(0x07, 0)); // s_cbranch_vccnz BB_join (patched below)
 
-            // Exact GTA 6 BB_oob (tid == 0 && oob):
+            // The title's BB_oob (tid == 0 && oob):
             w.push(sopp(0x0A, 0)); // s_barrier
             w.push(vop1(0x038, 6, 129)); // v_bfrev_b32 v6, 1 -> 0x80000000
             w.extend([0xF800_08C0, 0x0000_0000]); // exp pos0 off, done
             w.extend([0xF800_0941, 0x0000_0006]); // exp prim v6, done
 
-            // Exact GTA 6 BB_join (BB_real prim guard):
+            // The title's BB_join (BB_real prim guard):
             let bb_join = w.len();
             w.push(sop1(0x04, 126, 0)); // s_mov_b64 EXEC, s[0:1]
             w.push(sopp(0x0A, 0)); // s_barrier
@@ -2699,7 +2691,7 @@ mod gpu {
                 kind: 3,
                 comp: 9,
                 interp: 0,
-                row: None,
+                row: Some(0),
                 col: 0,
                 cols: 4,
                 usage: 15,
@@ -2717,19 +2709,14 @@ mod gpu {
                     prims: Vec::new(),
                     mesh_stride: 128,
                 })
-                .expect("lower GTA 6 mesh")
+                .expect("lower the title's mesh")
             })
         };
 
-        // 1. Standard GTA 6 mesh shader: pure group-uniform counts via MeshGroup (v5) +
+        // 1. The title's mesh shader: pure group-uniform counts via MeshGroup (v5) +
         //    user data + v_cndmask_b32/v_readfirstlane_b32 `oob` (1,1)->(0,0) + Phase B!
-        let (std_mesh, std_ops) = lower_gta6_mesh(false);
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = std_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("GTA 6 M1 standard mesh shader must pass DXIL validator");
-        }
+        let (std_mesh, std_ops) = lower_title_mesh(false);
+        validate_dxil(&std_mesh.dxil, "M1 standard mesh shader must pass DXIL validator");
         let std_cbuf = std_ops
             .iter()
             .position(|o| o == "cbufferLoadLegacy.i32")
@@ -2740,7 +2727,7 @@ mod gpu {
             .expect("setMeshOutputCounts");
         assert!(
             std_counts > std_cbuf,
-            "GTA 6 M1 must defer setMeshOutputCounts after user-data & compute: {std_ops:?}"
+            "M1 must defer setMeshOutputCounts after user-data & compute: {std_ops:?}"
         );
         let std_umins_before = std_ops[..std_counts]
             .iter()
@@ -2748,11 +2735,11 @@ mod gpu {
             .count();
         assert!(
             std_umins_before >= 2,
-            "GTA 6 M1 must clamp dynamic out_v/out_p before setMeshOutputCounts: {std_ops:?}"
+            "M1 must clamp dynamic out_v/out_p before setMeshOutputCounts: {std_ops:?}"
         );
         assert!(
             !std_ops.iter().any(|o| o == "barrier"),
-            "Pure uniform GTA 6 M1 must not emit an LDS broadcast barrier: {std_ops:?}"
+            "Pure uniform M1 must not emit an LDS broadcast barrier: {std_ops:?}"
         );
         let std_emits = std_ops.iter().filter(|o| *o == "emitIndices").count();
         assert_eq!(
@@ -2760,15 +2747,10 @@ mod gpu {
             "Phase B must omit Phase-A pre-init emitIndices (leaving only BB_oob + BB_real): {std_ops:?}"
         );
 
-        // 2. Multi-instance GTA 6 mesh shader: non-uniform `flat`-derived count cone
+        // 2. Multi-instance mesh shader: non-uniform `flat`-derived count cone
         //    with `tid == 0` guard -> M1 activates via Thread-0 LDS Broadcast + Phase A!
-        let (inst_mesh, inst_ops) = lower_gta6_mesh(true);
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = inst_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("GTA 6 M1 LDS-broadcast mesh shader must pass DXIL validator");
-        }
+        let (inst_mesh, inst_ops) = lower_title_mesh(true);
+        validate_dxil(&inst_mesh.dxil, "M1 LDS-broadcast mesh shader must pass DXIL validator");
         let inst_barrier = inst_ops
             .iter()
             .position(|o| o == "barrier")
@@ -3798,7 +3780,7 @@ mod gpu {
                 kind: 3,
                 comp: 9,
                 interp: 0,
-                row: None,
+                row: Some(0),
                 col: 0,
                 cols: 4,
                 usage: 15,
@@ -3823,13 +3805,7 @@ mod gpu {
         // 1. Pure mesh shader: `add(prims_minus_1, 1)` hoists ABOVE `v_cos_f32` (`unary.f32`)
         //    AND emits `if (out_v == 0) ret void` early return (`dxil_ret_count >= 2`).
         let (pure_mesh, pure_ops) = lower_hoisted_mesh(false);
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = pure_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("P4-1 hoisted pure mesh shader must pass DXIL validator");
-        }
+        validate_dxil(&pure_mesh.dxil, "P4-1 hoisted pure mesh shader must pass DXIL validator");
         let counts_pos = pure_ops
             .iter()
             .position(|o| o == "setMeshOutputCounts")
@@ -3851,13 +3827,7 @@ mod gpu {
         // 2. Mesh shader with `Fields::Flat` `global_store_dword`:
         //    still hoists `setMeshOutputCounts`, but MUST disable early return (`rets == 1`)!
         let (store_mesh, store_ops) = lower_hoisted_mesh(true);
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            let mut copy = store_mesh.dxil.clone();
-            v.validate(&mut copy)
-                .expect("P4-1 global_store mesh shader must pass DXIL validator");
-        }
+        validate_dxil(&store_mesh.dxil, "P4-1 global_store mesh shader must pass DXIL validator");
         let store_counts = store_ops
             .iter()
             .position(|o| o == "setMeshOutputCounts")
