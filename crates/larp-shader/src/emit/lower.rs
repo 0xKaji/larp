@@ -7761,31 +7761,29 @@ impl<'a> Lower<'a> {
         {
             return m;
         }
-        // NVIDIA host float fast-path (default ON on NVIDIA):
-        // If both operands are provably finite, or one operand is a provably finite
-        // non-zero normal constant, 0*Inf and 0*NaN are impossible -> emit plain `fmul`
-        // (1 op, unlocks hardware FFMA, zero NaN risk).
+        // A factor that is never zero (a normal constant, or a value proven to lie away
+        // from zero, which no host's compare flushes) needs no compare: with both such,
+        // the plain product is the legacy one.
+        let nonzero_a = self.s.m.is_provably_nonzero_finite_f32(a);
+        let nonzero_b = self.s.m.is_provably_nonzero_finite_f32(b);
+        if nonzero_a && nonzero_b {
+            return m;
+        }
+        // NVIDIA host float fast-path (default ON on NVIDIA): with one never-zero
+        // factor, only the other one's compare is left. Finite factors are not enough
+        // to drop a compare: `-3 * 0` is -0 where the legacy product is +0.
         if host_float_bits() & 2 != 0 {
-            let finite_a = self.s.m.is_provably_finite_f32(a, 6);
-            let finite_b = self.s.m.is_provably_finite_f32(b, 6);
-            if (finite_a && finite_b)
-                || self.s.m.is_provably_nonzero_finite_f32(a)
-                || self.s.m.is_provably_nonzero_finite_f32(b)
-            {
-                return m;
-            }
-            // Half-finite: when one operand is provably finite, the other
-            // being 0 produces `±0.0` (never NaN), so only the finite operand
-            // needs the zero check against a possibly-Inf/NaN partner.
-            if finite_a {
+            let asked = if nonzero_a {
+                Some(b)
+            } else if nonzero_b {
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(asked) = asked {
                 let zero = self.s.m.f32(0);
-                let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-                return self.s.m.select(c, az, zero, m);
-            }
-            if finite_b {
-                let zero = self.s.m.f32(0);
-                let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-                return self.s.m.select(c, bz, zero, m);
+                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                return self.s.m.select(c, z, zero, m);
             }
         }
         let zero = self.s.m.f32(0);

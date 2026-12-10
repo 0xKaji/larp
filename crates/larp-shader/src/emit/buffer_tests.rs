@@ -2210,7 +2210,9 @@ mod gpu {
         let d_plain = host_float_tests::with_float_bits(0, || build_valu_cs(&finite_plain).dxil);
         assert_eq!(d_legacy, d_plain, "UIToFP * UIToFP legacy_mul must emit identical DXIL to plain v_mul_f32");
 
-        // 2. Provably-finite signed legacy_mul under bit 1: SIToFP(v1) * SIToFP(v2) -> byte-exact plain fmul!
+        // 2. Provably-finite signed legacy_mul under bit 1: SIToFP(v1) * SIToFP(v2) keeps its
+        // compares, as `-3 * 0` is -0 where the legacy product is +0
+        // (`legacy_mul_of_zero_is_plus_zero_whatever_the_signs` runs it).
         let signed_legacy = [
             vop1(0x005, 3, 256 + 1),
             vop1(0x005, 4, 256 + 2),
@@ -2223,7 +2225,7 @@ mod gpu {
         ];
         let ds_legacy = host_float_tests::with_float_bits(2, || build_valu_cs(&signed_legacy).dxil);
         let ds_plain = host_float_tests::with_float_bits(2, || build_valu_cs(&signed_plain).dxil);
-        assert_eq!(ds_legacy, ds_plain, "SIToFP * SIToFP legacy_mul under bit 1 must emit identical DXIL to plain v_mul_f32");
+        assert_ne!(ds_legacy, ds_plain, "SIToFP * SIToFP legacy_mul under bit 1 must not be a plain v_mul_f32");
 
         // 3. pow(0, 0) safety: `v_log_f32 v3, v2; v_mul_legacy_f32 v0, v1, v3`
         // log2(0) = -Inf (NOT provably finite!), so `0.0 * log2(0.0)` MUST return +0.0 (not NaN) even with bits=7!
@@ -2985,26 +2987,70 @@ mod gpu {
         );
     }
 
+    /// `v_mul_legacy_f32` gives +0 whenever a factor is ±0, whatever the sign of the
+    /// other, with every `LARP_HOST_FLOAT` bit: a plain product would give -0 for a
+    /// negative factor times +0, or a positive one times -0, which a later reciprocal,
+    /// `sign` or `< 0` tells apart.
     #[test]
-    fn s5_raw_buffer_load_i32_and_half_finite_legacy_mul() {
-        // 1. Half-finite legacy_mul under bit 1 (`host_float_bits() & 2`):
-        // `v_cvt_f32_i32 v3, v1` (provably finite) * `v2` (unproven dynamic, may be Inf/NaN/0).
+    fn legacy_mul_of_zero_is_plus_zero_whatever_the_signs() {
+        let (p0, n0) = (0.0f32.to_bits(), (-0.0f32).to_bits());
+        let neg3 = (-3i32) as u32;
+        // Both factors finite: `v_cvt_f32_i32` of `v1` and of `v2`.
+        let finite_both = [
+            vop1(0x005, 3, 256 + 1),
+            vop1(0x005, 4, 256 + 2),
+            host_float_tests::vop2(0x07, 0, 4, 256 + 3), // v_mul_legacy_f32 v0, v3, v4
+        ];
+        let finite_both_cases = [[neg3, 0, 0, 0], [3, 0, 0, 0], [0, neg3, 0, 0], [neg3, 2, 0, 0]];
+        let finite_both_want = [p0, p0, p0, (-6.0f32).to_bits()];
+        // One factor finite (`v_cvt_f32_i32 v1`), the other the raw bits of `v2`.
+        let finite_one = [
+            vop1(0x005, 3, 256 + 1),
+            host_float_tests::vop2(0x07, 0, 2, 256 + 3), // v_mul_legacy_f32 v0, v3, v2
+        ];
+        let finite_one_cases = [
+            [neg3, p0, 0, 0],
+            [5, n0, 0, 0],
+            [neg3, n0, 0, 0],
+            [0, f32::NEG_INFINITY.to_bits(), 0, 0],
+            [5, 3.0f32.to_bits(), 0, 0],
+        ];
+        let finite_one_want = [p0, p0, p0, p0, 15.0f32.to_bits()];
+        // A nonzero constant factor (inline -2.0) times the raw bits of `v2`.
+        let constant = [host_float_tests::vop2(0x07, 0, 2, 245)]; // v_mul_legacy_f32 v0, -2.0, v2
+        let constant_cases = [[0, p0, 0, 0], [0, n0, 0, 0], [0, 3.0f32.to_bits(), 0, 0]];
+        let constant_want = [p0, p0, (-6.0f32).to_bits()];
+        for bits in [0, 2, 7] {
+            for (what, body, cases, want) in [
+                ("finite * finite", &finite_both[..], &finite_both_cases[..], &finite_both_want[..]),
+                ("finite * any", &finite_one[..], &finite_one_cases[..], &finite_one_want[..]),
+                ("-2.0 * any", &constant[..], &constant_cases[..], &constant_want[..]),
+            ] {
+                for (backend, got) in host_float_tests::eval_shader(bits, body, cases) {
+                    for ((case, &g), &w) in cases.iter().zip(&got).zip(want) {
+                        assert_eq!(
+                            g, w,
+                            "{backend} LARP_HOST_FLOAT={bits} {what} {case:x?}: got {g:#010x}, want {w:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s5_raw_buffer_load_i32_and_finite_legacy_mul() {
+        // 1. legacy_mul of `v_cvt_f32_i32 v3, v1` (provably finite) and `v2` (unproven
+        // dynamic, may be Inf/NaN/0). A finite factor alone drops neither compare (the
+        // other's zero sets the sign of a plain product), so bit 1 of `LARP_HOST_FLOAT`
+        // leaves the DXIL as it is.
         let body = [
             vop1(0x005, 3, 256 + 1), // v_cvt_f32_i32 v3, v1
             host_float_tests::vop2(0x07, 0, 2, 256 + 3), // v_mul_legacy_f32 v0, v3, v2
         ];
         let d0 = host_float_tests::with_float_bits(0, || build_valu_cs(&body).dxil);
         let d2 = host_float_tests::with_float_bits(2, || build_valu_cs(&body).dxil);
-        assert_ne!(
-            d0, d2,
-            "half-finite legacy_mul under bit 1 must emit simplified single-zero-check DXIL"
-        );
-        assert!(
-            d2.len() <= d0.len(),
-            "half-finite legacy_mul must not grow DXIL ({} > {})",
-            d2.len(),
-            d0.len()
-        );
+        assert_eq!(d0, d2, "a finite factor alone must not change legacy_mul under bit 1");
         // Hardware/WARP bit-exactness on edge cases (0 * Inf == +0.0, 0 * NaN == +0.0, 5 * 0 == +0.0, 5 * 3 == 15):
         let cases = [
             [0u32, f32::INFINITY.to_bits(), 0, 0],
@@ -3026,7 +3072,7 @@ mod gpu {
             for (idx, (&g, &want)) in got.iter().zip(&expected).enumerate() {
                 assert_eq!(
                     g, want,
-                    "{backend} half-finite legacy_mul case {idx} mismatch: got {g:#010x}, want {want:#010x}"
+                    "{backend} finite legacy_mul case {idx} mismatch: got {g:#010x}, want {want:#010x}"
                 );
             }
         }

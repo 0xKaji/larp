@@ -1353,7 +1353,9 @@ impl Module {
                             None
                         }
                     };
-                    let host_fast = crate::emit::lower::host_float_bits() & 2 != 0;
+                    // Each rule below gives the select's own value, the sign of a zero
+                    // product included: a finite or nonzero factor alone does not, as
+                    // `-3 * 0` is -0 where the select gives +0.
                     if let Some(z_arg) = eq_zero_operand(self, c)
                         && (z_arg == ma || z_arg == mb)
                     {
@@ -1367,13 +1369,6 @@ impl Module {
                             && fin_b
                             && self.is_provably_nonneg_f32(ma, 6)
                             && self.is_provably_nonneg_f32(mb, 6)
-                        {
-                            return Some(f);
-                        }
-                        if host_fast
-                            && ((fin_a && fin_b)
-                                || self.is_provably_nonzero_finite_f32(ma)
-                                || self.is_provably_nonzero_finite_f32(mb))
                         {
                             return Some(f);
                         }
@@ -1398,21 +1393,12 @@ impl Module {
                         {
                             return Some(f);
                         }
-                        if host_fast && ((fin_a && fin_b) || nz_a || nz_b) {
-                            return Some(f);
-                        }
                         let (c_ma, c_mb) = if z1 == ma { (c1, c2) } else { (c2, c1) };
                         if nz_a {
                             c = c_mb;
                             inner = true;
                         } else if nz_b {
                             c = c_ma;
-                            inner = true;
-                        } else if host_fast && fin_a {
-                            c = c_ma;
-                            inner = true;
-                        } else if host_fast && fin_b {
-                            c = c_mb;
                             inner = true;
                         }
                     }
@@ -6269,6 +6255,52 @@ mod tests {
         k3.m.write();
     }
 
+    /// The legacy-multiply selects keep their compares for finite factors of unknown
+    /// sign with every `LARP_HOST_FLOAT` bit: `select(b == 0, 0, a * b)` and
+    /// `select(a == 0 || b == 0, 0, a * b)` give +0 for `a = -3, b = 0`, the plain
+    /// product -0.
+    #[test]
+    fn legacy_mul_selects_of_signed_finite_factors_stay() {
+        struct FloatBitsGuard(Option<u32>);
+        impl Drop for FloatBitsGuard {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_host_float_bits(self.0);
+            }
+        }
+        let _guard = FloatBitsGuard(crate::emit::lower::set_test_host_float_bits(Some(0)));
+        for bits in [0, 2, 7] {
+            crate::emit::lower::set_test_host_float_bits(Some(bits));
+            let mut k = kit();
+            let (i32t, f32t) = (k.m.int(32), k.m.float());
+            let (z0, z1) = (k.m.i32(0), k.m.i32(1));
+            let a_i = k.m.call(k.b, k.reads, vec![z0, z0]);
+            let b_i = k.m.call(k.b, k.reads, vec![z0, z1]);
+            // Finite (|x| <= 2^31) and of either sign.
+            let a = k.m.cast(k.b, Cast::SiToFp, a_i, f32t);
+            let b = k.m.cast(k.b, Cast::SiToFp, b_i, f32t);
+            let f0 = k.m.f32(0.0f32.to_bits());
+            let m_half = k.m.bin(k.b, Bin::Mul, a, b);
+            let b_zero = k.m.cmp(k.b, pred::OEQ, b, f0);
+            let half = k.m.select(k.b, b_zero, f0, m_half);
+            let m_full = k.m.bin(k.b, Bin::Mul, a, b);
+            let a_zero = k.m.cmp(k.b, pred::OEQ, a, f0);
+            let b_zero2 = k.m.cmp(k.b, pred::OEQ, b, f0);
+            let either = k.m.bin(k.b, Bin::Or, a_zero, b_zero2);
+            let full = k.m.select(k.b, either, f0, m_full);
+            let out0 = k.m.cast(k.b, Cast::Bitcast, half, i32t);
+            let out1 = k.m.cast(k.b, Cast::Bitcast, full, i32t);
+            k.m.call(k.b, k.writes, vec![out0, out1]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            let body = &k.m.blocks[k.b].body;
+            let count = |f: fn(&Op) -> bool| body.iter().filter(|&&id| f(&k.m.insts[id as usize].op)).count();
+            // (the two products and the zero compares of `b` may merge; each select stays)
+            assert_eq!(count(|op| matches!(op, Op::Select(..))), 2, "bits={bits}: both selects must stay");
+            assert!(count(|op| matches!(op, Op::Cmp(..))) >= 2, "bits={bits}: compares of a and b must stay");
+            k.m.write();
+        }
+    }
+
     #[test]
     fn p3c3a_rsqrt_fmax_samplecmp_finiteness_and_post_fold_legacy_mul() {
         struct FloatBitsGuard(Option<u32>);
@@ -6476,10 +6508,11 @@ mod tests {
         assert_eq!(sel0, 1, "at bits=0, nonzero-finite half-finite folds, finite*finite stays guarded");
         assert_eq!(cmp0, 2);
 
-        // At bits=2: BOTH fold completely to plain fmul (0 selects, 0 cmps)!
+        // At bits=2 the same: finite factors of unknown sign keep both compares, as
+        // `-3 * 0` would be -0 where the select gives +0.
         let (_, sel2, cmp2) = build_legacy_mul_case(2);
-        assert_eq!(sel2, 0, "at bits=2, rsqrt(FMax(x,eps)) * sampleCmp must fold to plain fmul");
-        assert_eq!(cmp2, 0);
+        assert_eq!(sel2, 1, "at bits=2, finite*finite of unknown sign must stay guarded");
+        assert_eq!(cmp2, 2);
         let _ = f_unk2;
     }
 }
