@@ -55,7 +55,7 @@
 //   stays, and why: the select before each min and max (`v_min_f32` at 0x350, 0x2030, 0x2ac0, 0x3694, 0x409c;
 //   `v_max_f32` at 0x4558, 0x4610, 0x46cc, 0x476c) takes the console's sign of a zero where both operands are zero,
 //   not a NaN or an infinity; the conversions to integers are plain casts; the conversion of the stored t to a 16-bit
-//   float, in integer arithmetic (`v_cvt_f16_f32` of v23 at 0x4df4), rounds as the console does, and its input can be infinite (t max is
+//   float, float16_t() (`v_cvt_f16_f32` of v23 at 0x4df4), rounds as the console does for every input but a NaN, and its input can be infinite (t max is
 //   made from the title's data, 1 / a count it loads); the tests of the origin and direction for NaN before each
 //   TraceRayInline are the query's guard, and the listing does not show every ray component ordered and t min <=
 //   t max; the legacy multiplies (110 `v_mul_legacy_f32` in the listing; here a select of 0 where an operand is 0)

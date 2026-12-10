@@ -45,8 +45,8 @@
 // can be zeros of opposite sign, the result carried on. Stays: the forms of v_sin and v_cos (the reduction to a
 // turn, the exact zeros at a quarter and a half turn), where the host's sin and cos give other values; the NaN tests
 // before each trace, the trace's guard (the ray's components come from title memory and are not shown ordered); the
-// conversion to half before a store, written out as the console's v_cvt_f16_f32 at 0x8c20 computes it (round to
-// nearest even, set at 0x8c18).
+// conversion to half before a store, float16_t(), which rounds as the console's v_cvt_f16_f32 at 0x8c20 does (round
+// to nearest even, set at 0x8c18) for every input but a NaN (the host gives one NaN for all).
 // Bounds, by kind of access (the translation's, larp-shader emit/shader.rs heap_handle, op; emit/lower.rs heap_slot):
 // - the reads of the table lists (t252) at ((ud + K) >> 5) << 2: no bound, below 2^29 by their arithmetic (24);
 // - buffer offsets the listing bounds: their clamp (2^31 - 64) gone, and the translation's test that the offset

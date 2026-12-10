@@ -47,8 +47,8 @@
 // - Floats. Nothing changed: the translation handles NaN and infinity around no min, max or conversion here. What
 //   stays, and why: the select before each min and max (`v_min_f32` at 0x34c, 0x1280, 0x1eac, 0x281c; `v_max_f32` at
 //   0x2ca8, 0x2d60, 0x2e1c, 0x2ebc) takes the console's sign of a zero where both operands are zero, not a NaN or an
-//   infinity; the conversions to integers are plain casts; the conversion of the stored t to a 16-bit float, in integer
-//   arithmetic (`v_cvt_f16_f32` of v24 at 0x3550), rounds as the console does, and its input can be infinite (t max
+//   infinity; the conversions to integers are plain casts; the conversion of the stored t to a 16-bit float, float16_t()
+//   (`v_cvt_f16_f32` of v24 at 0x3550), rounds as the console does for every input but a NaN, and its input can be infinite (t max
 //   is made from the title's data, 1 / a count it loads); the tests of the origin and direction for NaN before
 //   each TraceRayInline are the query's guard, and the listing does not show every ray component ordered and t min
 //   <= t max; the legacy multiplies (89 `v_mul_legacy_f32` in the listing; here a select of 0 where an operand is 0)
