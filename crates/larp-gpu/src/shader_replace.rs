@@ -170,6 +170,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
+    /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
+    counted: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -221,7 +224,14 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "rt-counts",
+        "rt-counts/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -505,6 +515,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        // Diagnostics builds only: plain builds never read `rt-counts/`.
+        with_counters = files.values().filter(|f| f.counted.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -565,6 +577,17 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        // The counters only a diagnostics build reads (`crate::rt`, positions):
+        // a plain build leaves the folder alone.
+        if cfg!(feature = "diagnostics")
+            && let Some(mut counted) =
+                load_variant(&dir.join("rt-counts").join(&fname), file, "counters", refused)
+        {
+            counted.wide =
+                load_variant(&dir.join("rt-counts").join("heap-2097152").join(&fname), file, "counters wide", refused)
+                    .map(Box::new);
+            file.counted = Some(Box::new(counted));
         }
     }
 }
@@ -781,6 +804,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        counted: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1022,7 +1046,8 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(base);
+    // A diagnostics build's counters variant, when it has one for the heap in use.
+    let o3_variant = base.counted.as_deref().and_then(pick_heap_variant).or_else(|| pick_heap_variant(base));
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {

@@ -20,7 +20,7 @@ writes the 1,000,000-slot DXIL to the replacement directory and the 2,097,152-sl
 `heap-2097152/` subdirectory. The loader selects the variant using the active heap size and shares the
 base file's binding declarations with the wide variant. If any installed replacement lacks a usable
 wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
-the entire `target/shader-replace/` tree, including the subdirectory and the binding declarations.
+the entire `target/shader-replace/` tree, including the subdirectories and the binding declarations.
 
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
@@ -138,7 +138,7 @@ The layer's own registers in `space1`, bound only when the translation declares 
 | `t254`, `u253` | title memory by address: the directory of 64 KiB pages and the fault notes (`SLOT_MEMORY`, `SLOT_FAULTS`; `emit/shader.rs`) |
 | `t252` | the lists of host view slots view tables are read through (`SLOT_TABLES`; "Descriptors") |
 | `t248`..`t251` | `RaytracingAccelerationStructure`: the host structure for the program's structure view k (`emit::sites::SLOT_RTAS`) |
-| `u252` | diagnostics builds: the ray-query comparison counters (`emit::sites::SLOT_RT_COUNTS`); a replacement that declares positions: its counters ("Ray tracing") |
+| `u252` | diagnostics builds: the ray-query comparison counters (`emit::sites::SLOT_RT_COUNTS`); a replacement that declares positions: its counters, in its `rt-counts/` build only ("The hit triangle's positions") |
 | `u248`..`u251` | a replacement that declares positions: the instance array of the top level at `t<248+k>` (`crate::rt::SLOT_INSTANCES`) |
 | `u254` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
 
@@ -222,10 +222,15 @@ A view declared with `positions` adds to the interface:
   geometry g at `4 (G + 2) + 36 (first[g] + p)`: its three vertices' `float3` in the order of the triangle's
   indices, after the geometry's Transform3x4 (the bottom level's space, as `ObjectToWorld3x4` takes it). The
   vertices are decoded as D3D12 reads the build's format (a two-component format's z 0);
-- `u252 space1`, the counters: the replacement may add to the 16 dwords from byte 34000
+- `u252 space1`, the counters: the replacement may add to the 16 dwords from byte 34000, under
+  `#ifdef LARP_RT_COUNTS` (below)
   (`crate::rt::POSITION_COUNTS_AT`): per block b (0 to 3) at dword 3b lanes at its position test, 3b + 1 lanes
   with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
-  diagnostics report prints them per frame.
+  diagnostics report prints them per frame. The build compiles a source that uses `LARP_RT_COUNTS` (itself or
+  through an include) twice: without it into the folder, and with `-DLARP_RT_COUNTS=1` into `rt-counts/` (and
+  `rt-counts/heap-2097152/`). Only a diagnostics build of the layer loads that variant, in place of the plain
+  one: a plain build adds nothing to the counters, and each build reads its own flavour whichever was built
+  last.
 
 All three are root UAVs (`RWByteAddressBuffer`), read only but the counters: the pool is written on one list
 and read on others, on both queues, so it stays in unordered access. Root views have no bounds: read an
@@ -289,7 +294,8 @@ log line.
 ## What the log says
 
 - `shader replacements` with the folder, the usable files, those with declared structure views, those with an
-  interface (`with_interface`) and the refused files, at the first program looked up; before it, `shader replacement refused: <why>` for each file that is
+  interface (`with_interface`), those with a counters variant (`with_counters`, diagnostics builds only) and the
+  refused files, at the first program looked up; before it, `shader replacement refused: <why>` for each file that is
   misnamed, not a DXIL container, of another stage than its name, or carries a root signature, and for each
   declaration refused.
 - `shader replaced` per program: hash, stage, file, size, `blake3` (of the bytes used), `vkd3d_hash` (the
