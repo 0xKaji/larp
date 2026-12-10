@@ -458,6 +458,8 @@ mod tests {
 
             // `link` dangles into the repo; kernel semantics resolve the rest
             // against the target: link/.. is the repo root, not `cache`.
+            // This is Unix behavior. On Windows, Win32 collapses `link\..`
+            // before the resolver sees the path, so there is no Windows twin.
             symlink(repo.join("newdir"), cache.join("link")).expect("create dangling link");
             assert!(
                 matches!(
@@ -498,6 +500,123 @@ mod tests {
                     "expected symlink loop to fail closed with Io error: {path:?}"
                 );
             }
+        }
+    }
+
+    /// Junctions are name-surrogate reparse points, so `FileType::is_symlink`
+    /// sees them and `read_link` returns their target. `mklink /J` creates one
+    /// without the symlink privilege, which is the case Windows CI can cover.
+    ///
+    /// Win32 collapses `link\..` before `expand_tail` sees the path, so the
+    /// Unix `dotdot` case has no Windows twin here.
+    #[cfg(windows)]
+    mod junction_tail {
+        use super::*;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(label: &str) -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "larp-policy-junction-{label}-{}-{n}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&dir).expect("create temp dir");
+                Self(dir)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn marked_repo(base: &Path) -> PathBuf {
+            let repo = base.join("repo");
+            std::fs::create_dir_all(&repo).expect("create repo dir");
+            std::fs::write(repo.join(ROOT_MARKER), "").expect("write marker");
+            repo
+        }
+
+        /// Creates a directory junction. Unlike `symlink_dir`, `mklink /J`
+        /// needs no privilege, so this is the test every Windows account can run.
+        fn junction(link: &Path, target: &Path) {
+            let out = Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(
+                out.status.success(),
+                "mklink /J {} {} failed:\n{}\n{}",
+                link.display(),
+                target.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn dangling_junction_tail_into_marked_repo_is_rejected() {
+            let base = TempDir::new("dangling-in");
+            let repo = marked_repo(base.path());
+            let target = repo.join("newdir");
+            std::fs::create_dir_all(&target).expect("create junction target");
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
+            let link = cache.join("link");
+            junction(&link, &target);
+            // The guard treats junctions as links only because `is_symlink`
+            // sees the name-surrogate reparse tag. Pin that premise.
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .expect("junction metadata")
+                    .file_type()
+                    .is_symlink(),
+                "a junction must report as a symlink"
+            );
+            // The review's case: the junction points at a path that no longer
+            // exists, so canonicalizing through it fails and it lands in the tail.
+            std::fs::remove_dir(&target).expect("remove junction target");
+
+            for path in [link.clone(), link.join("sub")] {
+                assert!(
+                    matches!(
+                        ensure_outside_repo(&path),
+                        Err(PolicyError::InsideRepo { .. })
+                    ),
+                    "expected dangling junction into repo to return InsideRepo: {path:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn dangling_junction_tail_outside_repo_is_allowed() {
+            let base = TempDir::new("dangling-out");
+            let cache = base.path().join("cache");
+            std::fs::create_dir_all(&cache).expect("create cache dir");
+            let target = base.path().join("outside-newdir");
+            std::fs::create_dir_all(&target).expect("create junction target");
+            let link = cache.join("link");
+            junction(&link, &target);
+            std::fs::remove_dir(&target).expect("remove junction target");
+
+            assert!(
+                ensure_outside_repo(&link.join("sub")).is_ok(),
+                "expected dangling junction outside repo to be allowed"
+            );
         }
     }
 }
