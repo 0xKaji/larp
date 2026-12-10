@@ -441,12 +441,13 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
-/// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// Whether a copy of title memory or list scratch buffer of `bytes` may be
+/// placed in the card's memory instead of the PC's (`crate::shadow`,
+/// `crate::host`): with it the use stays under four fifths of the budget.
+/// Copies are made as the world loads, before its textures and targets are on
+/// the card: the fifth is theirs. With no figures, it may. What was allowed
+/// since the frame's look is counted with the use: a load makes many copies
+/// between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
@@ -454,6 +455,12 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// Whether the card's memory use is currently past [`Figures::target`].
+/// `false` when the system reports no figures.
+pub(crate) fn over_target() -> bool {
+    figures().is_some_and(|f| f.used > f.target())
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
