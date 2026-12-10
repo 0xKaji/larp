@@ -43,7 +43,10 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{self, Relaxed},
+};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -452,67 +455,121 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     PLACED_SINCE.try_add(bytes, |cur| f.used.saturating_add(cur).saturating_add(bytes) <= f.budget / 10 * 8)
 }
 
-/// Generation-tagged bytes placed since the last [`look`] refresh.
-/// Serializes reservation, interval reset, and rollback so a stale
-/// [`PlacedGuard::drop`] from a prior accounting interval can never subtract
-/// from live reservations made after a reset.
-struct PlacedState {
-    generation: u64,
-    bytes: u64,
+/// Lock-free accounting of bytes placed since the last [`look`] refresh,
+/// split into `committed` (finished allocations from `may_place` or
+/// [`PlacedGuard::commit`]) and `in_flight` (live [`PlacedGuard`] reservations
+/// whose D3D12 allocation has not yet finished).
+///
+/// Keeping `in_flight` separate from `committed` makes all operations lock-free
+/// (no global mutex on `may_place` or `reserve_under_target`) and closes both
+/// interval-reset races:
+/// - [`reset`](Self::reset) clears only `committed`; `in_flight` reservations
+///   survive the refresh because DXGI may have been sampled before those
+///   allocations completed.
+/// - [`PlacedGuard::commit`] adds to `committed` *before* subtracting from
+///   `in_flight`, so a reservation that spans a `reset()` is transferred into
+///   the new interval and `committed + in_flight` never dips below the true
+///   accounted volume.
+/// - [`PlacedGuard::drop`] subtracts only from `in_flight`, so a failed
+///   allocation never erases another guard's reservation even across a reset.
+struct PlacedCounter {
+    committed: AtomicU64,
+    in_flight: AtomicU64,
 }
-
-struct PlacedCounter(Mutex<PlacedState>);
 
 impl PlacedCounter {
     const fn new() -> Self {
-        Self(Mutex::new(PlacedState { generation: 0, bytes: 0 }))
+        Self { committed: AtomicU64::new(0), in_flight: AtomicU64::new(0) }
     }
 
     fn reset(&self) {
-        let mut s = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.bytes = 0;
-        s.generation = s.generation.wrapping_add(1);
+        self.committed.store(0, Ordering::Release);
     }
 
-    fn try_add(&self, bytes: u64, fits: impl FnOnce(u64) -> bool) -> bool {
-        let mut s = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !fits(s.bytes) {
-            return false;
+    fn try_add(&self, bytes: u64, fits: impl Fn(u64) -> bool) -> bool {
+        let mut cur = self.committed.load(Ordering::Acquire);
+        loop {
+            let in_flight = self.in_flight.load(Ordering::Acquire);
+            if !fits(cur.saturating_add(in_flight)) {
+                return false;
+            }
+            let next = cur.saturating_add(bytes);
+            match self.committed.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
-        s.bytes = s.bytes.saturating_add(bytes);
-        true
+    }
+
+    fn try_reserve(&self, bytes: u64, fits: impl Fn(u64) -> bool) -> bool {
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        loop {
+            let committed = self.committed.load(Ordering::Acquire);
+            if !fits(committed.saturating_add(cur)) {
+                return false;
+            }
+            let next = cur.saturating_add(bytes);
+            match self.in_flight.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn commit(&self, bytes: u64) {
+        // Add to `committed` before releasing `in_flight` so concurrent readers
+        // never observe a transient dip below the reserved+committed total.
+        self.committed.fetch_add(bytes, Ordering::AcqRel);
+        self.in_flight.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    fn release_in_flight(&self, bytes: u64) {
+        self.in_flight.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     #[cfg(test)]
     fn bytes(&self) -> u64 {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes
+        self.committed.load(Ordering::Acquire).saturating_add(self.in_flight.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn committed(&self) -> u64 {
+        self.committed.load(Ordering::Acquire)
     }
 }
 
-/// RAII reservation against `PLACED_SINCE` that rolls back the reserved bytes
-/// on drop unless [`PlacedGuard::commit`] is called or the accounting interval
-/// has already been reset by [`look`]. Prevents failed D3D12 allocations from
-/// leaving a phantom reservation without corrupting newer intervals.
+/// Lock-free RAII reservation against `PLACED_SINCE` held while a D3D12
+/// allocation is in flight.
+/// - [`PlacedGuard::commit`] transfers the reserved bytes from `in_flight` to
+///   `committed` so allocations that finish after a concurrent [`look`] reset
+///   remain accounted in the new interval.
+/// - Dropping without committing subtracts only from `in_flight`, preventing
+///   failed allocations from leaving phantom reservations or eroding other
+///   guards' reservations.
 pub(crate) struct PlacedGuard<'a> {
     counter: &'a PlacedCounter,
-    generation: u64,
     bytes: u64,
 }
 
 impl PlacedGuard<'_> {
-    /// Commits the reservation so dropping the guard retains the accounted bytes.
+    /// Commits the reservation into the current accounting interval.
     pub(crate) fn commit(mut self) {
-        self.bytes = 0;
+        if self.bytes > 0 {
+            let bytes = std::mem::take(&mut self.bytes);
+            self.counter.commit(bytes);
+        }
     }
 }
 
 impl Drop for PlacedGuard<'_> {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            let mut s = self.counter.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if s.generation == self.generation {
-                s.bytes = s.bytes.saturating_sub(self.bytes);
-            }
+            self.counter.release_in_flight(self.bytes);
         }
     }
 }
@@ -534,8 +591,7 @@ fn fits_target(figures: Option<Figures>, placed_since: u64, bytes: u64, margin: 
 
 /// Attempts to reserve `bytes` in `placed_since` within
 /// `figures.target() - margin`. Returns `Some(PlacedGuard)` if admitted (which
-/// automatically rolls back on drop unless committed or superseded by a reset),
-/// or `None` if denied.
+/// automatically rolls back on drop unless committed), or `None` if denied.
 fn reserve_under_target_in<'a>(
     figures: Option<Figures>,
     placed_since: &'a PlacedCounter,
@@ -543,14 +599,11 @@ fn reserve_under_target_in<'a>(
     margin: u64,
 ) -> Option<PlacedGuard<'a>> {
     let Some(f) = figures else {
-        return Some(PlacedGuard { counter: placed_since, generation: 0, bytes: 0 });
+        return Some(PlacedGuard { counter: placed_since, bytes: 0 });
     };
     let ceiling = f.target().saturating_sub(margin);
-    let mut s = placed_since.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let next = s.bytes.saturating_add(bytes);
-    if f.used.saturating_add(next) <= ceiling {
-        s.bytes = next;
-        Some(PlacedGuard { counter: placed_since, generation: s.generation, bytes })
+    if placed_since.try_reserve(bytes, |cur| f.used.saturating_add(cur).saturating_add(bytes) <= ceiling) {
+        Some(PlacedGuard { counter: placed_since, bytes })
     } else {
         None
     }
@@ -656,7 +709,8 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`may_place`] and [`reserve_under_target`] allowed since the last
-/// look at the system, paired with a monotonic interval generation.
+/// look at the system, split into lock-free `committed` and `in_flight`
+/// atomics.
 static PLACED_SINCE: PlacedCounter = PlacedCounter::new();
 
 // What was given up and what went past the target, since the last line.
@@ -917,32 +971,158 @@ mod tests {
     #[test]
     fn reserve_under_target_stale_guard_drop_after_reset_preserves_new_interval_reservations() {
         let placed = PlacedCounter::new();
-        // Budget 8192 MiB -> ceiling = target - 64 MiB; leave exactly 64 MiB of room.
+        // Budget 8192 MiB -> ceiling = target - 64 MiB; leave 96 MiB of room so
+        // both guard A (64 MiB in-flight across reset) and guard B (32 MiB) can
+        // overlap concurrently without overshooting the ceiling.
         let ceiling = sample(8192, 0).target() - 64 * MIB;
-        let f = Figures { budget: 8192 * MIB, system: 8192 * MIB, used: ceiling - 64 * MIB };
+        let f = Figures { budget: 8192 * MIB, system: 8192 * MIB, used: ceiling - 96 * MIB };
 
         // 1. Guard A reserves 64 MiB in interval 0.
         let guard_a = reserve_under_target_in(Some(f), &placed, 64 * MIB, 64 * MIB).expect("guard A fits");
+        assert_eq!(placed.in_flight(), 64 * MIB);
         assert_eq!(placed.bytes(), 64 * MIB);
 
-        // 2. `look()` refreshes figures and resets the accounting interval.
+        // 2. `look()` refreshes figures and resets committed bytes; in-flight
+        // guard A stays accounted because its allocation has not completed.
         placed.reset();
-        assert_eq!(placed.bytes(), 0);
+        assert_eq!(placed.committed(), 0);
+        assert_eq!(placed.in_flight(), 64 * MIB);
+        assert_eq!(placed.bytes(), 64 * MIB);
 
         // 3. Guard B reserves 32 MiB in the new accounting interval.
         let guard_b = reserve_under_target_in(Some(f), &placed, 32 * MIB, 64 * MIB).expect("guard B fits");
-        assert_eq!(placed.bytes(), 32 * MIB);
+        assert_eq!(placed.in_flight(), 96 * MIB);
 
         // 4. Guard A fails allocation and drops: must NOT subtract from B's 32 MiB.
         drop(guard_a);
+        assert_eq!(placed.in_flight(), 32 * MIB);
         assert_eq!(placed.bytes(), 32 * MIB);
 
-        // A 33 MiB request must still be denied because B's 32 MiB remains accounted (32 + 33 > 64).
-        assert!(reserve_under_target_in(Some(f), &placed, 33 * MIB, 64 * MIB).is_none());
+        // A 65 MiB request must still be denied because B's 32 MiB remains accounted (32 + 65 > 96).
+        assert!(reserve_under_target_in(Some(f), &placed, 65 * MIB, 64 * MIB).is_none());
 
-        // Dropping guard B in its own interval rolls back its 32 MiB cleanly.
+        // Dropping guard B rolls back its 32 MiB cleanly.
         drop(guard_b);
+        assert_eq!(placed.in_flight(), 0);
         assert_eq!(placed.bytes(), 0);
+    }
+
+    #[test]
+    fn reserve_under_target_commit_after_reset_remains_accounted_in_new_interval() {
+        let placed = PlacedCounter::new();
+        // Budget 8192 MiB -> ceiling = target - 64 MiB; leave 96 MiB of room.
+        let ceiling = sample(8192, 0).target() - 64 * MIB;
+        let f = Figures { budget: 8192 * MIB, system: 8192 * MIB, used: ceiling - 96 * MIB };
+
+        // 1. Guard A reserves 64 MiB before a DXGI refresh.
+        let guard_a = reserve_under_target_in(Some(f), &placed, 64 * MIB, 64 * MIB).expect("guard A fits");
+        assert_eq!(placed.in_flight(), 64 * MIB);
+        assert_eq!(placed.committed(), 0);
+
+        // 2. `look()` samples DXGI before A's allocation completes and calls `reset()`.
+        // A is still in-flight, so its 64 MiB must remain accounted.
+        placed.reset();
+        assert_eq!(placed.committed(), 0);
+        assert_eq!(placed.in_flight(), 64 * MIB);
+        assert_eq!(placed.bytes(), 64 * MIB);
+
+        // 3. A's D3D12 allocation succeeds and commits into the new interval.
+        guard_a.commit();
+        assert_eq!(placed.in_flight(), 0);
+        assert_eq!(placed.committed(), 64 * MIB);
+        assert_eq!(placed.bytes(), 64 * MIB);
+
+        // 4. Subsequent reservation must still see A's 64 MiB: 33 MiB exceeds the
+        // 96 MiB room (64 + 33 > 96), whereas 32 MiB fits exactly.
+        assert!(reserve_under_target_in(Some(f), &placed, 33 * MIB, 64 * MIB).is_none());
+        let guard_b = reserve_under_target_in(Some(f), &placed, 32 * MIB, 64 * MIB).expect("32 MiB fits");
+        assert_eq!(placed.bytes(), 96 * MIB);
+        drop(guard_b);
+        assert_eq!(placed.committed(), 64 * MIB);
+        assert_eq!(placed.in_flight(), 0);
+
+        // 5. The next `look()` (now observing A in DXGI `used`) clears `committed`.
+        placed.reset();
+        assert_eq!(placed.bytes(), 0);
+    }
+
+    #[test]
+    fn placed_counter_concurrent_reserve_commit_drop_and_reset_preserves_invariants() {
+        use std::sync::{Arc, Barrier};
+
+        let placed = Arc::new(PlacedCounter::new());
+        let ceiling = sample(8192, 0).target() - 64 * MIB;
+        let f = Figures { budget: 8192 * MIB, system: 8192 * MIB, used: ceiling - 128 * MIB };
+        let barrier = Arc::new(Barrier::new(5));
+
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let placed = Arc::clone(&placed);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..2_000u64 {
+                    if let Some(guard) = reserve_under_target_in(Some(f), &placed, 4 * MIB, 64 * MIB) {
+                        if (i + tid) % 2 == 0 {
+                            guard.commit();
+                        } else {
+                            drop(guard);
+                        }
+                    }
+                    if i % 8 == 0 {
+                        let _ = placed.try_add(MIB, |cur| f.used.saturating_add(cur).saturating_add(MIB) <= ceiling);
+                    }
+                }
+            }));
+        }
+        {
+            let placed = Arc::clone(&placed);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..2_000 {
+                    placed.reset();
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+        // Once all guards have either committed or dropped, zero bytes may remain in-flight.
+        assert_eq!(placed.in_flight(), 0);
+        placed.reset();
+        assert_eq!(placed.bytes(), 0);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark for lock-free PlacedCounter allocation-path CPU cost"]
+    fn bench_placed_counter_lockfree_cost() {
+        let placed = PlacedCounter::new();
+        let ceiling = sample(8192, 0).target() - 64 * MIB;
+        let f = Figures { budget: 8192 * MIB, system: 8192 * MIB, used: ceiling - 512 * MIB };
+        const ITERS: u64 = 200_000;
+
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            let g = reserve_under_target_in(Some(f), &placed, 4 * MIB, 64 * MIB).expect("fits");
+            g.commit();
+            placed.reset();
+        }
+        let reserve_commit_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            let ok = placed.try_add(4 * MIB, |cur| f.used.saturating_add(cur).saturating_add(4 * MIB) <= ceiling);
+            assert!(ok);
+            placed.reset();
+        }
+        let try_add_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+        eprintln!(
+            "PlacedCounter lock-free ({ITERS} iters): reserve+commit+reset={reserve_commit_ns:.1} ns/op, \
+             try_add+reset={try_add_ns:.1} ns/op"
+        );
     }
 
     #[test]
