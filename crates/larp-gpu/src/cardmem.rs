@@ -455,81 +455,99 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     PLACED_SINCE.try_add(bytes, |cur| f.used.saturating_add(cur).saturating_add(bytes) <= f.budget / 10 * 8)
 }
 
-/// Lock-free accounting of bytes placed since the last [`look`] refresh,
-/// split into `committed` (finished allocations from `may_place` or
-/// [`PlacedGuard::commit`]) and `in_flight` (live [`PlacedGuard`] reservations
-/// whose D3D12 allocation has not yet finished).
+/// Lock-free accounting of bytes placed since the last [`look`] refresh.
+/// `admitted` is the one figure every admission compares and updates, so
+/// [`may_place`] and [`reserve_under_target`] cannot both pass while each
+/// reads the other path's bytes as zero. `committed` (finished allocations
+/// from `may_place` or [`PlacedGuard::commit`]) and `in_flight` (live
+/// [`PlacedGuard`] reservations whose D3D12 allocation has not yet finished)
+/// split that total only to tell [`reset`](Self::reset) what the new DXGI
+/// sample already includes.
 ///
 /// Keeping `in_flight` separate from `committed` makes all operations lock-free
 /// (no global mutex on `may_place` or `reserve_under_target`) and closes both
 /// interval-reset races:
-/// - [`reset`](Self::reset) clears only `committed`; `in_flight` reservations
-///   survive the refresh because DXGI may have been sampled before those
-///   allocations completed.
+/// - [`reset`](Self::reset) subtracts only `committed` from `admitted`;
+///   `in_flight` reservations survive the refresh because DXGI may have been
+///   sampled before those allocations completed.
 /// - [`PlacedGuard::commit`] adds to `committed` *before* subtracting from
 ///   `in_flight`, so a reservation that spans a `reset()` is transferred into
-///   the new interval and `committed + in_flight` never dips below the true
-///   accounted volume.
-/// - [`PlacedGuard::drop`] subtracts only from `in_flight`, so a failed
-///   allocation never erases another guard's reservation even across a reset.
+///   the new interval and the accounted volume never dips below what was
+///   reserved.
+/// - [`PlacedGuard::drop`] subtracts from `in_flight` and `admitted`, so a
+///   failed allocation never erases another guard's reservation even across a
+///   reset.
 struct PlacedCounter {
+    admitted: AtomicU64,
     committed: AtomicU64,
     in_flight: AtomicU64,
 }
 
 impl PlacedCounter {
     const fn new() -> Self {
-        Self { committed: AtomicU64::new(0), in_flight: AtomicU64::new(0) }
+        Self { admitted: AtomicU64::new(0), committed: AtomicU64::new(0), in_flight: AtomicU64::new(0) }
     }
 
     fn reset(&self) {
-        self.committed.store(0, Ordering::Release);
+        // Close the old interval: what completed before this look is in the
+        // DXGI sample (or older), while in-flight reservations may still land
+        // after it and stay accounted for the new one.
+        let committed = self.committed.swap(0, Ordering::AcqRel);
+        self.admitted.fetch_sub(committed, Ordering::AcqRel);
+    }
+
+    /// Takes `bytes` through the one admission gate. Both the `may_place`
+    /// path ([`try_add`](Self::try_add)) and the reservation path
+    /// ([`try_reserve`](Self::try_reserve)) compare-exchange `admitted`, so
+    /// concurrent admissions see each other's bytes and only the requests that
+    /// fit together succeed.
+    fn try_admit(&self, bytes: u64, fits: impl Fn(u64) -> bool) -> bool {
+        let mut cur = self.admitted.load(Ordering::Acquire);
+        loop {
+            if !fits(cur) {
+                return false;
+            }
+            let next = cur.saturating_add(bytes);
+            match self.admitted.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn try_add(&self, bytes: u64, fits: impl Fn(u64) -> bool) -> bool {
-        let mut cur = self.committed.load(Ordering::Acquire);
-        loop {
-            let in_flight = self.in_flight.load(Ordering::Acquire);
-            if !fits(cur.saturating_add(in_flight)) {
-                return false;
-            }
-            let next = cur.saturating_add(bytes);
-            match self.committed.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
+        if !self.try_admit(bytes, fits) {
+            return false;
         }
+        // Bookkeeping for `reset` only; the admission itself is already in
+        // `admitted`.
+        self.committed.fetch_add(bytes, Ordering::AcqRel);
+        true
     }
 
     fn try_reserve(&self, bytes: u64, fits: impl Fn(u64) -> bool) -> bool {
-        let mut cur = self.in_flight.load(Ordering::Acquire);
-        loop {
-            let committed = self.committed.load(Ordering::Acquire);
-            if !fits(committed.saturating_add(cur)) {
-                return false;
-            }
-            let next = cur.saturating_add(bytes);
-            match self.in_flight.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
+        if !self.try_admit(bytes, fits) {
+            return false;
         }
+        self.in_flight.fetch_add(bytes, Ordering::AcqRel);
+        true
     }
 
     fn commit(&self, bytes: u64) {
-        // Add to `committed` before releasing `in_flight` so concurrent readers
-        // never observe a transient dip below the reserved+committed total.
+        // Add to `committed` before releasing `in_flight` so a reservation
+        // that spans a reset is transferred into the new interval.
         self.committed.fetch_add(bytes, Ordering::AcqRel);
         self.in_flight.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     fn release_in_flight(&self, bytes: u64) {
         self.in_flight.fetch_sub(bytes, Ordering::AcqRel);
+        self.admitted.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     #[cfg(test)]
     fn bytes(&self) -> u64 {
-        self.committed.load(Ordering::Acquire).saturating_add(self.in_flight.load(Ordering::Acquire))
+        self.admitted.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -1092,6 +1110,43 @@ mod tests {
         }
         // Once all guards have either committed or dropped, zero bytes may remain in-flight.
         assert_eq!(placed.in_flight(), 0);
+        placed.reset();
+        assert_eq!(placed.bytes(), 0);
+    }
+
+    #[test]
+    fn may_place_and_reserve_under_target_share_one_admission_gate() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        // 100 MiB of room: one 60 MiB placement fits, both together do not.
+        let ceiling = sample(8192, 0).target() - 64 * MIB;
+        let f = Figures { budget: 8192 * MIB, system: 8192 * MIB, used: ceiling - 100 * MIB };
+        let placed = PlacedCounter::new();
+
+        // Both threads load the admission figure, then wait before either may
+        // compare-exchange, so neither can see the other's update. The old
+        // split counters each passed this check and admitted both, taking
+        // 120 MiB out of 100.
+        let barrier = Barrier::new(2);
+        let waits = AtomicUsize::new(0);
+        let fits = |cur: u64| {
+            if waits.fetch_add(1, Ordering::SeqCst) < 2 {
+                barrier.wait();
+            }
+            fits_target(Some(f), cur, 60 * MIB, 64 * MIB)
+        };
+        let (added, reserved) = std::thread::scope(|scope| {
+            let add = scope.spawn(|| placed.try_add(60 * MIB, &fits));
+            let reserve = scope.spawn(|| placed.try_reserve(60 * MIB, &fits));
+            (add.join().expect("may_place thread panicked"), reserve.join().expect("reserve thread panicked"))
+        });
+
+        assert_ne!(added, reserved, "both admission paths took the same stale figure");
+        assert_eq!(placed.bytes(), 60 * MIB);
+        if reserved {
+            placed.release_in_flight(60 * MIB);
+        }
         placed.reset();
         assert_eq!(placed.bytes(), 0);
     }
