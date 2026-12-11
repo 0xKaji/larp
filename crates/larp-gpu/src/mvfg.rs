@@ -672,3 +672,25 @@ pub(crate) fn interface(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod o3_tests {
+    use super::{PASSES, SOURCE};
+
+    #[test]
+    fn mvfg_all_eight_passes_compile_at_o3() {
+        use windows::core::s;
+        const E_NOTIMPL: i32 = -2147467263; // 0x80004001 (Wine builtin d3dcompiler_47 SM 5.1 UAV arrays)
+        for pass in 0..PASSES {
+            let source = format!("#define PASS {pass}\n{SOURCE}");
+            match crate::host::compile(&source, s!("main"), s!("cs_5_1")) {
+                Ok(code) => assert!(!code.is_empty(), "MVFG pass {pass} produced empty bytecode"),
+                Err(e) if e.code().0 == E_NOTIMPL => {
+                    // Wine's builtin d3dcompiler_47 does not implement SM 5.1 unbounded UAV arrays.
+                    continue;
+                }
+                Err(e) => panic!("MVFG pass {pass} failed to compile at -O3: {e}"),
+            }
+        }
+    }
+}

@@ -503,3 +503,207 @@ pub(crate) fn report(frames: f64) {
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
 }
+
+#[cfg(test)]
+pub(crate) fn verify_o3_pso_on_device(device: &ID3D12Device) {
+    let p = pass(device).expect("NIS Pass init");
+    assert!(p.pipeline(device, true).is_some(), "NIS HDR PSO failed at -O3");
+    assert!(p.pipeline(device, false).is_some(), "NIS SDR PSO failed at -O3");
+}
+
+#[cfg(test)]
+mod o3_tests {
+    use super::*;
+
+    #[test]
+    fn nis_hdr_and_sdr_shaders_compile_at_o3() {
+        use windows::core::s;
+        for hdr in [true, false] {
+            let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1")).expect("NIS cs_5_1 -O3");
+            assert!(!code.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "manual GPU A/B benchmark for -O0 vs -O3 host shader compilation"]
+    fn benchmark_nis_o0_vs_o3_dispatch_on_hardware() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3;
+        use windows::core::s;
+
+        let host = crate::host::host().expect("D3D12 host");
+        let (_, freq) = host.queue_clock(crate::queues::GRAPHICS).expect("GPU timestamp frequency");
+        let p = pass(&host.device).expect("NIS pass");
+
+        let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: flags,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: plain texture creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, init, None, &mut r)
+                    .expect("CreateCommittedResource");
+            }
+            r.expect("texture")
+        };
+
+        let mut qheap: Option<ID3D12QueryHeap> = None;
+        let mut qbuf: Option<ID3D12Resource> = None;
+        // SAFETY: plain timestamp query heap and readback buffer.
+        unsafe {
+            host.device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 },
+                    &mut qheap,
+                )
+                .expect("CreateQueryHeap");
+            let bdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 16,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut qbuf)
+                .expect("CreateCommittedResource qbuf");
+        }
+        let qheap = qheap.expect("qheap");
+        let qbuf = qbuf.expect("qbuf");
+
+        let read_gpu_us = || -> f64 {
+            // SAFETY: GPU completed; map 2 u64 timestamps.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                qbuf.Map(0, None, Some(&mut ptr)).expect("map");
+                let ts = std::slice::from_raw_parts(ptr.cast::<u64>(), 2);
+                let dt = ts[1].saturating_sub(ts[0]);
+                qbuf.Unmap(0, None);
+                dt as f64 * 1_000_000.0 / freq as f64
+            }
+        };
+
+        for (label, format, hdr) in [
+            ("NIS 1920x1080 HDR", DXGI_FORMAT_R16G16B16A16_FLOAT, true),
+            ("NIS 1920x1080 SDR", DXGI_FORMAT_R8G8B8A8_UNORM, false),
+        ] {
+            let src_hlsl = source(hdr);
+            let t_o0 = std::time::Instant::now();
+            let code_o0 = crate::host::compile_with_flags(&src_hlsl, s!("main"), s!("cs_5_1"), 0).expect("O0");
+            let o0_compile_ms = t_o0.elapsed().as_secs_f64() * 1000.0;
+            let t_o3 = std::time::Instant::now();
+            let code_o3 = crate::host::compile_with_flags(&src_hlsl, s!("main"), s!("cs_5_1"), D3DCOMPILE_OPTIMIZATION_LEVEL3)
+                .expect("O3");
+            let o3_compile_ms = t_o3.elapsed().as_secs_f64() * 1000.0;
+
+            let make_pso = |code: &[u8]| -> ID3D12PipelineState {
+                // SAFETY: live root signature and shader bytecode.
+                unsafe {
+                    host.device
+                        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&p.root),
+                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                            ..Default::default()
+                        })
+                        .expect("CreateComputePipelineState")
+                }
+            };
+            let pso_o0 = make_pso(&code_o0);
+            let pso_o3 = make_pso(&code_o3);
+
+            let (w, h) = (1920u32, 1080u32);
+            let input = make_tex(w, h, format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let output = make_tex(w, h, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let constants = config(0.35, w, h, hdr);
+            let slot = p.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: p.cpu + ((slot + at) * p.step) as usize };
+            let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                },
+            };
+            // SAFETY: live device and descriptor heap slots.
+            unsafe {
+                host.device.CreateShaderResourceView(&input, Some(&read), cpu(0));
+                host.device.CreateUnorderedAccessView(&output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+            }
+
+            const WARMUP: usize = 10;
+            const ITERS: usize = 60;
+            let (mut o0_gpu, mut o3_gpu) = (Vec::with_capacity(ITERS), Vec::with_capacity(ITERS));
+            for i in 0..(WARMUP + ITERS) {
+                for &use_o3 in if i % 2 == 0 { &[false, true] } else { &[true, false] } {
+                    let list = host.new_list().expect("list");
+                    let l = &list.list;
+                    // SAFETY: valid query heap, PSO, root signature, descriptors.
+                    unsafe {
+                        l.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        l.SetDescriptorHeaps(&[Some(p.views.clone())]);
+                        l.SetComputeRootSignature(&p.root);
+                        l.SetPipelineState(if use_o3 { &pso_o3 } else { &pso_o0 });
+                        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+                        l.SetComputeRootDescriptorTable(
+                            1,
+                            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: p.gpu + u64::from(slot * p.step) },
+                        );
+                        l.Dispatch(w.div_ceil(BLOCK), h.div_ceil(BLOCK), 1);
+                        l.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        l.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &qbuf, 0);
+                    }
+                    list.close();
+                    host.execute(&[&list]);
+                    let us = read_gpu_us();
+                    if i >= WARMUP {
+                        if use_o3 {
+                            o3_gpu.push(us);
+                        } else {
+                            o0_gpu.push(us);
+                        }
+                    }
+                }
+            }
+            let stats = |v: &mut Vec<f64>| -> (f64, f64, f64, f64, f64) {
+                v.sort_by(|a, b| a.total_cmp(b));
+                let pct = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+                let mean = v.iter().sum::<f64>() / v.len() as f64;
+                (pct(0.50), pct(0.25), pct(0.75), pct(0.95), mean)
+            };
+            let (m0, p25_0, p75_0, p95_0, mean0) = stats(&mut o0_gpu);
+            let (m3, p25_3, p75_3, p95_3, mean3) = stats(&mut o3_gpu);
+            println!(
+                "{label} (-O0 vs -O3, N={ITERS} interleaved): bytecode={} B -> {} B, compile={o0_compile_ms:.1} ms -> {o3_compile_ms:.1} ms; \
+                 GPU p50 {m0:.1} [p25..p75 {p25_0:.1}..{p75_0:.1}, p95 {p95_0:.1}, mean {mean0:.1}] -> \
+                 {m3:.1} [{p25_3:.1}..{p75_3:.1}, p95 {p95_3:.1}, mean {mean3:.1}] us ({:+.1}%)",
+                code_o0.len(),
+                code_o3.len(),
+                (m3 - m0) / m0 * 100.0
+            );
+        }
+    }
+}

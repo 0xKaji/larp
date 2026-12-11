@@ -585,4 +585,21 @@ mod tests {
     fn aspect_viewport_fills_a_native_32_10_window() {
         assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
     }
+
+    #[test]
+    fn planes_shaders_compile_at_o3() {
+        use windows::core::s;
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).expect("planes vs_5_1 -O3");
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).expect("planes ps_5_1 -O3");
+        assert!(!vs.is_empty());
+        assert!(!ps.is_empty());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn verify_o3_pso_on_device(device: &ID3D12Device) {
+    let p = pass(device).expect("planes Pass init");
+    assert!(p.pipeline(device, DXGI_FORMAT_R8G8B8A8_UNORM, false).is_some(), "planes opaque PSO failed at -O3");
+    assert!(p.pipeline(device, DXGI_FORMAT_R8G8B8A8_UNORM, true).is_some(), "planes blended PSO failed at -O3");
+    assert!(p.pipeline(device, DXGI_FORMAT_R16G16B16A16_FLOAT, true).is_some(), "planes HDR blended PSO failed at -O3");
 }

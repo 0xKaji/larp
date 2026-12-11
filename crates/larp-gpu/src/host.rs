@@ -3928,11 +3928,23 @@ fn plane_pass() -> Option<&'static PlanePass> {
 }
 
 /// Compiles function `entry` of `source` for `target` with the system's
-/// compiler, as the indirect-argument clamp is (`crate::indirect`).
+/// compiler at optimization level 3 (`D3DCOMPILE_OPTIMIZATION_LEVEL3`),
+/// covering host runtime passes (NIS sharpening, MVFG frame generation,
+/// overlay, and plane blits).
 pub(crate) fn compile(
     source: &str,
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
+) -> windows::core::Result<Vec<u8>> {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    compile_with_flags(source, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3)
+}
+
+pub(crate) fn compile_with_flags(
+    source: &str,
+    entry: windows::core::PCSTR,
+    target: windows::core::PCSTR,
+    flags: u32,
 ) -> windows::core::Result<Vec<u8>> {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -3948,7 +3960,7 @@ pub(crate) fn compile(
             None,
             entry,
             target,
-            0,
+            flags,
             0,
             &mut code,
             Some(&mut errors),
@@ -21128,5 +21140,39 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+#[cfg(test)]
+mod o3_compile_tests {
+    use super::*;
+
+    #[test]
+    fn plane_pass_shaders_compile_at_o3() {
+        use windows::core::s;
+        let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1")).expect("PLANE_CORNERS vs_5_1 -O3");
+        let ps_steps = compile(PLANE_STEPS, s!("plane"), s!("ps_5_1")).expect("PLANE_STEPS ps_5_1 -O3");
+        let ps_floats = compile(PLANE_FLOATS, s!("plane"), s!("ps_5_1")).expect("PLANE_FLOATS ps_5_1 -O3");
+        assert!(!vs.is_empty());
+        assert!(!ps_steps.is_empty());
+        assert!(!ps_floats.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn live_all_host_compile_callers_build_o3_psos_on_hardware() {
+        let host = host().expect("D3D12 host");
+        // 1. Depth plane blits (`host::PlanePass`).
+        let pp = plane_pass().expect("PlanePass init");
+        assert!(pp.pipeline(true, DXGI_FORMAT_D16_UNORM).is_some(), "PlanePass D16_UNORM PSO failed at -O3");
+        assert!(pp.pipeline(false, DXGI_FORMAT_D32_FLOAT).is_some(), "PlanePass D32_FLOAT PSO failed at -O3");
+        // 2. Overlay blend pass (`overlay::blend`).
+        crate::overlay::verify_o3_pso_on_host(host);
+        // 3. Present planes pass (`planes::Pass`).
+        crate::planes::verify_o3_pso_on_device(&host.device);
+        // 4. MVFG compute passes (all 8 passes).
+        assert!(crate::mvfg::interface_ready(), "MVFG -O3 PSOs failed");
+        // 5. NIS sharpen compute passes (HDR & SDR).
+        crate::sharpen::verify_o3_pso_on_device(&host.device);
     }
 }

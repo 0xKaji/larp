@@ -797,7 +797,7 @@ mod blend {
 
     use crate::host::{Host, transition};
 
-    const SOURCE: &str = r#"
+    pub(super) const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
 cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
 ByteAddressBuffer picture : register(t0);
@@ -1571,4 +1571,20 @@ mod tests {
             eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
         }
     }
+
+    #[test]
+    fn overlay_shaders_compile_at_o3() {
+        use windows::core::s;
+        let vs = crate::host::compile(super::blend::SOURCE, s!("corner"), s!("vs_5_1")).expect("overlay vs_5_1 -O3");
+        let ps = crate::host::compile(super::blend::SOURCE, s!("shade"), s!("ps_5_1")).expect("overlay ps_5_1 -O3");
+        assert!(!vs.is_empty());
+        assert!(!ps.is_empty());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn verify_o3_pso_on_host(host: &crate::host::Host) {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
+    assert!(blend::ready(host, DXGI_FORMAT_R8G8B8A8_UNORM), "overlay SDR PSO failed at -O3");
+    assert!(blend::ready(host, DXGI_FORMAT_R16G16B16A16_FLOAT), "overlay HDR PSO failed at -O3");
 }
