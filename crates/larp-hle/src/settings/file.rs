@@ -273,7 +273,15 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Worker threads for background shader/pipeline compilation (the build at the menu,\n\
+         ; above all after an update). `low` compiles more slowly on fewer threads, for a cooler,\n\
+         ; quieter machine; a number sets the count.\n\
+         ; Values: default (by processors and memory), low, medium, high, max, or a number\n\
+         ; (1 to 32). Takes effect at the next start. LARP_PRELOAD_THREADS wins over it\n\
+         ; (LARP_PRELOAD_CPU when that is unset).\n\
+         preload_threads = default\n",
     );
     out
 }

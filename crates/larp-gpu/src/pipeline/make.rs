@@ -649,6 +649,22 @@ fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
 
+/// The pipeline worker count asked for in the settings file's `[layer]`
+/// `preload_threads`, set once at startup (`larp run` reads it there, as it
+/// reads `keep_graphics_pipelines`). `LARP_PRELOAD_THREADS` (or
+/// `LARP_PRELOAD_CPU`) still wins over it in [`worker_count`].
+static PRELOAD_THREADS: OnceLock<Option<String>> = OnceLock::new();
+
+/// Sets the settings file's pipeline worker count before any host pipelines
+/// are created, as [`configure_graphics_pipeline_residency`] sets residency.
+pub fn configure_preload_threads(value: Option<String>) {
+    let _ = PRELOAD_THREADS.set(value);
+}
+
+fn configured_preload_threads() -> Option<&'static str> {
+    PRELOAD_THREADS.get().and_then(|v| v.as_deref())
+}
+
 struct SystemCommit {
     used: u64,
     limit: u64,
@@ -2477,6 +2493,28 @@ fn next(worker: usize) -> Arc<Pending> {
     }
 }
 
+/// The worker count one asked-for value names, on `logical` processors:
+/// `low`, `medium`, `high`, `max` scale with them (the environment
+/// variables' modes, see [`worker_count`]), a number is clamped to 1–32,
+/// and anything else — including `default` — names no count.
+fn asked_workers(value: Option<&str>, logical: usize) -> Option<usize> {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => Some((logical / 4).max(1)),
+        Some("medium" | "med") => Some((logical / 2).max(2)),
+        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
+        Some("max" | "full") => Some(logical.clamp(2, 32)),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
+        None => None,
+    }
+}
+
+/// The asked-for worker count: the environment's value when it names one,
+/// else the settings file's (`preload_threads`, set by `larp run` before the
+/// title starts; see [`configure_preload_threads`]).
+fn resolve_asked_workers(env: Option<&str>, setting: Option<&str>, logical: usize) -> Option<usize> {
+    asked_workers(env, logical).or_else(|| asked_workers(setting, logical))
+}
+
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
@@ -2494,7 +2532,9 @@ fn next(worker: usize) -> Arc<Pending> {
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
-/// `low`, `medium`, `high`, `max` or a number.
+/// `low`, `medium`, `high`, `max` or a number; where neither variable names
+/// a count, the settings file's `preload_threads` ([`resolve_asked_workers`])
+/// does, and where that asks for none the counts above stand.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -2502,14 +2542,7 @@ fn worker_count() -> (usize, usize) {
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("low") => Some((logical / 4).max(1)),
-        Some("medium" | "med") => Some((logical / 2).max(2)),
-        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.clamp(2, 32)),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
-        None => None,
-    };
+    let asked = resolve_asked_workers(env_val.as_deref(), configured_preload_threads(), logical);
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
@@ -3214,6 +3247,31 @@ mod tests {
         // Past the time limit: closed.
         assert!(in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS - 1));
         assert!(!in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS));
+    }
+
+    #[test]
+    fn asked_workers_names_the_modes_and_clamps_a_number() {
+        assert_eq!(asked_workers(Some("low"), 16), Some(4));
+        assert_eq!(asked_workers(Some(" LOW "), 16), Some(4));
+        assert_eq!(asked_workers(Some("medium"), 16), Some(8));
+        assert_eq!(asked_workers(Some("med"), 16), Some(8));
+        assert_eq!(asked_workers(Some("high"), 16), Some(12));
+        assert_eq!(asked_workers(Some("max"), 16), Some(16));
+        assert_eq!(asked_workers(Some("full"), 16), Some(16));
+        assert_eq!(asked_workers(Some("3"), 16), Some(3));
+        assert_eq!(asked_workers(Some("0"), 16), Some(1));
+        assert_eq!(asked_workers(Some("99"), 16), Some(32));
+        assert_eq!(asked_workers(Some("default"), 16), None);
+        assert_eq!(asked_workers(Some("garbage"), 16), None);
+        assert_eq!(asked_workers(None, 16), None);
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_settings_file_asked_workers() {
+        assert_eq!(resolve_asked_workers(Some("low"), Some("max"), 16), Some(4));
+        assert_eq!(resolve_asked_workers(Some("garbage"), Some("low"), 16), Some(4));
+        assert_eq!(resolve_asked_workers(None, Some("3"), 16), Some(3));
+        assert_eq!(resolve_asked_workers(None, None, 16), None);
     }
 
     #[test]
