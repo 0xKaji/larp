@@ -518,64 +518,119 @@ impl Context {
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
-        let all_uav = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-            },
-        };
         // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+            let dispatch = |pass: usize,
+                            table: D3D12_GPU_DESCRIPTOR_HANDLE,
+                            c: &Constants,
+                            size: [u32; 2],
+                            barriers: &[D3D12_RESOURCE_BARRIER]| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-                list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(barriers);
+                }
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+                dispatch(PREP, tables[0], &base, f.render, &[uav_barrier(&self.dilated)]);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch(
+                        CLEAR,
+                        table,
+                        &c,
+                        f.render,
+                        &[uav_barrier(&self.keys), uav_barrier(&self.levels[0])],
+                    );
+                    dispatch(KEYS, table, &c, f.render, &[uav_barrier(&self.keys)]);
+                    dispatch(SCATTER, table, &c, f.render, &[uav_barrier(&self.levels[0])]);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                        // `levels[l + 1]` orders the RAW write for the next pass;
+                        // `levels[l]` orders the WAR read before `UP` writes `levels[l]`.
+                        dispatch(
+                            DOWN,
+                            table,
+                            &c,
+                            self.level_size[l + 1],
+                            &[uav_barrier(&self.levels[l]), uav_barrier(&self.levels[l + 1])],
+                        );
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        // `levels[l]` orders the RAW write for `UP(l - 1)` / `RESOLVE`;
+                        // `levels[l + 1]` orders the WAR read before a later `DOWN` writes it.
+                        dispatch(
+                            UP,
+                            table,
+                            &c,
+                            self.level_size[l],
+                            &[uav_barrier(&self.levels[l]), uav_barrier(&self.levels[l + 1])],
+                        );
                     }
                     c.level = 0;
                 }
-                dispatch(RESOLVE, table, &c, f.size);
+                if !show_b && k + 1 < count {
+                    // Next generated frame's CLEAR overwrites `keys` and `levels[0]`
+                    // after RESOLVE finishes reading them.
+                    dispatch(
+                        RESOLVE,
+                        table,
+                        &c,
+                        f.size,
+                        &[uav_barrier(&f.outputs[k]), uav_barrier(&self.levels[0]), uav_barrier(&self.keys)],
+                    );
+                } else if !show_b {
+                    // Order `levels[0]`, `keys`, and `dilated` reads before any
+                    // subsequent `generate()` call on the same list/queue.
+                    dispatch(
+                        RESOLVE,
+                        table,
+                        &c,
+                        f.size,
+                        &[
+                            uav_barrier(&f.outputs[k]),
+                            uav_barrier(&self.levels[0]),
+                            uav_barrier(&self.keys),
+                            uav_barrier(&self.dilated),
+                        ],
+                    );
+                } else {
+                    dispatch(RESOLVE, table, &c, f.size, &[uav_barrier(&f.outputs[k])]);
+                }
             }
-            // This frame becomes the frame before.
-            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(to, from);
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                ]);
-            };
-            copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+            // This frame becomes the frame before: batch all 6 pre-copy and
+            // post-copy transitions into 2 barrier calls so the 3 independent
+            // copies can overlap on the GPU.
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&history.picture, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(f.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&depth_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(f.vectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&vectors_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(&history.picture, f.picture);
+            list.CopyResource(&depth_a, f.depth);
+            list.CopyResource(&vectors_a, f.vectors);
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&history.picture, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                transition(f.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&depth_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                transition(f.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&vectors_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+            ]);
         }
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
@@ -648,18 +703,12 @@ pub(crate) fn interface(
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
-    let all_uav = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    };
+    let uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = outputs.iter().map(uav_barrier).collect();
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
     // caller's resources live until the list has run.
     unsafe {
         // (the generator's writes to the frames finished before they are read here)
-        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.ResourceBarrier(&uav_barriers);
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);
@@ -668,7 +717,652 @@ pub(crate) fn interface(
             list.SetComputeRootDescriptorTable(1, table);
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
-        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.ResourceBarrier(&uav_barriers);
     }
     Ok(())
+}
+
+/// Resource-scoped UAV barrier on `resource`, avoiding a full-GPU NULL UAV
+/// pipeline drain.
+fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_tex(
+        device: &ID3D12Device,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        flags: D3D12_RESOURCE_FLAGS,
+        state: D3D12_RESOURCE_STATES,
+    ) -> ID3D12Resource {
+        let desc = texture_desc(size, format, flags);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain texture creation on live device.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+                .expect("CreateCommittedResource texture");
+        }
+        res.expect("texture")
+    }
+
+    fn make_buf(device: &ID3D12Device, bytes: u64, heap_type: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain buffer creation on live device.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+                .expect("CreateCommittedResource buffer");
+        }
+        res.expect("buffer")
+    }
+
+    fn aligned_pitch(width: u32, bpp: u32) -> u32 {
+        (width * bpp).div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+    }
+
+    fn upload_tex(
+        host: &crate::host::Host,
+        dst: &ID3D12Resource,
+        dst_state: D3D12_RESOURCE_STATES,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        bpp: u32,
+        bytes: &[u8],
+    ) {
+        let row_bytes = (size[0] * bpp) as usize;
+        let pitch = aligned_pitch(size[0], bpp);
+        let total = u64::from(pitch) * u64::from(size[1]);
+        let upload = make_buf(&host.device, total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        // SAFETY: valid mapped upload buffer.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut ptr)).expect("map upload");
+            let dst_slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), total as usize);
+            for y in 0..size[1] as usize {
+                let src_row = &bytes[y * row_bytes..(y + 1) * row_bytes];
+                let dst_row = &mut dst_slice[y * pitch as usize..y * pitch as usize + row_bytes];
+                dst_row.copy_from_slice(src_row);
+            }
+            upload.Unmap(0, None);
+        }
+        let list = host.new_list().expect("upload list");
+        let l = &list.list;
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: format,
+                        Width: size[0],
+                        Height: size[1],
+                        Depth: 1,
+                        RowPitch: pitch,
+                    },
+                },
+            },
+        };
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: live resources and command list.
+        unsafe {
+            l.ResourceBarrier(&[transition(dst, dst_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            l.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            l.ResourceBarrier(&[transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, dst_state)]);
+            std::mem::ManuallyDrop::drop(&mut { src_loc }.pResource);
+            std::mem::ManuallyDrop::drop(&mut { dst_loc }.pResource);
+        }
+        list.keep(&upload);
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    fn readback_rgba8(host: &crate::host::Host, src: &ID3D12Resource, src_state: D3D12_RESOURCE_STATES, size: [u32; 2]) -> Vec<u8> {
+        let row_bytes = (size[0] * 4) as usize;
+        let pitch = aligned_pitch(size[0], 4);
+        let total = u64::from(pitch) * u64::from(size[1]);
+        let rb = make_buf(&host.device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let list = host.new_list().expect("readback list");
+        let l = &list.list;
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: size[0],
+                        Height: size[1],
+                        Depth: 1,
+                        RowPitch: pitch,
+                    },
+                },
+            },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(src.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: live resources and command list.
+        unsafe {
+            l.ResourceBarrier(&[transition(src, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            l.ResourceBarrier(&[transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, src_state)]);
+            std::mem::ManuallyDrop::drop(&mut { dst_loc }.pResource);
+            std::mem::ManuallyDrop::drop(&mut { src_loc }.pResource);
+        }
+        list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+
+        let mut out = vec![0u8; (size[0] * size[1] * 4) as usize];
+        // SAFETY: GPU execution finished; valid readback mapping.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut ptr)).expect("map readback");
+            let src_slice = std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize);
+            for y in 0..size[1] as usize {
+                let src_row = &src_slice[y * pitch as usize..y * pitch as usize + row_bytes];
+                let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                dst_row.copy_from_slice(src_row);
+            }
+            rb.Unmap(0, None);
+        }
+        out
+    }
+
+    /// Legacy `main` dispatch sequence using global NULL UAV barriers and 3
+    /// separate copy-barrier pairs, for exact GPU A/B and readback equivalence.
+    fn generate_legacy(
+        ctx: &Context,
+        legacy_pipelines: &[ID3D12PipelineState],
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+    ) -> Result<(), String> {
+        let host = crate::host::host().ok_or("no host device")?;
+        let device = &host.device;
+        let shared = shared(device)?;
+        let count = f.outputs.len().min(MOST as usize);
+        let mut history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
+        let like = |r: &ID3D12Resource| {
+            // SAFETY: live resource.
+            let mut d = unsafe { r.GetDesc() };
+            d.Alignment = 0;
+            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            d
+        };
+        if history.depth.is_none() || history.vectors.is_none() {
+            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "legacy depth")?);
+            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "legacy vectors")?);
+            history.valid = false;
+        }
+        let (depth_a, vectors_a) = (history.depth.clone().unwrap(), history.vectors.clone().unwrap());
+        let show_b = !history.valid || f.reset;
+        let mut flags = switches();
+        if f.depth_inverted {
+            flags |= F_DEPTH_INVERTED;
+        }
+        if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            flags |= F_HDR;
+        }
+        if show_b {
+            flags |= F_SHOW_B;
+        }
+        let a_render = if history.valid { history.render } else { f.render };
+        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        let base = Constants {
+            rsz: [f.render[0].max(1), f.render[1].max(1)],
+            rsz_a: [a_render[0].max(1), a_render[1].max(1)],
+            osz: f.size,
+            vscale: f.vectors_scale,
+            vscale_a: a_scale,
+            t: 0.5,
+            level: 0,
+            flags,
+            near: f.planes[0],
+            far: f.planes[1],
+            pad: 0,
+        };
+        let first = shared.next.fetch_add(count as u32, Relaxed);
+        let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: read_format(format),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            // SAFETY: live resource and heap slot.
+            unsafe { device.CreateShaderResourceView(resource, Some(&desc), at) };
+        };
+        let uav_tex = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+            };
+            // SAFETY: live resource and heap slot.
+            unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at) };
+        };
+        let format_of = |r: &ID3D12Resource| unsafe { r.GetDesc() }.Format;
+        let mut tables = Vec::with_capacity(count);
+        for k in 0..count {
+            let slot = (first + k as u32) % TABLES * TABLE;
+            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+            srv(&history.picture, f.format, cpu(0));
+            srv(f.picture, f.format, cpu(1));
+            srv(f.depth, format_of(f.depth), cpu(2));
+            srv(f.vectors, format_of(f.vectors), cpu(3));
+            srv(&depth_a, format_of(&depth_a), cpu(4));
+            srv(&vectors_a, format_of(&vectors_a), cpu(5));
+            uav_tex(&ctx.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
+            let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: ctx.render[0].max(1) * ctx.render[1].max(1),
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: live buffer and heap slot.
+            unsafe { device.CreateUnorderedAccessView(&ctx.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
+            for (l, level) in ctx.levels.iter().enumerate() {
+                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
+            }
+            uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
+            tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+        }
+        let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
+        let all_uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        };
+        // SAFETY: live open command list and resources.
+        unsafe {
+            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+                list.SetPipelineState(&legacy_pipelines[pass]);
+                list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
+                list.SetComputeRootDescriptorTable(1, table);
+                let (x, y) = groups(size);
+                list.Dispatch(x, y, 1);
+                list.ResourceBarrier(std::slice::from_ref(&all_uav));
+            };
+            list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+            list.SetComputeRootSignature(&shared.root);
+            if !show_b {
+                dispatch(PREP, tables[0], &base, f.render);
+            }
+            for (k, &table) in tables.iter().enumerate() {
+                let mut c = base;
+                c.t = (k + 1) as f32 / (count + 1) as f32;
+                if !show_b {
+                    dispatch(CLEAR, table, &c, f.render);
+                    dispatch(KEYS, table, &c, f.render);
+                    dispatch(SCATTER, table, &c, f.render);
+                    for l in 0..LEVELS {
+                        c.level = l as u32;
+                        dispatch(DOWN, table, &c, ctx.level_size[l + 1]);
+                    }
+                    for l in (0..LEVELS).rev() {
+                        c.level = l as u32;
+                        dispatch(UP, table, &c, ctx.level_size[l]);
+                    }
+                    c.level = 0;
+                }
+                dispatch(RESOLVE, table, &c, f.size);
+            }
+            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
+                list.ResourceBarrier(&[
+                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(to, from);
+                list.ResourceBarrier(&[
+                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                ]);
+            };
+            copy(f.picture, &history.picture);
+            copy(f.depth, &depth_a);
+            copy(f.vectors, &vectors_a);
+        }
+        history.render = f.render;
+        history.vectors_scale = f.vectors_scale;
+        history.valid = true;
+        Ok(())
+    }
+
+    fn make_synthetic_frame(size: [u32; 2], box_x: u32, box_y: u32, mv_px: [f32; 2], with_hud: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let [w, h] = size;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut depth = vec![0u8; (w * h * 4) as usize];
+        let mut mv = vec![0u8; (w * h * 8) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                let in_box = x >= box_x && x < box_x + 48 && y >= box_y && y < box_y + 48;
+                let in_hud = with_hud && x < 24 && y < 16;
+                let (r, g, b) = if in_hud {
+                    (250, 20, 220)
+                } else if in_box {
+                    (230, 180, 60)
+                } else {
+                    (((x * 180) / w) as u8, ((y * 180) / h) as u8, 40)
+                };
+                rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+                let d: f32 = if in_box { 0.8 } else { 0.1 };
+                depth[idx * 4..idx * 4 + 4].copy_from_slice(&d.to_le_bytes());
+                let (vx, vy) = if in_box { (mv_px[0], mv_px[1]) } else { (0.0, 0.0) };
+                mv[idx * 8..idx * 8 + 4].copy_from_slice(&vx.to_le_bytes());
+                mv[idx * 8 + 4..idx * 8 + 8].copy_from_slice(&vy.to_le_bytes());
+            }
+        }
+        (rgba, depth, mv)
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn live_mvfg_scoped_barriers_and_batched_history_dispatch_and_readback_on_hardware() {
+        let host = crate::host::host().expect("D3D12 host");
+        let size = [256u32, 256u32];
+        let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let shared = shared(&host.device).expect("MVFG shared");
+        let legacy_pipelines = &shared.pipelines;
+
+        let ctx_pr = Context::make(size, fmt, size).expect("MVFG ctx_pr");
+        let ctx_leg = Context::make(size, fmt, size).expect("MVFG ctx_leg");
+
+        let pic_tex = make_tex(&host.device, size, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let hud_tex = make_tex(&host.device, size, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let depth_tex = make_tex(
+            &host.device,
+            size,
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let mv_tex = make_tex(
+            &host.device,
+            size,
+            DXGI_FORMAT_R32G32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let pr_outs = [
+            make_tex(&host.device, size, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            make_tex(&host.device, size, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ];
+        let leg_outs = [
+            make_tex(&host.device, size, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            make_tex(&host.device, size, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ];
+
+        // 3 consecutive frames: Frame 1 populates history (`show_b`), Frame 2 runs full 3x FG
+        // (`count=2`, `t=1/3` and `t=2/3`) + `interface()` HUD pass, Frame 3 verifies Frame 2's
+        // batched 3-resource history copy landed cleanly before being read.
+        let frames = [
+            (48u32, 48u32, [0.0f32, 0.0f32]),
+            (64u32, 56u32, [-16.0f32, -8.0f32]),
+            (80u32, 64u32, [-16.0f32, -8.0f32]),
+        ];
+
+        for (frame_idx, &(bx, by, mv_px)) in frames.iter().enumerate() {
+            let (rgba, depth, mv) = make_synthetic_frame(size, bx, by, mv_px, false);
+            let (rgba_hud, _, _) = make_synthetic_frame(size, bx, by, mv_px, true);
+            upload_tex(host, &pic_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, size, fmt, 4, &rgba);
+            upload_tex(host, &hud_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, size, fmt, 4, &rgba_hud);
+            upload_tex(host, &depth_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, size, DXGI_FORMAT_R32_FLOAT, 4, &depth);
+            upload_tex(host, &mv_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, size, DXGI_FORMAT_R32G32_FLOAT, 8, &mv);
+
+            let run_pr = Frame {
+                picture: &pic_tex,
+                depth: &depth_tex,
+                vectors: &mv_tex,
+                outputs: &pr_outs,
+                size,
+                format: fmt,
+                render: size,
+                vectors_scale: [1.0, 1.0],
+                depth_inverted: true,
+                planes: [0.1, 1000.0],
+                reset: frame_idx == 0,
+            };
+            let list_pr = host.new_list().expect("pr mvfg list");
+            ctx_pr.generate(&list_pr.list, &run_pr).expect("ctx_pr.generate");
+            if frame_idx >= 1 {
+                interface(&list_pr.list, &hud_tex, &pic_tex, &pr_outs, size, fmt).expect("mvfg::interface");
+            }
+            list_pr.close();
+            host.execute(&[&list_pr]);
+
+            let run_leg = Frame { outputs: &leg_outs, ..run_pr };
+            let list_leg = host.new_list().expect("leg mvfg list");
+            generate_legacy(&ctx_leg, &legacy_pipelines, &list_leg.list, &run_leg).expect("generate_legacy");
+            if frame_idx >= 1 {
+                interface(&list_leg.list, &hud_tex, &pic_tex, &leg_outs, size, fmt).expect("legacy interface");
+            }
+            list_leg.close();
+            host.execute(&[&list_leg]);
+
+            let pr0 = readback_rgba8(host, &pr_outs[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, size);
+            let pr1 = readback_rgba8(host, &pr_outs[1], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, size);
+            let leg0 = readback_rgba8(host, &leg_outs[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, size);
+            let leg1 = readback_rgba8(host, &leg_outs[1], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, size);
+
+            if frame_idx == 0 {
+                // First frame (`show_b`): both outputs must match Frame 1 picture exactly.
+                assert_eq!(pr0, rgba, "frame 0 show_b output 0 mismatch");
+                assert_eq!(pr1, rgba, "frame 0 show_b output 1 mismatch");
+            } else {
+                // Full 3x MVFG: t=1/3 and t=2/3 must differ (interpolated motion) and preserve HUD.
+                assert_ne!(pr0, pr1, "frame {frame_idx}: t=1/3 and t=2/3 generated frames should differ");
+                let hud_px = &pr0[(4 * size[0] as usize + 4) * 4..(4 * size[0] as usize + 4) * 4 + 4];
+                assert_eq!(hud_px, &[250, 20, 220, 255], "frame {frame_idx}: mvfg::interface HUD pixel not preserved");
+            }
+
+            let max_diff0 = pr0.iter().zip(leg0.iter()).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+            let max_diff1 = pr1.iter().zip(leg1.iter()).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+            println!("MVFG readback equivalence frame {frame_idx}: max_diff0={max_diff0}, max_diff1={max_diff1}");
+            assert_eq!(
+                (max_diff0, max_diff1),
+                (0, 0),
+                "frame {frame_idx}: scoped-barrier MVFG diverged from legacy NULL-barrier baseline (max_diff0={max_diff0}, max_diff1={max_diff1})"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual GPU A/B benchmark"]
+    fn benchmark_mvfg_scoped_barriers_ab_on_hardware() {
+        let host = crate::host::host().expect("D3D12 host");
+        let (_, freq) = host.queue_clock(crate::queues::GRAPHICS).expect("GPU timestamp frequency");
+        let size = [1920u32, 1080u32];
+        let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let shared = shared(&host.device).expect("MVFG shared");
+        let legacy_pipelines = &shared.pipelines;
+
+        let mut qheap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: plain timestamp query heap.
+        unsafe {
+            host.device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut qheap,
+                )
+                .expect("CreateQueryHeap");
+        }
+        let qheap = qheap.expect("query heap");
+        let qbuf = make_buf(&host.device, 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let read_gpu_us = |qbuf: &ID3D12Resource| -> f64 {
+            // SAFETY: GPU execution finished.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                qbuf.Map(0, None, Some(&mut ptr)).expect("map qbuf");
+                let ts = std::slice::from_raw_parts(ptr.cast::<u64>(), 2);
+                let dt = ts[1].saturating_sub(ts[0]);
+                qbuf.Unmap(0, None);
+                dt as f64 * 1_000_000.0 / freq as f64
+            }
+        };
+
+        let pic_tex = make_tex(&host.device, size, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let depth_tex = make_tex(
+            &host.device,
+            size,
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let mv_tex = make_tex(
+            &host.device,
+            size,
+            DXGI_FORMAT_R32G32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let outs = [
+            make_tex(&host.device, size, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            make_tex(&host.device, size, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ];
+
+        for (label, count) in [("1920x1080 2x (count=1)", 1usize), ("1920x1080 3x (count=2)", 2usize)] {
+            let ctx_pr = Context::make(size, fmt, size).expect("ctx_pr");
+            let ctx_leg = Context::make(size, fmt, size).expect("ctx_leg");
+            // Prime history on both contexts so timed iterations execute the full 7-pass pipeline.
+            for (use_pr, ctx) in [(false, &ctx_leg), (true, &ctx_pr)] {
+                let list = host.new_list().expect("prime list");
+                let frame = Frame {
+                    picture: &pic_tex,
+                    depth: &depth_tex,
+                    vectors: &mv_tex,
+                    outputs: &outs[..count],
+                    size,
+                    format: fmt,
+                    render: size,
+                    vectors_scale: [1.0, 1.0],
+                    depth_inverted: true,
+                    planes: [0.1, 1000.0],
+                    reset: true,
+                };
+                if use_pr {
+                    ctx.generate(&list.list, &frame).expect("prime pr");
+                } else {
+                    generate_legacy(ctx, &legacy_pipelines, &list.list, &frame).expect("prime leg");
+                }
+                list.close();
+                host.execute(&[&list]);
+            }
+
+            const WARMUP: usize = 8;
+            const ITERS: usize = 40;
+            let (mut leg_cpu, mut pr_cpu) = (Vec::with_capacity(ITERS), Vec::with_capacity(ITERS));
+            let (mut leg_gpu, mut pr_gpu) = (Vec::with_capacity(ITERS), Vec::with_capacity(ITERS));
+
+            for i in 0..(WARMUP + ITERS) {
+                for &run_pr in if i % 2 == 0 { &[false, true] } else { &[true, false] } {
+                    let list = host.new_list().expect("bench list");
+                    let frame = Frame {
+                        picture: &pic_tex,
+                        depth: &depth_tex,
+                        vectors: &mv_tex,
+                        outputs: &outs[..count],
+                        size,
+                        format: fmt,
+                        render: size,
+                        vectors_scale: [1.0, 1.0],
+                        depth_inverted: true,
+                        planes: [0.1, 1000.0],
+                        reset: false,
+                    };
+                    let t0 = std::time::Instant::now();
+                    // SAFETY: valid query heap and open command list.
+                    unsafe { list.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
+                    if run_pr {
+                        ctx_pr.generate(&list.list, &frame).expect("pr generate");
+                    } else {
+                        generate_legacy(&ctx_leg, &legacy_pipelines, &list.list, &frame).expect("leg generate");
+                    }
+                    // SAFETY: valid query heap and readback buffer.
+                    unsafe {
+                        list.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        list.list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &qbuf, 0);
+                    }
+                    list.close();
+                    let cpu_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                    host.execute(&[&list]);
+                    let gpu_us = read_gpu_us(&qbuf);
+                    if i >= WARMUP {
+                        if run_pr {
+                            pr_cpu.push(cpu_us);
+                            pr_gpu.push(gpu_us);
+                        } else {
+                            leg_cpu.push(cpu_us);
+                            leg_gpu.push(gpu_us);
+                        }
+                    }
+                }
+            }
+            let stats = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                let n = v.len();
+                let pct = |p: usize| v[(n.saturating_sub(1) * p) / 100];
+                let mean = v.iter().sum::<f64>() / n as f64;
+                (pct(50), pct(25), pct(75), pct(95), mean)
+            };
+            let (lc50, lc25, lc75, lc95, _) = stats(&mut leg_cpu);
+            let (pc50, pc25, pc75, pc95, _) = stats(&mut pr_cpu);
+            let (lg50, lg25, lg75, lg95, lg_mean) = stats(&mut leg_gpu);
+            let (pg50, pg25, pg75, pg95, pg_mean) = stats(&mut pr_gpu);
+            println!(
+                "MVFG {label} (N={ITERS} interleaved): CPU p50 {lc50:.1} [p25..p75 {lc25:.1}..{lc75:.1}, p95 {lc95:.1}] -> {pc50:.1} [{pc25:.1}..{pc75:.1}, p95 {pc95:.1}] us ({:+.1}%); GPU p50 {lg50:.1} [{lg25:.1}..{lg75:.1}, p95 {lg95:.1}, mean {lg_mean:.1}] -> {pg50:.1} [{pg25:.1}..{pg75:.1}, p95 {pg95:.1}, mean {pg_mean:.1}] us ({:+.1}%)",
+                (pc50 - lc50) / lc50 * 100.0,
+                (pg50 - lg50) / lg50 * 100.0,
+            );
+        }
+    }
 }
